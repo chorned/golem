@@ -96,6 +96,7 @@ from golem.mouth import (
     READ_PROJECT_FILE_DECLARATION,
     PLAN_TASK_WITH_SUBTASKS_DECLARATION,
     CHECK_LINEAR_TASK_STATUS_DECLARATION,
+    SETTLE_LINEAR_SUBTASKS_DECLARATION,
     APPROVE_LINEAR_TASK_DECLARATION,
     CANCEL_ACTIVE_TASK_DECLARATION,
     build_mouth_system_instruction,
@@ -109,6 +110,7 @@ CHAINABLE_TOOLS: Set[str] = {
     "consult_memory",
     "plan_task_with_subtasks",
     "check_linear_task_status",
+    "settle_linear_subtasks",
     "search_operational_wiki",
     "read_operational_wiki",
     "check_eyes",
@@ -132,6 +134,112 @@ MAX_TOOL_CHAIN_HOPS: int = MAX_HOPS
 
 # Fast in-memory 0ms plan cache across turns in the same thread
 _THREAD_PLAN_CACHE: Dict[str, Dict[str, Any]] = {}
+
+
+def _get_session_cached_plan(session: Optional[Any], thread_ref: str = "") -> Optional[Dict[str, Any]]:
+    """Retrieve the active Linear plan dictionary from session.__dict__ or _THREAD_PLAN_CACHE safely."""
+    if session is not None:
+        s_dict = getattr(session, "__dict__", {})
+        raw_cache = s_dict.get("linear_plan_cache")
+        if raw_cache is None and not hasattr(session, "_mock_name"):
+            raw_cache = getattr(session, "linear_plan_cache", None)
+        if isinstance(raw_cache, dict):
+            return raw_cache
+        raw_ctx = s_dict.get("linear_tickets_context")
+        if raw_ctx is None and not hasattr(session, "_mock_name"):
+            raw_ctx = getattr(session, "linear_tickets_context", None)
+        if isinstance(raw_ctx, list) and raw_ctx and isinstance(raw_ctx[0], dict):
+            t0 = raw_ctx[0]
+            return {"parent": t0, "subtasks": t0.get("subtasks") or []}
+    if thread_ref and isinstance(_THREAD_PLAN_CACHE.get(thread_ref), dict):
+        return _THREAD_PLAN_CACHE.get(thread_ref)
+    return None
+
+
+def _get_initial_pending_subtasks(session: Optional[Any], thread_ref: str = "") -> List[str]:
+    """Hydrate pending subtask IDs across turns from session state or unsettled entries in the plan cache."""
+    if session is not None:
+        raw_pending = getattr(session, "__dict__", {}).get("pending_subtasks")
+        if raw_pending is None and not hasattr(session, "_mock_name"):
+            raw_pending = getattr(session, "pending_subtasks", None)
+        if isinstance(raw_pending, list) and all(isinstance(x, str) and x.strip() for x in raw_pending):
+            if raw_pending:
+                return [x.strip() for x in raw_pending]
+    cached = _get_session_cached_plan(session, thread_ref)
+    if isinstance(cached, dict) and isinstance(cached.get("subtasks"), list):
+        unsettled: List[str] = []
+        for st in cached["subtasks"]:
+            if not isinstance(st, dict):
+                continue
+            st_state = st.get("state")
+            s_name = (
+                st_state.get("name", "")
+                if isinstance(st_state, dict)
+                else str(st_state or "")
+            ).strip().lower()
+            if st.get("settled") or s_name in ("claimed fixed", "completed", "done", "canceled", "cancelled"):
+                continue
+            ident = st.get("identifier") or st.get("id")
+            if isinstance(ident, str) and ident.strip():
+                unsettled.append(ident.strip())
+        return unsettled
+    return []
+
+
+def _mark_plan_subtasks_settled(
+    session: Optional[Any],
+    thread_ref: str,
+    settled_ids: List[str],
+    parent_settled: bool = False,
+) -> None:
+    """Synchronize in-memory linear_plan_cache and _THREAD_PLAN_CACHE when subtasks settle to Claimed Fixed."""
+    if not settled_ids:
+        return
+    settled_set = {str(s).strip() for s in settled_ids if str(s).strip()}
+    caches: List[Dict[str, Any]] = []
+    if session is not None:
+        sc = getattr(session, "__dict__", {}).get("linear_plan_cache")
+        if sc is None and not hasattr(session, "_mock_name"):
+            sc = getattr(session, "linear_plan_cache", None)
+        if isinstance(sc, dict):
+            caches.append(sc)
+    if thread_ref and isinstance(_THREAD_PLAN_CACHE.get(thread_ref), dict):
+        tc = _THREAD_PLAN_CACHE[thread_ref]
+        if tc not in caches:
+            caches.append(tc)
+
+    for cache in caches:
+        subtasks = cache.get("subtasks")
+        if isinstance(subtasks, list):
+            for st in subtasks:
+                if not isinstance(st, dict):
+                    continue
+                ident = str(st.get("identifier") or "").strip()
+                st_id = str(st.get("id") or "").strip()
+                if (ident and ident in settled_set) or (st_id and st_id in settled_set):
+                    st["settled"] = True
+                    if isinstance(st.get("state"), dict):
+                        st["state"]["name"] = "Claimed Fixed"
+                    else:
+                        st["state"] = "Claimed Fixed"
+            all_done = bool(subtasks) and all(
+                isinstance(st, dict)
+                and (
+                    st.get("settled")
+                    or (
+                        (st.get("state", {}).get("name", "") if isinstance(st.get("state"), dict) else str(st.get("state") or ""))
+                        .strip()
+                        .lower()
+                        in ("claimed fixed", "completed", "done", "canceled", "cancelled")
+                    )
+                )
+                for st in subtasks
+            )
+            if (parent_settled or all_done) and isinstance(cache.get("parent"), dict):
+                if isinstance(cache["parent"].get("state"), dict):
+                    cache["parent"]["state"]["name"] = "Claimed Fixed"
+                else:
+                    cache["parent"]["state"] = "Claimed Fixed"
 
 
 def build_hop_budget_note(max_hops: int, pending: List[str]) -> str:
@@ -331,7 +439,7 @@ def compact_tool_output(tool_name: str, result: Any) -> Any:
                     else:
                         compact_tasks.append(t)
                 compacted["tasks"] = compact_tasks
-            for keep_key in ("status", "success", "error", "message"):
+            for keep_key in ("status", "success", "error", "message", "is_error", "timed_out", "cancelled"):
                 if keep_key in result:
                     compacted[keep_key] = result[keep_key]
             return compacted if compacted else result
@@ -343,8 +451,7 @@ def _extract_recent_user_text_for_routing(prompt: str) -> str:
     """
     Extract only the current user message and at most the single immediately preceding
     user turn from a hydrated thread prompt, stripping Linear notes, assistant turns,
-    and markdown file paths (*.md) so filenames or stale thread history do not lock
-    a routine turn onto gemini-4-argon.
+    and markdown file paths (*.md).
     """
     text = prompt or ""
     marker = "[End of previous thread context; current user message follows:]"
@@ -367,35 +474,28 @@ def _extract_recent_user_text_for_routing(prompt: str) -> str:
             flags=re.DOTALL,
         )
 
-    # Strip markdown file paths (e.g. sensory-architecture.md) before complexity matching
+    # Strip markdown file paths (e.g. sensory-architecture.md)
     text = re.sub(r"[\w\-./]+\.md\b", "", text, flags=re.IGNORECASE)
     return text
 
 
-def is_high_complexity_turn(prompt: str) -> bool:
-    """Detect if prompt demands Tier 1 Architect (gemini-4-argon)."""
-    scoped_text = _extract_recent_user_text_for_routing(prompt)
-    p_lower = scoped_text.lower()
-    architect_indicators = [
-        "architect", "architecture", "refactor", "system design",
-        "redesign", "deep design", "migration plan", "codebase overhaul",
-        "architectural", "multi-phase refactor",
-    ]
-    return any(ind in p_lower for ind in architect_indicators)
+def is_high_complexity_turn(prompt: str = "") -> bool:
+    """
+    Complexity-based keyword escalation has been completely removed.
+    The Mouth always operates on gemini-3.8-flash with zero Argon escalation.
+    """
+    return False
 
 
-def route_mouth_turn_model(prompt: str, explicit_model: Optional[str] = None) -> str:
+def route_mouth_turn_model(prompt: str = "", explicit_model: Optional[str] = None) -> str:
     """
-    Route turn to appropriate tier:
-    - If explicit_model provided (or custom gateway model set), respect it unless routing routine turn.
-    - If high-complexity architectural planning/refactoring -> Tier 1 (gemini-4-argon).
-    - Otherwise -> Tier 2 Workhorse (gemini-3.8-flash).
+    Route Mouth turn model strictly to configured MOUTH_MODEL / workhorse.
+    Hardcoded keyword/complexity model escalation to gemini-4-argon has been completely eliminated.
+    Explicit model overrides (e.g. custom gateway models in tests) are respected unless pointing to Argon.
     """
-    if explicit_model and explicit_model not in ("gemini-4-argon", "gemini-3.8-flash"):
+    if explicit_model and "argon" not in explicit_model.lower():
         return explicit_model
-    if is_high_complexity_turn(prompt):
-        return get_architect_model()
-    return get_workhorse_model()
+    return get_mouth_model() or get_workhorse_model()
 
 
 def build_linear_notes_block(notes: Optional[Dict[str, Any]], max_chars: int = 3500) -> str:
@@ -594,6 +694,7 @@ def get_mouth_tools_declaration() -> List[Dict[str, Any]]:
         PROPOSE_MEMORY_UPDATE_TOOL_DECLARATION,
         PLAN_TASK_WITH_SUBTASKS_DECLARATION,
         CHECK_LINEAR_TASK_STATUS_DECLARATION,
+        SETTLE_LINEAR_SUBTASKS_DECLARATION,
         APPROVE_LINEAR_TASK_DECLARATION,
         CANCEL_ACTIVE_TASK_DECLARATION,
     ]
@@ -830,6 +931,128 @@ async def call_gemini_api(
     )
 
 
+SALVAGE_WARNING_PREFIX = (
+    "Task timed out / was cancelled mid-stream. Partial output captured before hang: "
+)
+
+
+def salvage_buffer_from_transcript(
+    task_id: Optional[str] = None,
+    session: Optional[Any] = None,
+    accumulator: Optional[Any] = None,
+    fallback_buffer: str = "",
+) -> str:
+    """
+    Salvage the last valid agent milestones or buffer tail from the accumulator,
+    session runner tail, or /tmp/herdr_tasks/<task_id>.log on timeout/cancellation.
+    """
+    chunks: List[str] = []
+
+    if accumulator is not None:
+        if isinstance(accumulator, dict):
+            raw_out = (
+                accumulator.get("output_tail")
+                or accumulator.get("output")
+                or accumulator.get("raw_output")
+                or ""
+            )
+            if raw_out:
+                chunks.append(str(raw_out).strip())
+        else:
+            acc_text = getattr(accumulator, "final_response", "") or "".join(
+                getattr(accumulator, "text_deltas", []) or []
+            )
+            if acc_text and acc_text.strip():
+                chunks.append(acc_text.strip())
+            tool_calls = getattr(accumulator, "tool_calls", []) or []
+            if tool_calls:
+                milestones = []
+                for tc in tool_calls[-5:]:
+                    t_name = tc.get("tool", "tool")
+                    t_status = tc.get("status", "running")
+                    t_out = str(tc.get("output", "") or "").strip()
+                    if t_out:
+                        milestones.append(f"[{t_name} ({t_status})]: {t_out[-400:]}")
+                    else:
+                        milestones.append(f"[{t_name} ({t_status})]")
+                if milestones:
+                    chunks.append("Milestones:\n" + "\n".join(milestones))
+            thoughts = getattr(accumulator, "thoughts", []) or []
+            if not chunks and thoughts:
+                chunks.append("Last thought: " + "".join(thoughts)[-500:].strip())
+
+    if session is not None:
+        salvaged = getattr(session, "_salvaged_buffer", "") or ""
+        if salvaged and salvaged.strip() and salvaged.strip() not in chunks:
+            chunks.append(salvaged.strip())
+        active_exec = getattr(session, "active_execution", None)
+        if active_exec is not None:
+            exec_stdout = getattr(active_exec, "stdout", "") or ""
+            if exec_stdout and exec_stdout.strip() and exec_stdout.strip() not in chunks:
+                chunks.append(exec_stdout.strip()[-4000:])
+            if not task_id:
+                task_id = getattr(active_exec, "task_id", None)
+        if not task_id and isinstance(getattr(session, "_active_backstage_hand", None), dict):
+            task_id = session._active_backstage_hand.get("task_id")
+        if not task_id:
+            task_id = getattr(session, "session_id", None)
+
+    if task_id:
+        log_path = Path(f"/tmp/herdr_tasks/{task_id}.log")
+        if log_path.is_file():
+            try:
+                log_text = log_path.read_text(encoding="utf-8", errors="replace").strip()
+                if log_text and log_text[-4000:] not in chunks:
+                    chunks.append(log_text[-4000:])
+            except Exception:
+                pass
+
+    if fallback_buffer and fallback_buffer.strip() and fallback_buffer.strip() not in chunks:
+        chunks.append(fallback_buffer.strip())
+
+    combined = "\n".join(c for c in chunks if c).strip()
+    if not combined:
+        combined = "(no output emitted before interruption)"
+    if combined.startswith(SALVAGE_WARNING_PREFIX.strip()):
+        return combined
+    return f"{SALVAGE_WARNING_PREFIX}{combined}"
+
+
+def should_chain_tool(
+    fn_name: str,
+    tool_result: Any,
+    pending_subtasks: Optional[List[str]] = None,
+    repair_attempts: int = 0,
+    already_running_reentrant: bool = False,
+) -> bool:
+    """
+    Gateway Circuit Breaker: Evaluate whether a tool call may chain to a subsequent hop.
+    Immediately trips (returns False) if the upstream tool returned an error, timed out,
+    or was cancelled.
+    """
+    if isinstance(tool_result, dict):
+        if (
+            tool_result.get("is_error")
+            or tool_result.get("timed_out")
+            or tool_result.get("cancelled")
+        ):
+            return False
+        status_val = str(tool_result.get("status", "")).upper()
+        if status_val in ("ERROR", "FAILED", "TIMEOUT", "TIMED_OUT", "CANCELLED", "CANCELED"):
+            return False
+        if fn_name == "check_eyes" and str(tool_result.get("state", "")).upper() == "RUNNING":
+            return False
+
+    is_chainable = (fn_name in CHAINABLE_TOOLS) or (
+        fn_name == "dispatch_task" and bool(pending_subtasks)
+    )
+    if fn_name == "dispatch_task" and repair_attempts > 2:
+        return False
+    if fn_name == "dispatch_task" and already_running_reentrant:
+        return False
+    return is_chainable
+
+
 class BackstageExecutionAccumulator:
     """
     Captures backstage worker events silently without leaking text_delta tokens to Slack.
@@ -851,6 +1074,14 @@ class BackstageExecutionAccumulator:
         self.interim_message_ts: Optional[str] = None
         self.start_time: float = time.time()
         self.end_time: Optional[float] = None
+        self.has_finish_event: bool = False
+        self.is_error: bool = False
+        self.timed_out: bool = False
+        self.cancelled: bool = False
+        self.target_node: Optional[str] = None
+        self.cwd: Optional[str] = None
+        self.task_id: Optional[str] = None
+        self.output_tail: str = ""
 
     def record_event(self, event_item: Any) -> None:
         """Process and accumulate an AgentEvent silently in memory."""
@@ -912,6 +1143,7 @@ class BackstageExecutionAccumulator:
             )
 
         elif ev_type == "finish":
+            self.has_finish_event = True
             self.end_time = time.time()
             self.final_response = getattr(event_item, "response", "") or (
                 event_item.get("response", "") if isinstance(event_item, dict) else ""
@@ -919,10 +1151,16 @@ class BackstageExecutionAccumulator:
             self.turn_status = getattr(event_item, "status", "SUCCESS") or (
                 event_item.get("status", "SUCCESS") if isinstance(event_item, dict) else "SUCCESS"
             )
-            if self.turn_status == "ERROR":
+            if self.turn_status in ("ERROR", "FAILED", "TIMEOUT", "TIMED_OUT", "CANCELLED", "CANCELED"):
+                self.is_error = True
                 self.error_message = getattr(event_item, "error", "") or (
                     event_item.get("error", "") if isinstance(event_item, dict) else "Unknown backstage error"
                 )
+                err_lower = self.error_message.lower()
+                if self.turn_status in ("TIMEOUT", "TIMED_OUT") or "timed out" in err_lower or "timeout" in err_lower:
+                    self.timed_out = True
+                if self.turn_status in ("CANCELLED", "CANCELED") or "cancelled" in err_lower or "canceled" in err_lower:
+                    self.cancelled = True
 
     def get_full_output(self) -> str:
         """Combine final response or raw text deltas, bounded by max_output_chars."""
@@ -935,8 +1173,12 @@ class BackstageExecutionAccumulator:
         """Produce structured payload for Gemini functionResponse."""
         output = self.get_full_output()
         duration_s = round((self.end_time or time.time()) - self.start_time, 2)
-        summary = {
+        summary_text = (output[-500:] if output else (self.error_message or self.turn_status))
+        summary: Dict[str, Any] = {
+            "target_node": self.target_node,
+            "cwd": self.cwd,
             "status": self.turn_status,
+            "summary": summary_text,
             "duration_seconds": duration_s,
             "output_tail": output[-8000:] if output else "",
             "tools_executed_count": len(self.tool_calls),
@@ -946,6 +1188,12 @@ class BackstageExecutionAccumulator:
             "has_awaiting_input": self.has_awaiting_input,
             "awaiting_input_prompt": self.awaiting_input_prompt,
             "error": self.error_message,
+            "is_error": bool(
+                self.is_error
+                or self.turn_status in ("ERROR", "FAILED", "TIMEOUT", "TIMED_OUT", "CANCELLED", "CANCELED")
+            ),
+            "timed_out": self.timed_out,
+            "cancelled": self.cancelled,
         }
         if self.model_fallback_notes:
             summary["model_fallback"] = list(self.model_fallback_notes)
@@ -1247,6 +1495,8 @@ class IngressGateway:
         self._file_locks_guard = asyncio.Lock()
         self._seen_email_ids: Set[str] = set()
         self._node_incident_threads: Dict[str, str] = {}
+        self._node_outage_tiers: Dict[str, str] = {}
+        self._last_node_alert_times: Dict[str, float] = {}
         self.nose_sentinel = nose_sentinel
         if self.nose_sentinel is not None and getattr(self.nose_sentinel, "session_router", None) is None:
             self.nose_sentinel.session_router = self.router
@@ -1481,6 +1731,9 @@ class IngressGateway:
         active_hands_summary: List[Dict[str, Any]] = []
         last_error: Optional[str] = None
         latest_interaction_ts: float = 0.0
+        last_mouth_briefing: Optional[str] = None
+        last_pane_output: Optional[str] = None
+        matched_session_cwd: Optional[str] = None
 
         related_keys: Set[str] = set()
         if isinstance(ticket, dict):
@@ -1571,6 +1824,15 @@ class IngressGateway:
                         s_err = getattr(s_obj, "last_subtask_error", None)
                         if isinstance(s_err, str) and s_err:
                             last_error = s_err
+                        s_resp = getattr(s_obj, "last_response", None)
+                        if isinstance(s_resp, str) and s_resp.strip():
+                            last_mouth_briefing = s_resp.strip()[-1500:]
+                        s_out = getattr(s_obj, "last_output", None)
+                        if isinstance(s_out, str) and s_out.strip():
+                            last_pane_output = s_out.strip()[-1500:]
+                        s_cwd = getattr(s_obj, "target_cwd", None)
+                        if isinstance(s_cwd, str) and s_cwd.strip():
+                            matched_session_cwd = s_cwd.strip()
 
         # 3. Inspect gateway-level ticket activity tracker
         activity_map = getattr(self, "_ticket_activity_tracker", None)
@@ -1609,7 +1871,21 @@ class IngressGateway:
             if is_started and not is_in_flight and not is_queued:
                 is_zombie_in_progress = True
 
-        return {
+        recent_git_commits: Optional[str] = None
+        if matched_session_cwd and os.path.isdir(matched_session_cwd):
+            try:
+                proc_git = subprocess.run(
+                    ["git", "-C", matched_session_cwd, "log", "-n", "5", "--oneline"],
+                    capture_output=True,
+                    text=True,
+                    timeout=1.5,
+                )
+                if proc_git.returncode == 0 and proc_git.stdout.strip():
+                    recent_git_commits = proc_git.stdout.strip()[:1000]
+            except Exception:
+                pass
+
+        telemetry_dict: Dict[str, Any] = {
             "is_in_flight": is_in_flight,
             "is_queued_in_batch": is_queued,
             "is_zombie_in_progress": is_zombie_in_progress,
@@ -1619,6 +1895,13 @@ class IngressGateway:
             "seconds_since_last_interaction": sec_since,
             "last_error": last_error,
         }
+        if last_mouth_briefing:
+            telemetry_dict["last_mouth_briefing"] = last_mouth_briefing
+        if last_pane_output:
+            telemetry_dict["last_pane_output"] = last_pane_output
+        if recent_git_commits:
+            telemetry_dict["recent_git_commits"] = recent_git_commits
+        return telemetry_dict
 
     async def _handle_linear_assigned_tickets_alert(self, alert: Any, client: Optional[Any] = None) -> None:
         """
@@ -1661,11 +1944,24 @@ class IngressGateway:
             if not isinstance(ticket, dict):
                 continue
             runtime_telemetry = self._build_ticket_runtime_telemetry(ticket)
-            msg_text = await synthesize_linear_ticket_nudge(ticket, runtime_telemetry=runtime_telemetry)
+            target_thread_ts = explicit_thread_ts or self._find_existing_thread_for_ticket(channel, ticket)
+            msg_text = await synthesize_linear_ticket_nudge(
+                ticket,
+                runtime_telemetry=runtime_telemetry,
+                linear_bridge=self._get_linear_bridge(),
+            )
+            auto_settled = runtime_telemetry.get("auto_settled_keys") if isinstance(runtime_telemetry, dict) else None
+            if auto_settled and channel and target_thread_ts:
+                bound_key = f"{channel}:{target_thread_ts}"
+                bound_sess = getattr(self.router, "sessions", {}).get(bound_key) if hasattr(self, "router") and self.router else None
+                _mark_plan_subtasks_settled(
+                    bound_sess,
+                    bound_key,
+                    list(auto_settled),
+                    parent_settled=bool(runtime_telemetry.get("parent_settled")),
+                )
             if not msg_text:
                 continue
-
-            target_thread_ts = explicit_thread_ts or self._find_existing_thread_for_ticket(channel, ticket)
             posted_ts = ""
 
             if client and channel and hasattr(client, "chat_postMessage"):
@@ -1803,9 +2099,43 @@ class IngressGateway:
             or os.environ.get("GOLEM_DEFAULT_CHANNEL")
             or DEFAULT_SLACK_CHANNEL
         )
-        thread_ts = getattr(alert, "thread_ts", None) or (getattr(alert, "data", {}) or {}).get("thread_ts")
+        alert_data = getattr(alert, "data", {}) or {}
+        affected = alert_data.get("affected_nodes") or []
+        node = alert_data.get("node") or alert_data.get("target") or (affected[0] if affected else None)
+        outage_tier = alert_data.get("outage_tier")
+        is_silenced = bool(alert_data.get("silenced") or outage_tier == "escalated_silenced")
+
+        # Deduplication & Cooldown Guard
+        if node:
+            node_str = str(node)
+            if not hasattr(self, "_node_outage_tiers"):
+                self._node_outage_tiers = {}
+            if not hasattr(self, "_last_node_alert_times"):
+                self._last_node_alert_times = {}
+
+            if is_silenced and self._node_outage_tiers.get(node_str) == "escalated_silenced":
+                logger.info(f"IngressGateway: Suppressing duplicate escalated_silenced alert for node '{node_str}'")
+                return
+
+            last_alert_time = self._last_node_alert_times.get(node_str, 0.0)
+            if (
+                outage_tier == "initial_advisory"
+                and (time.time() - last_alert_time) < 300.0
+                and self._node_outage_tiers.get(node_str) == "initial_advisory"
+            ):
+                logger.info(f"IngressGateway: Suppressing duplicate initial_advisory alert for node '{node_str}' within cooldown")
+                return
+
+        # Determine thread_ts: for Tier 2 escalation, thread under Tier 1 incident thread if available
+        thread_ts = getattr(alert, "thread_ts", None) or alert_data.get("thread_ts")
+        if not thread_ts and is_silenced and node:
+            thread_ts = self._node_incident_threads.get(str(node))
+
         is_imessage = bool(channel and str(channel).startswith(("iMessage;", "SMS;")))
-        advisory_msg = f"👃 *Sentinel Advisory (Fleet Health):*\n{summary}"
+        if is_silenced:
+            advisory_msg = f"⚠️ *Sentinel Escalation (Alerts Silenced):*\n{summary}"
+        else:
+            advisory_msg = f"👃 *Sentinel Advisory (Fleet Health):*\n{summary}"
 
         posted_ts = None
         if client and channel:
@@ -1820,14 +2150,20 @@ class IngressGateway:
                 if isinstance(resp, dict):
                     posted_ts = resp.get("ts")
 
-        # Track incident thread for follow-up resolution
-        incident_thread = thread_ts or posted_ts
-        if incident_thread:
-            alert_data = getattr(alert, "data", {}) or {}
-            affected = alert_data.get("affected_nodes") or []
-            node = alert_data.get("node") or alert_data.get("target") or (affected[0] if affected else None)
-            if node:
-                self._node_incident_threads[str(node)] = str(incident_thread)
+        # Track incident state and thread for follow-up resolution
+        if node:
+            node_str = str(node)
+            if outage_tier:
+                self._node_outage_tiers[node_str] = str(outage_tier)
+            elif is_silenced:
+                self._node_outage_tiers[node_str] = "escalated_silenced"
+
+            self._last_node_alert_times[node_str] = time.time()
+
+            # Only track parent incident thread for Tier 1 (preserve parent thread_ts for replies)
+            incident_thread = thread_ts or posted_ts
+            if incident_thread and not is_silenced:
+                self._node_incident_threads[node_str] = str(incident_thread)
 
     async def _handle_health_recovery_alert(self, alert: Any, client: Optional[Any] = None) -> None:
         """Receive health recovery alerts from The Nose Sentinel and deliver resolution follow-up to Carl."""
@@ -1865,6 +2201,12 @@ class IngressGateway:
             or data.get("thread_ts")
             or self._node_incident_threads.pop(str(node), None)
         )
+
+        # Clear outage tier and cooldown state for node upon recovery
+        if hasattr(self, "_node_outage_tiers"):
+            self._node_outage_tiers.pop(str(node), None)
+        if hasattr(self, "_last_node_alert_times"):
+            self._last_node_alert_times.pop(str(node), None)
 
         is_imessage = bool(channel and str(channel).startswith(("iMessage;", "SMS;")))
         if client and channel:
@@ -3698,6 +4040,79 @@ class IngressGateway:
             logger.debug(f"EyesTaskObserver attach warning: {exc}")
             return None
 
+    async def _register_planned_subtasks_on_webui(
+        self,
+        subtasks_data: List[Dict[str, Any]],
+        parent_key: str = "",
+        channel: Optional[str] = None,
+        thread_ts: Optional[str] = None,
+        status: str = "PLANNED",
+        worker: Optional[str] = None,
+    ) -> None:
+        """
+        Pre-register planned or queued subtask cards on the WebUI so the dashboard
+        renders the full subtask roster (planned, current, past) immediately.
+        """
+        webui = getattr(self, "webui_server", None)
+        if webui is None or not isinstance(subtasks_data, list):
+            return
+        eff_worker = WorkerDelegator.normalize_worker_name(worker or get_default_hand_worker() or "agy")
+        for idx, st in enumerate(subtasks_data):
+            if not isinstance(st, dict):
+                continue
+            st_id = str(st.get("identifier") or st.get("issue_key") or st.get("id") or f"subtask_{idx}").strip()
+            if not st_id:
+                continue
+            p_id = f"hand_{st_id}"
+            existing_hands = getattr(webui, "_active_hands", None)
+            if isinstance(existing_hands, dict) and p_id in existing_hands:
+                cur_st = str(existing_hands[p_id].get("status", "")).upper()
+                if cur_st not in ("", "PLANNED", "QUEUED", "PENDING"):
+                    continue
+            st_title = str(
+                st.get("title")
+                or st.get("task_brief")
+                or st.get("task_description")
+                or st.get("command")
+                or st.get("description")
+                or f"Subtask {st_id}"
+            ).strip()
+            st_node = str(st.get("target_node") or "localhost").strip() or "localhost"
+            st_role = str(st.get("role_name") or "").strip()
+            try:
+                res = webui.register_active_hand(
+                    pane_id=p_id,
+                    node=st_node,
+                    command=st_title,
+                    pid=None,
+                    worker=eff_worker,
+                    status=status,
+                    mirror=False,
+                    channel=channel,
+                    thread_ts=thread_ts,
+                    role_name=st_role or None,
+                    parent_key=parent_key or str(st.get("parent_key") or "").strip() or None,
+                )
+                if inspect.isawaitable(res):
+                    await res
+                buf_tail = ""
+                if isinstance(getattr(webui, "_active_hands", None), dict):
+                    buf_tail = webui._active_hands.get(p_id, {}).get("buffer_tail", "")
+                b_res = webui.broadcast("hand_spawn", {
+                    "pane_id": p_id,
+                    "node": st_node,
+                    "command": st_title,
+                    "pid": None,
+                    "status": status,
+                    "role_name": st_role or None,
+                    "parent_key": parent_key or None,
+                    "buffer_tail": buf_tail,
+                })
+                if inspect.isawaitable(b_res):
+                    await b_res
+            except Exception as exc:
+                logger.debug(f"WebUI planned hand registration warning for {p_id}: {exc}")
+
     async def _spawn_hand(
         self,
         task: Dict[str, Any],
@@ -3968,6 +4383,19 @@ class IngressGateway:
                     except (asyncio.CancelledError, Exception):
                         pass
                 ack_task = asyncio.create_task(_delayed_subtasks_ack())
+            first_key = all_sub_keys[0] if all_sub_keys else "subtasks"
+            batch_hand_meta = {
+                "pane_id": f"hand_{first_key}",
+                "task_id": getattr(session, "session_id", None) or f"hand_{first_key}",
+                "command": f"Executing {len(subtasks)} subtask(s) ({', '.join(all_sub_keys)})",
+                "pid": os.getpid(),
+                "worker": worker or get_default_hand_worker() or "agy",
+                "node": "localhost",
+                "started_at": now_ts,
+                "worker_task": asyncio.current_task(),
+            }
+            if session is not None:
+                session._active_backstage_hand = batch_hand_meta
             try:
                 if mode == "parallel":
                     if session is not None:
@@ -3994,6 +4422,15 @@ class IngressGateway:
                         return_exceptions=True,
                     )
                 else:  # sequential
+                    if len(subtasks) > 1:
+                        await self._register_planned_subtasks_on_webui(
+                            subtasks[1:],
+                            parent_key=str(parent_issue_key or ""),
+                            channel=channel,
+                            thread_ts=thread_ts,
+                            status="QUEUED",
+                            worker=worker,
+                        )
                     results = []
                     prior_handoff_summary: Optional[str] = None
                     for i, task in enumerate(subtasks):
@@ -4014,6 +4451,9 @@ class IngressGateway:
                                 self._ticket_activity_tracker[pk]["in_flight_subtasks"] = [cur_key] if cur_key else []
                                 self._ticket_activity_tracker[pk]["queued_subtasks"] = rem_keys
                         p_id = f"hand_{task['issue_key']}" if task.get("issue_key") else f"hand_{i}"
+                        batch_hand_meta["pane_id"] = p_id
+                        batch_hand_meta["command"] = str(task.get("task_brief") or task.get("command") or p_id)
+                        batch_hand_meta["started_at"] = step_ts
                         seq_kwargs = dict(kwargs)
                         seq_kwargs["rotate_conversation"] = (i > 0)
                         if prior_handoff_summary:
@@ -4044,6 +4484,8 @@ class IngressGateway:
                 if session is not None:
                     session.in_flight_subtasks = []
                     session.queued_subtasks = []
+                    if getattr(session, "_active_backstage_hand", None) is batch_hand_meta:
+                        session._active_backstage_hand = None
                 for pk in all_parent_keys | set(all_sub_keys):
                     if pk and pk in self._ticket_activity_tracker:
                         self._ticket_activity_tracker[pk]["in_flight_subtasks"] = []
@@ -4122,15 +4564,25 @@ class IngressGateway:
             return {"error": f"Invalid precedent_status '{precedent_status}'.", "status": "CONTRACT_VIOLATION"}
 
         subtask_id = subtask_issue_id or kwargs.get("subtask_issue_id")
+        raw_subtask_ids = kwargs.get("subtask_issue_ids")
+        subtask_ids: List[str] = []
+        if subtask_id and str(subtask_id).strip():
+            subtask_ids.append(str(subtask_id).strip())
+        if isinstance(raw_subtask_ids, list):
+            for s_item in raw_subtask_ids:
+                s_clean = str(s_item).strip()
+                if s_clean and s_clean not in subtask_ids:
+                    subtask_ids.append(s_clean)
         if subtask_id and session is not None:
             session.linear_issue_id = subtask_id
-        if subtask_id:
+        if subtask_ids:
             try:
                 from golem.linear_bridge import LinearBridge
                 bridge = self._get_linear_bridge()
-                asyncio.create_task(bridge.update_issue_state(subtask_id, "in progress"))
+                for s_id in subtask_ids:
+                    asyncio.create_task(bridge.update_issue_state(s_id, "in progress"))
             except Exception as e:
-                logger.debug(f"Failed to update subtask {subtask_id} to in progress: {e}")
+                logger.debug(f"Failed to update subtask(s) {subtask_ids} to in progress: {e}")
 
         if dry_run:
             return {
@@ -4146,8 +4598,12 @@ class IngressGateway:
         effective_worker = WorkerDelegator.normalize_worker_name(worker or get_default_hand_worker())
         effective_node = target_node or "localhost"
         node_label = effective_node
+        is_local_node = effective_node.lower() in ("hermes", "localhost", "127.0.0.1", "fleet-control", "homelab-ops")
+        accumulator.target_node = effective_node
+        accumulator.cwd = target_cwd if is_local_node else (kwargs.get("cwd") or (target_cwd if target_cwd and target_cwd != os.getcwd() else None))
         if session is None:
             return accumulator
+        accumulator.task_id = getattr(session, "session_id", None)
         task_desc = effective_task
 
         # Detached background Linear tracking for dispatched tasks
@@ -4345,8 +4801,16 @@ class IngressGateway:
         _rp_label = getattr(session, "runner_pane", None)
         runner_pane_id = _rp_id if isinstance(_rp_id, str) and _rp_id else None
         pane = pane_id or runner_pane_id or _rp_label or getattr(session, "session_id", None) or "runner"
-        subtask_issue_key = kwargs.get("subtask_issue_key") or kwargs.get("issue_key")
-        if pane == "runner":
+        subtask_issue_key = kwargs.get("subtask_issue_key") or kwargs.get("issue_key") or subtask_id
+        if (
+            not pane_id
+            and subtask_issue_key
+            and webui is not None
+            and isinstance(getattr(webui, "_active_hands", None), dict)
+            and f"hand_{subtask_issue_key}" in webui._active_hands
+        ):
+            pane = f"hand_{subtask_issue_key}"
+        elif pane == "runner":
             if subtask_issue_key:
                 pane = f"agy-{str(subtask_issue_key).lower()}"
             elif thread_ts:
@@ -4415,30 +4879,35 @@ class IngressGateway:
                 except Exception as exc:
                     logger.debug(f"WebUI initial banner warning: {exc}")
 
+        stream_cancelled = [False]
+
         async def _worker_consumer() -> None:
             try:
                 async for item in stream_gen:
                     await event_queue.put(item)
             except asyncio.CancelledError:
-                pass
+                stream_cancelled[0] = True
             except Exception as exc:
                 await event_queue.put(exc)
             finally:
                 await event_queue.put(sentinel)
 
         driver_pid = getattr(getattr(getattr(session, "adapter", None), "process", None), "pid", None)
+        worker_task = asyncio.create_task(_worker_consumer())
         active_hand_metadata = {
             "pane_id": pane,
+            "task_id": getattr(session, "session_id", None) or pane,
             "command": effective_task,
             "pid": driver_pid or pid,
             "worker": effective_worker,
             "node": effective_node,
             "started_at": time.time(),
+            "worker_task": worker_task,
         }
         if session is not None:
+            session._cancelled_mid_turn = False
             session._active_backstage_hand = active_hand_metadata
 
-        worker_task = asyncio.create_task(_worker_consumer())
         start_time = time.time()
         acknowledged_yield = False
 
@@ -4702,7 +5171,41 @@ class IngressGateway:
                         await set_assistant_status(client, channel, thread_ts, "Synthesizing executive briefing...")
                     break
 
+        except asyncio.CancelledError:
+            stream_cancelled[0] = True
+            if session is not None:
+                session._cancelled_mid_turn = True
+            cur_t = asyncio.current_task()
+            if cur_t is not None and hasattr(cur_t, "uncancel"):
+                while cur_t.cancelling() > 0:
+                    cur_t.uncancel()
         finally:
+            was_cancelled = bool(
+                stream_cancelled[0]
+                or getattr(session, "_cancelled_mid_turn", False)
+                or (not accumulator.has_finish_event and getattr(session, "state", None) == SessionState.CLOSED)
+            )
+            if was_cancelled or accumulator.timed_out or accumulator.cancelled:
+                cancel_reason = str(getattr(session, "_last_cancel_reason", "") or "").lower()
+                is_timeout = bool(
+                    accumulator.timed_out
+                    or "timeout" in cancel_reason
+                    or "timed out" in (accumulator.error_message or "").lower()
+                    or "timeout" in (accumulator.error_message or "").lower()
+                )
+                salvaged_text = salvage_buffer_from_transcript(
+                    task_id=getattr(session, "session_id", None),
+                    session=session,
+                    accumulator=accumulator,
+                )
+                accumulator.cancelled = bool(was_cancelled or accumulator.cancelled)
+                accumulator.timed_out = is_timeout
+                accumulator.is_error = True
+                accumulator.turn_status = "TIMED_OUT" if (is_timeout and not was_cancelled) else "CANCELLED"
+                accumulator.final_response = salvaged_text
+                accumulator.output_tail = salvaged_text[-8000:]
+                if not accumulator.error_message:
+                    accumulator.error_message = salvaged_text
             if session is not None:
                 pending_node = getattr(session, "_pending_invariants_node", None)
                 post_conv_id = getattr(getattr(session, "adapter", None), "conversation_id", None)
@@ -4767,7 +5270,7 @@ class IngressGateway:
                         )
                         if inspect.isawaitable(res):
                             await res
-                        if not _is_mock_object(webui):
+                        if not _is_mock_object(webui) and not subtask_issue_key and not str(pane).startswith("hand_"):
                             async def _delayed_cleanup(p_id: str, n_id: str, w_ui: Any) -> None:
                                 try:
                                     await asyncio.sleep(120.0)
@@ -4824,7 +5327,7 @@ class IngressGateway:
             hand_id = ephemeral_hand_issue.get("id") or (
                 getattr(session, "linear_issue_id", None) if not sub_id and not getattr(session, "active_linear_parent_key", None) else None
             )
-            if sub_id:
+            if sub_ids := (subtask_ids if "subtask_ids" in locals() and subtask_ids else ([str(sub_id).strip()] if sub_id else [])):
                 try:
                     from golem.linear_bridge import LinearBridge
                     linear_bridge = self._get_linear_bridge()
@@ -4840,19 +5343,26 @@ class IngressGateway:
                             f"- **Outbox:** `~/.golem/outbox/{t_id}/`\n\n"
                             f"**Tail Output:**\n```\n{out_tail[-800:] if out_tail else '(empty)'}\n```"
                         )
+                        settle_thread_ref = _THREAD_REF.get() or (f"{channel}:{thread_ts}" if channel and thread_ts else "")
+                        _mark_plan_subtasks_settled(session, settle_thread_ref, sub_ids)
 
                         async def _settle_and_check():
                             try:
-                                res = await linear_bridge.settle_subtask_and_evaluate_parent(
-                                    subtask_id=sub_id,
-                                    settlement_receipt=receipt,
-                                    subtask_issue_id=sub_id,
-                                    exit_code=exit_c,
-                                    output_tail=out_tail,
-                                    pane_coordinate=coord,
-                                )
-                                if res.get("parent_settled"):
-                                    logger.info(f"All subtasks finished. Parent {res.get('parent_key')} marked Claimed Fixed.")
+                                parent_settled_any = False
+                                for s_id in sub_ids:
+                                    res = await linear_bridge.settle_subtask_and_evaluate_parent(
+                                        subtask_id=s_id,
+                                        settlement_receipt=receipt,
+                                        subtask_issue_id=s_id,
+                                        exit_code=exit_c,
+                                        output_tail=out_tail,
+                                        pane_coordinate=coord,
+                                    )
+                                    if isinstance(res, dict) and res.get("parent_settled"):
+                                        parent_settled_any = True
+                                        logger.info(f"All subtasks finished. Parent {res.get('parent_key')} marked Claimed Fixed.")
+                                if parent_settled_any:
+                                    _mark_plan_subtasks_settled(session, settle_thread_ref, sub_ids, parent_settled=True)
                             except Exception as ex:
                                 logger.debug(f"Linear subtask settlement failed in ingress: {ex}")
 
@@ -5483,6 +5993,13 @@ class IngressGateway:
                 ]
             if thread_ref:
                 _THREAD_PLAN_CACHE[thread_ref] = cached_plan
+            await self._register_planned_subtasks_on_webui(
+                plan.get("subtasks", []),
+                parent_key=plan.get("parent", {}).get("identifier", ""),
+                channel=channel,
+                thread_ts=thread_ts,
+                status="PLANNED",
+            )
             res_payload: Dict[str, Any] = {
                 "status": "PLAN_CREATED",
                 "parent_key": plan.get("parent", {}).get("identifier", ""),
@@ -5572,13 +6089,28 @@ class IngressGateway:
                 **sub_kwargs,
             )
             if isinstance(acc, dict):
+                acc = dict(acc)
+                acc.setdefault("target_node", tool_args.get("target_node") or "hermes")
+                acc.setdefault("cwd", tool_args.get("cwd"))
+                acc.setdefault("status", "SUCCESS")
+                acc.setdefault(
+                    "summary",
+                    str(acc.get("output_tail") or acc.get("output") or acc.get("error") or acc["status"])[-500:],
+                )
                 return acc
             return acc.get_structured_summary()
         elif tool_name == "dispatch_task":
             cmd = tool_args.get("command") or tool_args.get("task_description") or ""
             target_node = tool_args.get("target_node") or "hermes"
-            target_cwd = tool_args.get("cwd") or getattr(session, "target_cwd", None) or os.getcwd()
+            explicit_cwd = tool_args.get("cwd")
+            is_local = target_node.lower() in ("hermes", "localhost", "127.0.0.1", "fleet-control", "homelab-ops")
+            target_cwd = explicit_cwd if not is_local else (explicit_cwd or getattr(session, "target_cwd", None) or os.getcwd())
             worker = tool_args.get("worker") or get_default_hand_worker() or "agy"
+            extra_args = {
+                k: v
+                for k, v in tool_args.items()
+                if k not in ("command", "task_desc", "task_description", "target_node", "target_cwd", "cwd", "worker")
+            }
             acc = await self._execute_backstage_task(
                 command=cmd,
                 task_desc=cmd,
@@ -5590,9 +6122,17 @@ class IngressGateway:
                 channel=channel,
                 thread_ts=thread_ts,
                 worker=worker,
-                **tool_args,
+                **extra_args,
             )
             if isinstance(acc, dict):
+                acc = dict(acc)
+                acc.setdefault("target_node", target_node)
+                acc["cwd"] = explicit_cwd if not is_local else acc.get("cwd", target_cwd)
+                acc.setdefault("status", "SUCCESS")
+                acc.setdefault(
+                    "summary",
+                    str(acc.get("output_tail") or acc.get("output") or acc.get("error") or acc["status"])[-500:],
+                )
                 return acc
             return acc.get_structured_summary()
         return {"status": "ERROR", "error": f"Tool '{tool_name}' not dispatched via _execute_tool_call"}
@@ -5714,7 +6254,7 @@ class IngressGateway:
             elif not isinstance(err_code, int):
                 should_retry = True
 
-        if should_retry and model != get_architect_model():
+        if should_retry:
             self._broadcast_mouth_log(
                 f"[STRIKE 1] Call to {model} failed or returned empty; retrying on {model}...",
                 model=model,
@@ -5732,9 +6272,9 @@ class IngressGateway:
 
             if strike2_retry:
                 old_model = model
-                model = get_architect_model()
+                model = get_mouth_model() or get_workhorse_model()
                 self._broadcast_mouth_log(
-                    f"[ESCALATION] 2 strikes on {old_model} -> auto-escalating to {model} (Tier 1 Architect)...",
+                    f"[RETRY] 2 strikes on {old_model} -> retrying on {model}...",
                     model=model,
                 )
                 initial_resp = await self._call_gemini_api(payload=payload, model=model, api_key=api_key)
@@ -5758,7 +6298,10 @@ class IngressGateway:
 
         current_hop = 0
         executed_any_tool = False
-        pending_subtasks: List[str] = []
+        turn_thread_ref = _THREAD_REF.get() or (f"{channel}:{thread_ts}" if channel and thread_ts else "")
+        pending_subtasks: List[str] = _get_initial_pending_subtasks(session, turn_thread_ref)
+        settled_in_turn_subtasks: Set[str] = set()
+        dispatched_task_descriptions: List[str] = []
         last_fn_name = ""
         last_fn_args: Dict[str, Any] = {}
         last_tool_result: Dict[str, Any] = {}
@@ -5781,8 +6324,73 @@ class IngressGateway:
             session._turn_interim_ts = None
             session._turn_interim_seq = None
 
+        async def _reconcile_completed_subtasks_on_briefing(briefing_str: str) -> None:
+            """
+            When a single-sweep dispatch_task completes an approved plan and The Mouth
+            delivers the final Executive Briefing without further dispatches or errors,
+            settle any remaining pending subtasks from the active plan to Claimed Fixed.
+            """
+            nonlocal pending_subtasks
+            if last_fn_name not in ("dispatch_task", "dispatch_subtasks"):
+                return
+            if turn_status != "SUCCESS" or hop_budget_exhausted:
+                return
+            if getattr(accumulator, "has_awaiting_input", False):
+                return
+            to_settle: List[str] = []
+            for st_item in list(pending_subtasks) + _get_initial_pending_subtasks(session, turn_thread_ref):
+                st_clean = str(st_item).strip()
+                if st_clean and st_clean not in settled_in_turn_subtasks and st_clean not in to_settle:
+                    to_settle.append(st_clean)
+
+            if not to_settle:
+                if settled_in_turn_subtasks:
+                    _mark_plan_subtasks_settled(session, turn_thread_ref, list(settled_in_turn_subtasks))
+                return
+
+            for s_id in to_settle:
+                settled_in_turn_subtasks.add(s_id)
+                if s_id in pending_subtasks:
+                    pending_subtasks.remove(s_id)
+            if session is not None and (
+                "pending_subtasks" in getattr(session, "__dict__", {}) or not hasattr(session, "_mock_name")
+            ):
+                session.pending_subtasks = list(pending_subtasks)
+            _mark_plan_subtasks_settled(session, turn_thread_ref, list(settled_in_turn_subtasks))
+
+            try:
+                linear_bridge = self._get_linear_bridge()
+                t_id = getattr(session, "session_id", f"hand_{int(time.time())}")
+                out_tail = (full_output or briefing_str or "")[-800:]
+                coord = getattr(session, "runner_pane", None) or str(last_fn_args.get("target_node") or "hermes")
+                receipt = (
+                    f"### Subtask Hand Settled (`{coord}` — Single-Sweep Reconciliation)\n"
+                    f"- **Exit Code:** `0`\n"
+                    f"- **Task ID:** `{t_id}`\n"
+                    f"- **Outbox:** `~/.golem/outbox/{t_id}/`\n\n"
+                    f"**Tail Output:**\n```\n{out_tail if out_tail else '(empty)'}\n```"
+                )
+                parent_settled_any = False
+                for s_id in to_settle:
+                    res = await linear_bridge.settle_subtask_and_evaluate_parent(
+                        subtask_id=s_id,
+                        settlement_receipt=receipt,
+                        subtask_issue_id=s_id,
+                        exit_code=0,
+                        output_tail=out_tail,
+                        pane_coordinate=coord,
+                    )
+                    if isinstance(res, dict) and res.get("parent_settled"):
+                        parent_settled_any = True
+                        logger.info(f"All subtasks finished via reconciliation. Parent {res.get('parent_key')} marked Claimed Fixed.")
+                if parent_settled_any:
+                    _mark_plan_subtasks_settled(session, turn_thread_ref, list(settled_in_turn_subtasks), parent_settled=True)
+            except Exception as ex:
+                logger.debug(f"Linear single-sweep subtask reconciliation warning: {ex}")
+
         async def _deliver_final_briefing(briefing_str: str) -> None:
             nonlocal turn_interim_ts, turn_interim_seq
+            await _reconcile_completed_subtasks_on_briefing(briefing_str)
             acc_interim = (
                 accumulator.get("interim_message_ts")
                 if isinstance(accumulator, dict)
@@ -6076,6 +6684,13 @@ class IngressGateway:
                         parent_val = plan.get("parent")
                         if isinstance(parent_val, dict) and (parent_val.get("id") or parent_val.get("identifier")):
                             _THREAD_ISSUE_CACHE[thread_ref] = parent_val
+                    await self._register_planned_subtasks_on_webui(
+                        subtasks_data,
+                        parent_key=plan.get("parent", {}).get("identifier", ""),
+                        channel=channel,
+                        thread_ts=thread_ts,
+                        status="PLANNED",
+                    )
                     tool_result = {
                         "status": "PLAN_CREATED",
                         "parent_key": plan.get("parent", {}).get("identifier", ""),
@@ -6102,6 +6717,52 @@ class IngressGateway:
                             "runtime_telemetry": self._build_ticket_runtime_telemetry(parent),
                         })
                     tool_result = {"status": "SUCCESS", "tasks": formatted}
+                elif fn_name == "settle_linear_subtasks":
+                    bridge = self._get_linear_bridge()
+                    thread_ref = _THREAD_REF.get() or (f"{channel}:{thread_ts}" if channel and thread_ts else "")
+                    raw_keys = fn_args.get("issue_keys") or []
+                    issue_keys = [str(k).strip() for k in raw_keys if str(k).strip()]
+                    if not issue_keys:
+                        issue_keys = list(pending_subtasks) or _get_initial_pending_subtasks(session, thread_ref)
+                    summary_str = str(fn_args.get("completion_summary") or "Completed and verified by Golem.")
+                    coord = getattr(session, "runner_pane", None) or "hermes"
+                    receipt = (
+                        f"### Subtask Settled (`{coord}`)\n"
+                        f"- **Exit Code:** `0`\n"
+                        f"- **Summary:** {summary_str}\n"
+                    )
+                    settled_keys: List[str] = []
+                    parent_settled_any = False
+                    for s_id in issue_keys:
+                        res = await bridge.settle_subtask_and_evaluate_parent(
+                            subtask_id=s_id,
+                            settlement_receipt=receipt,
+                            subtask_issue_id=s_id,
+                            exit_code=0,
+                            output_tail=summary_str,
+                            pane_coordinate=coord,
+                        )
+                        settled_keys.append(s_id)
+                        settled_in_turn_subtasks.add(s_id)
+                        if s_id in pending_subtasks:
+                            pending_subtasks.remove(s_id)
+                        if isinstance(res, dict) and res.get("parent_settled"):
+                            parent_settled_any = True
+                    if session is not None and (
+                        "pending_subtasks" in getattr(session, "__dict__", {}) or not hasattr(session, "_mock_name")
+                    ):
+                        session.pending_subtasks = list(pending_subtasks)
+                    _mark_plan_subtasks_settled(
+                        session,
+                        thread_ref,
+                        list(settled_in_turn_subtasks),
+                        parent_settled=parent_settled_any,
+                    )
+                    tool_result = {
+                        "status": "SUCCESS",
+                        "settled_keys": settled_keys,
+                        "parent_settled": parent_settled_any,
+                    }
                 elif fn_name == "approve_linear_task":
                     from golem.linear_bridge import LinearBridge
                     bridge = self._get_linear_bridge()
@@ -6157,6 +6818,18 @@ class IngressGateway:
                         f"Mouth dispatched subtasks to backstage: parent={parent_key}, "
                         f"mode={mode}, count={len(subtasks_list)}"
                     )
+                    for st_item in subtasks_list:
+                        if isinstance(st_item, dict):
+                            if st_item.get("issue_key"):
+                                settled_in_turn_subtasks.add(str(st_item["issue_key"]).strip())
+                                if st_item["issue_key"] in pending_subtasks:
+                                    pending_subtasks.remove(st_item["issue_key"])
+                            if st_item.get("task_brief"):
+                                dispatched_task_descriptions.append(str(st_item["task_brief"]))
+                    if session is not None and (
+                        "pending_subtasks" in getattr(session, "__dict__", {}) or not hasattr(session, "_mock_name")
+                    ):
+                        session.pending_subtasks = list(pending_subtasks)
                     sub_kwargs = {k: v for k, v in fn_args.items() if k not in ("parent_issue_key", "execution_mode", "subtasks")}
                     natural_ack = "\n".join(text_parts).strip()
                     accumulator = await self._execute_backstage_task(
@@ -6174,19 +6847,44 @@ class IngressGateway:
                     )
                 else:
                     task_desc = compose_hand_brief(fn_args.get("task_description"), fn_args.get("command")) or prompt
+                    if task_desc:
+                        dispatched_task_descriptions.append(str(task_desc))
                     worker = fn_args.get("worker") or get_default_hand_worker() or "agy"
                     raw_target = fn_args.get("target_node")
                     target_node = raw_target or "hermes"
-                    target_cwd = fn_args.get("cwd") or getattr(session, "target_cwd", None) or os.getcwd()
+                    explicit_cwd = fn_args.get("cwd")
+                    is_local_node = target_node.lower() in ("hermes", "localhost", "127.0.0.1", "fleet-control", "homelab-ops")
+                    target_cwd = explicit_cwd if not is_local_node else (explicit_cwd or getattr(session, "target_cwd", None) or os.getcwd())
                     precedent_status = fn_args.get("precedent_status")
                     precedent_source = fn_args.get("precedent_source")
                     subtask_issue_id = fn_args.get("subtask_issue_id")
-                    if not subtask_issue_id and pending_subtasks:
+                    raw_subtask_ids = fn_args.get("subtask_issue_ids")
+                    bound_subtask_ids: List[str] = []
+                    if isinstance(raw_subtask_ids, list):
+                        for item_id in raw_subtask_ids:
+                            clean_id = str(item_id).strip()
+                            if clean_id and clean_id not in bound_subtask_ids:
+                                bound_subtask_ids.append(clean_id)
+                    if subtask_issue_id and str(subtask_issue_id).strip():
+                        clean_single = str(subtask_issue_id).strip()
+                        if clean_single not in bound_subtask_ids:
+                            bound_subtask_ids.insert(0, clean_single)
+                    elif bound_subtask_ids:
+                        subtask_issue_id = bound_subtask_ids[0]
+                        fn_args["subtask_issue_id"] = subtask_issue_id
+                    elif pending_subtasks:
                         subtask_issue_id = pending_subtasks.pop(0)
                         fn_args["subtask_issue_id"] = subtask_issue_id
-                    elif subtask_issue_id and subtask_issue_id in pending_subtasks:
-                        pending_subtasks.remove(subtask_issue_id)
-                    if session is not None and hasattr(session, "pending_subtasks"):
+                        bound_subtask_ids.append(subtask_issue_id)
+
+                    for b_id in bound_subtask_ids:
+                        if b_id in pending_subtasks:
+                            pending_subtasks.remove(b_id)
+                        settled_in_turn_subtasks.add(b_id)
+
+                    if session is not None and (
+                        "pending_subtasks" in getattr(session, "__dict__", {}) or not hasattr(session, "_mock_name")
+                    ):
                         session.pending_subtasks = list(pending_subtasks)
 
                     natural_ack = "\n".join(text_parts).strip()
@@ -6194,6 +6892,10 @@ class IngressGateway:
                         f"Mouth dispatched task to backstage: '{task_desc[:60]}' "
                         f"(worker={worker}, target={target_node}, cwd={target_cwd}, precedent={precedent_status}, subtask={subtask_issue_id})"
                     )
+
+                    extra_dispatch_kwargs: Dict[str, Any] = {}
+                    if len(bound_subtask_ids) > 1:
+                        extra_dispatch_kwargs["subtask_issue_ids"] = bound_subtask_ids
 
                     # Execute backstage silently with 3.0s yield
                     accumulator = await self._execute_backstage_task(
@@ -6213,6 +6915,7 @@ class IngressGateway:
                         precedent_source=precedent_source,
                         subtask_issue_id=subtask_issue_id,
                         natural_ack_text=natural_ack,
+                        **extra_dispatch_kwargs,
                     )
 
                 if fn_name in ("dispatch_task", "dispatch_subtasks"):
@@ -6231,39 +6934,97 @@ class IngressGateway:
                         if session is not None and not getattr(accumulator, "already_running_reentrant", False):
                             session._turn_interim_ts = turn_interim_ts
                     # Unpack accumulator result (handles both accumulator instance and mock dict return)
+                    resolved_target_node = target_node if "target_node" in locals() else (fn_args.get("target_node") or "hermes")
+                    resolved_cwd = target_cwd if "target_cwd" in locals() else fn_args.get("cwd")
                     if isinstance(accumulator, dict):
-                        acc_status = accumulator.get("status", "SUCCESS")
+                        is_err_flag = bool(
+                            accumulator.get("is_error")
+                            or accumulator.get("timed_out")
+                            or accumulator.get("cancelled")
+                        )
+                        default_status = (
+                            "CANCELLED"
+                            if accumulator.get("cancelled")
+                            else ("TIMED_OUT" if accumulator.get("timed_out") else ("ERROR" if is_err_flag else "SUCCESS"))
+                        )
+                        acc_status = accumulator.get("status") or default_status
+                        if is_err_flag and acc_status == "SUCCESS":
+                            acc_status = default_status
                         acc_output = accumulator.get("output") or accumulator.get("output_tail") or ""
                         has_awaiting_input = bool(accumulator.get("has_awaiting_input", False))
                         awaiting_prompt = str(accumulator.get("awaiting_input_prompt", ""))
+                        err_text = str(accumulator.get("error", ""))
+                        err_lower = err_text.lower()
+                        timed_out_flag = bool(
+                            accumulator.get("timed_out")
+                            or acc_status in ("TIMEOUT", "TIMED_OUT")
+                            or "timeout" in err_lower
+                            or "timed out" in err_lower
+                        )
+                        cancelled_flag = bool(
+                            accumulator.get("cancelled")
+                            or acc_status in ("CANCELLED", "CANCELED")
+                        )
+                        is_error_val = bool(
+                            is_err_flag
+                            or timed_out_flag
+                            or cancelled_flag
+                            or acc_status in ("ERROR", "FAILED", "TIMEOUT", "TIMED_OUT", "CANCELLED", "CANCELED")
+                        )
                         acc_summary = {
+                            "target_node": accumulator.get("target_node") or resolved_target_node,
+                            "cwd": accumulator.get("cwd") if "cwd" in accumulator else resolved_cwd,
                             "status": acc_status,
+                            "summary": accumulator.get("summary") or (acc_output[-500:] if acc_output else (err_text or acc_status)),
                             "output_tail": acc_output[-8000:] if acc_output else "",
                             "duration_seconds": accumulator.get("duration_seconds", 1.0),
                             "tools_executed_count": accumulator.get("tools_executed_count", 1),
                             "tool_summary": accumulator.get("tool_summary", []),
                             "has_awaiting_input": has_awaiting_input,
                             "awaiting_input_prompt": awaiting_prompt,
-                            "error": accumulator.get("error", ""),
+                            "error": err_text,
+                            "is_error": is_error_val,
+                            "timed_out": timed_out_flag,
+                            "cancelled": cancelled_flag,
                         }
                         if acc_status == "CONTRACT_VIOLATION":
                             turn_status = "ERROR"
                             error_msg = accumulator.get("error", "Memory contract violation")
                             full_output = error_msg
+                        elif is_error_val:
+                            turn_status = "ERROR"
+                            error_msg = err_text or acc_output or acc_status
+                            full_output = acc_output or err_text
                         else:
                             turn_status = acc_status
-                            error_msg = accumulator.get("error", "")
+                            error_msg = err_text
                             full_output = acc_output
                     elif accumulator is not None:
                         acc_status = getattr(accumulator, "turn_status", "SUCCESS")
-                        acc_summary = accumulator.get_structured_summary() if hasattr(accumulator, "get_structured_summary") else {"status": acc_status, "output_tail": str(getattr(accumulator, "final_response", ""))[-8000:]}
+                        if not getattr(accumulator, "target_node", None):
+                            accumulator.target_node = resolved_target_node
+                        if getattr(accumulator, "cwd", None) is None and resolved_cwd is not None:
+                            accumulator.cwd = resolved_cwd
+                        acc_summary = accumulator.get_structured_summary() if hasattr(accumulator, "get_structured_summary") else {
+                            "target_node": resolved_target_node,
+                            "cwd": resolved_cwd,
+                            "status": acc_status,
+                            "summary": str(getattr(accumulator, "final_response", ""))[-500:],
+                            "output_tail": str(getattr(accumulator, "final_response", ""))[-8000:],
+                        }
                         has_awaiting_input = getattr(accumulator, "has_awaiting_input", False)
                         awaiting_prompt = getattr(accumulator, "awaiting_input_prompt", "")
-                        turn_status = acc_status
+                        turn_status = "ERROR" if acc_summary.get("is_error") else acc_status
                         error_msg = getattr(accumulator, "error_message", "")
                         full_output = accumulator.get_full_output() if hasattr(accumulator, "get_full_output") else str(getattr(accumulator, "final_response", ""))
                     else:
-                        acc_summary = {"status": "SUCCESS", "output_tail": ""}
+                        acc_summary = {
+                            "target_node": resolved_target_node,
+                            "cwd": resolved_cwd,
+                            "status": "SUCCESS",
+                            "summary": "",
+                            "output_tail": "",
+                        }
                         turn_status = "SUCCESS"
                         has_awaiting_input = False
                         awaiting_prompt = ""
@@ -6272,7 +7033,7 @@ class IngressGateway:
                     if fn_name == "dispatch_task" and "task_desc" in locals():
                         self._record_hand_result_to_linear(task_desc, target_node, acc_summary)
 
-                    if turn_status in ("ERROR", "CONTRACT_VIOLATION", "FAILED"):
+                    if turn_status in ("ERROR", "CONTRACT_VIOLATION", "FAILED", "TIMED_OUT", "CANCELLED"):
                         dispatch_repair_attempts += 1
                     else:
                         dispatch_repair_attempts = 0
@@ -6289,12 +7050,39 @@ class IngressGateway:
                 logger.error(f"[{error_ref}] Tool execution '{fn_name}' failed: {tool_exc}", exc_info=True)
                 tool_result = {
                     "status": "ERROR",
+                    "is_error": True,
+                    "timed_out": isinstance(tool_exc, asyncio.TimeoutError) or "timeout" in str(tool_exc).lower(),
                     "error": str(tool_exc),
                     "error_type": type(tool_exc).__name__,
                     "error_reference": error_ref,
                 }
                 turn_status = "ERROR"
                 error_msg = str(tool_exc)
+
+            if (
+                session is not None
+                and (getattr(session, "_cancelled_mid_turn", False) or getattr(session, "state", None) == SessionState.CLOSED)
+                and isinstance(tool_result, dict)
+            ):
+                cancel_reason = str(getattr(session, "_last_cancel_reason", "") or "").lower()
+                tool_result["cancelled"] = True
+                tool_result["is_error"] = True
+                if "timeout" in cancel_reason:
+                    tool_result["timed_out"] = True
+                if tool_result.get("status") in (None, "", "SUCCESS", "RUNNING"):
+                    tool_result["status"] = "TIMED_OUT" if tool_result.get("timed_out") else "CANCELLED"
+                existing_tail = str(tool_result.get("output_tail") or tool_result.get("output") or "")
+                if SALVAGE_WARNING_PREFIX.strip() not in existing_tail:
+                    salvaged = salvage_buffer_from_transcript(
+                        task_id=getattr(session, "session_id", None),
+                        session=session,
+                        accumulator=tool_result,
+                    )
+                    tool_result["output_tail"] = salvaged[-8000:]
+                    tool_result["summary"] = salvaged[-500:]
+                    if not tool_result.get("error"):
+                        tool_result["error"] = salvaged
+                turn_status = "ERROR"
 
             last_tool_result = tool_result
 
@@ -6353,14 +7141,19 @@ class IngressGateway:
             working_contents.append(sanitize_model_turn_for_history({"parts": model_parts}))
             working_contents.append({"role": "user", "parts": [fn_resp_part]})
 
-            # If the executed tool was a chainable tool or there are pending subtasks to dispatch, allow chaining in mode="AUTO"
-            is_chainable = (fn_name in CHAINABLE_TOOLS) or (fn_name == "dispatch_task" and bool(pending_subtasks))
-            if fn_name == "dispatch_task" and dispatch_repair_attempts > 2:
-                is_chainable = False
-            if fn_name == "dispatch_task" and getattr(accumulator, "already_running_reentrant", False):
-                is_chainable = False
-            if fn_name == "check_eyes" and isinstance(tool_result, dict) and str(tool_result.get("state", "")).upper() == "RUNNING":
-                is_chainable = False
+            # Circuit Breaker: Stop multi-hop chaining immediately on error, timeout, or cancellation
+            should_chain = should_chain_tool(
+                fn_name=fn_name,
+                tool_result=tool_result,
+                pending_subtasks=pending_subtasks,
+                repair_attempts=dispatch_repair_attempts,
+                already_running_reentrant=bool(getattr(accumulator, "already_running_reentrant", False)),
+            )
+            if isinstance(tool_result, dict) and (
+                tool_result.get("is_error") or tool_result.get("timed_out") or tool_result.get("cancelled")
+            ):
+                should_chain = False
+            is_chainable = should_chain
 
             if fn_name in READ_ONLY_HOP_TOOLS:
                 consecutive_read_only += 1
@@ -6665,7 +7458,11 @@ class IngressGateway:
             "If a task encountered an error or failed, explain the diagnosis and next steps directly to Carl in clean Slack mrkdwn text.\n"
             "6. THE IRON LAW OF EXTERNAL INTEGRATIONS (NO SILENT MOCKS): Never claim an external integration action "
             "is 'Staged', 'Deployed', or 'Sent' unless the tool output proves the external target system confirmed the state change "
-            "via a verified network response—never a local cache write or synthetic fallback pretending to be remote state."
+            "via a verified network response—never a local cache write or synthetic fallback pretending to be remote state.\n"
+            "7. TARGET NODE & WORKSPACE CONTEXT GROUNDING: When summarizing task results, ground your analysis strictly "
+            "in the output of the target node specified in the tool call (target_node). If a task executed on a remote node "
+            "(e.g., desktop-pc, oci-machine, personal-laptop), never cite local git status, recent commits, or filesystem "
+            "changes from hermes unless explicitly verified on that target node."
         )
         if budget_note:
             synthesis_directive += "\n\n" + budget_note
@@ -7096,17 +7893,31 @@ async def _execute_backstage_task(
             yield_timeout=3.0,
             **kwargs,
         )
+        out_tail = (
+            getattr(handle, "stdout", "")[-500:]
+            if getattr(handle, "stdout", None)
+            else "Process spawned in background."
+        )
+        raw_handle_status = str(getattr(handle, "status", "")).lower()
+        norm_status = "RUNNING" if raw_handle_status == "running" else "SUCCESS"
         return {
-            "status": "RUNNING" if getattr(handle, "status", "") == "running" else "COMPLETED",
+            "target_node": target_node,
+            "cwd": cwd,
+            "status": norm_status,
+            "summary": out_tail,
             "task_id": getattr(handle, "task_id", ""),
             "pane": getattr(handle, "pane", ""),
-            "target_node": target_node,
-            "output_tail": getattr(handle, "stdout", "")[-500:] if getattr(handle, "stdout", None) else "Process spawned in background.",
+            "output_tail": out_tail,
         }
     except Exception as exc:
         logger.error(f"Backstage Task Dispatch failed: {exc}", exc_info=True)
         return {
+            "target_node": target_node,
+            "cwd": cwd,
             "status": "ERROR",
+            "summary": str(exc),
+            "is_error": True,
+            "timed_out": isinstance(exc, asyncio.TimeoutError) or "timeout" in str(exc).lower(),
             "error": str(exc),
             "error_type": exc.__class__.__name__,
         }
@@ -7222,19 +8033,37 @@ async def execute_tool(
             **kwargs,
         )
         if isinstance(res, BackstageExecutionAccumulator):
+            raw_out = getattr(res, "raw_output", None) or res.get_full_output()
+            tail_str = raw_out[-500:] if raw_out else "Process spawned in background."
+            res_status = getattr(res, "status", None) or getattr(res, "turn_status", "SUCCESS")
+            norm_status = "RUNNING" if str(res_status).lower() == "running" else (res_status if res_status in ("SUCCESS", "ERROR", "CANCELLED", "TIMED_OUT") else "SUCCESS")
             return {
-                "status": "RUNNING" if res.status == "running" else "COMPLETED",
-                "task_id": res.task_id,
-                "pane": res.pane,
                 "target_node": target_node,
-                "output_tail": res.raw_output[-500:] if res.raw_output else "Process spawned in background.",
+                "cwd": cwd,
+                "status": norm_status,
+                "summary": tail_str,
+                "task_id": getattr(res, "task_id", ""),
+                "pane": getattr(res, "pane", ""),
+                "output_tail": tail_str,
+                "is_error": bool(getattr(res, "is_error", False)),
+                "timed_out": bool(getattr(res, "timed_out", False)),
+                "cancelled": bool(getattr(res, "cancelled", False)),
             }
+        if isinstance(res, dict):
+            res = dict(res)
+            res.setdefault("target_node", target_node)
+            res.setdefault("cwd", cwd)
+            res.setdefault("status", "SUCCESS")
+            res.setdefault(
+                "summary",
+                str(res.get("output_tail") or res.get("output") or res.get("message") or res.get("error") or res["status"])[-500:],
+            )
         return res
     if tool_name == "dispatch_subtasks":
         parent_key = tool_args.get("parent_issue_key")
         mode = tool_args.get("execution_mode", "parallel")
         subtasks_list = tool_args.get("subtasks", [])
-        return await _execute_backstage_task(
+        res = await _execute_backstage_task(
             parent_issue_key=parent_key,
             execution_mode=mode,
             subtasks=subtasks_list,
@@ -7242,6 +8071,18 @@ async def execute_tool(
             gateway=gateway,
             **kwargs,
         )
+        if isinstance(res, BackstageExecutionAccumulator):
+            return res.get_structured_summary()
+        if isinstance(res, dict):
+            res = dict(res)
+            res.setdefault("target_node", tool_args.get("target_node") or "hermes")
+            res.setdefault("cwd", tool_args.get("cwd"))
+            res.setdefault("status", "SUCCESS")
+            res.setdefault(
+                "summary",
+                str(res.get("output_tail") or res.get("output") or res.get("message") or res.get("error") or res["status"])[-500:],
+            )
+        return res
     if gateway is not None and hasattr(gateway, "_execute_tool_call"):
         return await gateway._execute_tool_call(
             tool_name=tool_name,
@@ -7348,6 +8189,7 @@ async def run_conversational_turn(
         working_contents.append(sanitize_model_turn_for_history(candidate))
 
         # Execute all tool calls emitted in this hop
+        circuit_breaker_tripped = False
         for fn in function_calls:
             tool_name = fn.get("name")
             tool_args = fn.get("args", {})
@@ -7361,7 +8203,12 @@ async def run_conversational_turn(
                 tool_result = await execute_tool(tool_name, tool_args, session_id=session_id)
             except Exception as exc:
                 logger.error(f"Tool execution failed for '{tool_name}': {exc}", exc_info=True)
-                tool_result = {"status": "ERROR", "error": str(exc), "error_type": exc.__class__.__name__}
+                tool_result = {
+                    "status": "ERROR",
+                    "is_error": True,
+                    "error": str(exc),
+                    "error_type": exc.__class__.__name__,
+                }
 
             # Return tool response to the model
             working_contents.append({
@@ -7369,7 +8216,20 @@ async def run_conversational_turn(
                 "parts": [{"functionResponse": {"name": tool_name, "response": tool_result}}],
             })
 
-    # If max hops exhausted, force one final pass with mode='NONE'
+            # Circuit Breaker: Stop multi-hop chaining immediately on error, timeout, or cancellation
+            if isinstance(tool_result, dict) and (
+                tool_result.get("is_error")
+                or tool_result.get("timed_out")
+                or tool_result.get("cancelled")
+                or not should_chain_tool(tool_name or "", tool_result)
+            ):
+                circuit_breaker_tripped = True
+                break
+
+        if circuit_breaker_tripped:
+            break
+
+    # If max hops exhausted or circuit breaker tripped, force one final pass with mode='NONE'
     final_payload = await call_gemini_api(
         contents=working_contents,
         tools=tools,
@@ -7388,6 +8248,9 @@ __all__ = [
     "extract_candidate_parts",
     "extract_candidate_text",
     "BackstageExecutionAccumulator",
+    "SALVAGE_WARNING_PREFIX",
+    "salvage_buffer_from_transcript",
+    "should_chain_tool",
     "DISPATCH_TASK_TOOL_DECLARATION",
     "DISPATCH_SUBTASKS_TOOL_DECLARATION",
     "CONSULT_MEMORY_TOOL_DECLARATION",
@@ -7396,6 +8259,7 @@ __all__ = [
     "PROPOSE_MEMORY_UPDATE_TOOL_DECLARATION",
     "PLAN_TASK_WITH_SUBTASKS_DECLARATION",
     "CHECK_LINEAR_TASK_STATUS_DECLARATION",
+    "SETTLE_LINEAR_SUBTASKS_DECLARATION",
     "APPROVE_LINEAR_TASK_DECLARATION",
     "get_mouth_tools_declaration",
     "call_gemini_api",

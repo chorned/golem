@@ -187,7 +187,7 @@ class TestModelAffinityAndRouting(unittest.IsolatedAsyncioTestCase):
 
     def test_tier_model_resolution(self):
         """Verify Tier 1, Tier 2, Tier 3 resolution defaults and overrides."""
-        self.assertEqual(get_architect_model(), "gemini-4-argon")
+        self.assertIn(get_architect_model(), ("gemini-3.8-flash", "gemini-3.8-flash-high"))
         self.assertEqual(get_workhorse_model(), "gemini-3.8-flash")
         self.assertEqual(get_sentinel_model(), "gemini-3.5-flash-lite")
 
@@ -201,17 +201,44 @@ class TestModelAffinityAndRouting(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(get_sentinel_model(), "custom-sentinel-model")
 
     def test_route_mouth_turn_model(self):
-        """Verify routing between Tier 1 Architect and Tier 2 Workhorse."""
+        """Verify routing always stays on gemini-3.8-flash (zero keyword escalation to gemini-4-argon)."""
         # Routine check-ins and fleet inquiries route to Tier 2 Workhorse
         self.assertEqual(route_mouth_turn_model("Hello, how's our fleet doing today?"), get_workhorse_model())
         self.assertEqual(route_mouth_turn_model("Check docker status on hermes"), get_workhorse_model())
 
-        # High-complexity architectural tasks route to Tier 1 Architect
-        self.assertEqual(route_mouth_turn_model("Please design a multi-phase architecture for the database migration"), get_architect_model())
-        self.assertEqual(route_mouth_turn_model("Refactor the ingress gateway state machine to eliminate race conditions"), get_architect_model())
+        # Architectural and refactor tasks do NOT escalate to gemini-4-argon; stay on gemini-3.8-flash
+        self.assertEqual(route_mouth_turn_model("Please design a multi-phase architecture for the database migration"), get_workhorse_model())
+        self.assertEqual(route_mouth_turn_model("Refactor the ingress gateway state machine to eliminate race conditions"), get_workhorse_model())
 
         # Explicit test patch / override is respected
         self.assertEqual(route_mouth_turn_model("Hello", explicit_model="test-mock-model"), "test-mock-model")
+
+        # Markdown filenames or stale thread history do NOT lock turn onto Architect
+        self.assertEqual(
+            route_mouth_turn_model("Please read docs/sensory-architecture.md and summarize it"),
+            get_workhorse_model(),
+        )
+        hydrated_stale_thread = (
+            "[Linear working notes: CHO-100 \"System Architecture Refactor\" (In Progress)\n]\n\n"
+            "[Previous Slack thread context:]\n"
+            "User: Let's refactor the gateway architecture.\n"
+            "Assistant (Golem): Done.\n"
+            "User: Can you check the logs on hermes?\n"
+            "Assistant (Golem): Which service?\n"
+            "[End of previous thread context; current user message follows:]\n\n"
+            "docker"
+        )
+        self.assertEqual(route_mouth_turn_model(hydrated_stale_thread), get_workhorse_model())
+
+        # Follow-up with architectural words still stays on Workhorse (zero Argon escalation)
+        hydrated_followup_thread = (
+            "[Previous Slack thread context:]\n"
+            "User: Please design a multi-phase architecture for the sensory bus.\n"
+            "Assistant (Golem): Here is the initial sketch.\n"
+            "[End of previous thread context; current user message follows:]\n\n"
+            "What about thread safety?"
+        )
+        self.assertEqual(route_mouth_turn_model(hydrated_followup_thread), get_workhorse_model())
 
     async def test_linear_ticket_nudge_routes_to_workhorse(self):
         """Verify synthesize_linear_ticket_nudge routes to get_workhorse_model()."""
@@ -292,8 +319,8 @@ class TestModelAffinityAndRouting(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(called_models[0], "gemini-3.8-flash")
         # Strike 1 retry on gemini-3.8-flash (fails)
         self.assertEqual(called_models[1], "gemini-3.8-flash")
-        # Strike 2 auto-escalates to gemini-4-argon (succeeds)
-        self.assertEqual(called_models[2], "gemini-4-argon")
+        # Strike 2 retries on gemini-3.8-flash without escalating to gemini-4-argon (succeeds)
+        self.assertEqual(called_models[2], "gemini-3.8-flash")
 
 
 class TestToolOutputCompaction(unittest.TestCase):
@@ -336,6 +363,16 @@ class TestToolOutputCompaction(unittest.TestCase):
         compacted_eyes = compact_tool_output("check_eyes", eyes_result)
         eye_lines = compacted_eyes["buffer_tail"].splitlines()
         self.assertEqual(len(eye_lines), 100)
+
+        tail_result = {"status": "SUCCESS", "output_tail": many_lines}
+        compacted_tail = compact_tool_output("dispatch_task", tail_result)
+        self.assertEqual(len(compacted_tail["output_tail"].splitlines()), 100)
+        self.assertTrue(compacted_tail.get("output_tail_truncated"))
+
+        big_wiki = "\n".join([f"wiki line {i}: detailed runbook content and instructions" for i in range(300)])
+        compacted_mem = compact_tool_output("consult_memory", {"status": "SUCCESS", "content": big_wiki})
+        self.assertTrue(compacted_mem.get("compacted"))
+        self.assertLess(len(compacted_mem["content"].splitlines()), 160)
 
     def test_compact_plan_task_with_subtasks(self):
         """Verify plan_task_with_subtasks prunes verbose internal schemas and keeps key, title, state, url."""

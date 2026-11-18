@@ -276,20 +276,21 @@ def get_engine_fallback_models(engine: Optional[str] = None) -> list[str]:
 
 def get_architect_model() -> str:
     """
-    Resolve Tier 1 Architect / Liaison model (default: gemini-4-argon).
+    Resolve Tier 1 Architect / Liaison model (default: gemini-3.8-flash).
     Resolves from GOLEM_MODEL_ARCHITECT, GOLEM_ARCHITECT_MODEL, or ARCHITECT_MODEL.
+    Strictly filters out gemini-4-argon to prevent cost escalations.
     """
     candidates = ["GOLEM_MODEL_ARCHITECT", "GOLEM_ARCHITECT_MODEL", "ARCHITECT_MODEL"]
     for var in candidates:
         val = (os.environ.get(var) or "").strip()
-        if val:
+        if val and val != "gemini-4-argon":
             return val
     file_env = _get_file_env()
     for var in candidates:
         val = (file_env.get(var) or "").strip()
-        if val:
+        if val and val != "gemini-4-argon":
             return val
-    return "gemini-4-argon"
+    return get_mouth_model() or "gemini-3.8-flash"
 
 
 def get_workhorse_model() -> str:
@@ -357,8 +358,8 @@ def get_mouth_fallback_models() -> list[str]:
     """
     Resolve ordered, comma-separated quota-fallback model list for Mouth.
     Resolves from GOLEM_MOUTH_FALLBACK_MODELS or MOUTH_FALLBACK_MODELS
-    (via os.environ then _get_file_env()). If unset while get_mouth_model()
-    is 'gemini-4-argon', defaults to ['gemini-3.8-flash'].
+    (via os.environ then _get_file_env()).
+    Strictly filters out gemini-4-argon.
     """
     candidates = ["GOLEM_MOUTH_FALLBACK_MODELS", "MOUTH_FALLBACK_MODELS"]
     raw = ""
@@ -376,12 +377,14 @@ def get_mouth_fallback_models() -> list[str]:
                 break
 
     if raw:
-        return [m.strip() for m in raw.split(",") if m.strip()]
+        models = [m.strip() for m in raw.split(",") if m.strip() and m.strip() != "gemini-4-argon"]
+        if models:
+            return models
 
     if get_mouth_model() == "gemini-4-argon":
         return ["gemini-3.8-flash"]
 
-    return []
+    return ["gemini-flash-lite-latest"]
 
 
 def get_eyes_model() -> str:

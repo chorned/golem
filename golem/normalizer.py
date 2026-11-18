@@ -92,6 +92,96 @@ MARKDOWN_IMAGE_PATTERN = re.compile(
     r"!\[([^\]\r\n]*)\]\(([^\s()]+(?:\([^\s()]*\)[^\s()]*)*(?:\s+[\"\x27][^\"\x27]*[\"\x27])?)\)"
 )
 
+# Inline/display LaTeX math candidate spans ($...$ or $$...$$) on a single line
+LATEX_MATH_SPAN_PATTERN = re.compile(r"\${1,2}([^\$\r\n]{1,120}?)\${1,2}")
+
+_LATEX_SYMBOL_MAP = (
+    (r"\leftrightarrow", "↔"),
+    (r"\Leftrightarrow", "⇔"),
+    (r"\rightarrow", "→"),
+    (r"\leftarrow", "←"),
+    (r"\Rightarrow", "⇒"),
+    (r"\Leftarrow", "⇐"),
+    (r"\approx", "≈"),
+    (r"\times", "×"),
+    (r"\infty", "∞"),
+    (r"\alpha", "α"),
+    (r"\delta", "δ"),
+    (r"\Delta", "Δ"),
+    (r"\theta", "θ"),
+    (r"\lambda", "λ"),
+    (r"\sigma", "σ"),
+    (r"\omega", "ω"),
+    (r"\Omega", "Ω"),
+    (r"\cdot", "·"),
+    (r"\beta", "β"),
+    (r"\gamma", "γ"),
+    (r"\neq", "≠"),
+    (r"\leq", "≤"),
+    (r"\geq", "≥"),
+    (r"\div", "÷"),
+    (r"\to", "→"),
+    (r"\le", "≤"),
+    (r"\ge", "≥"),
+    (r"\ne", "≠"),
+    (r"\pm", "±"),
+    (r"\mp", "∓"),
+    (r"\mu", "μ"),
+    (r"\pi", "π"),
+)
+
+
+def _is_latex_math_span(inner: str) -> bool:
+    """
+    Return True if a $...$ candidate span represents LaTeX math rather than currency ($100)
+    or shell variables ($HOME).
+    """
+    if not inner or "\x00FM_CODE_" in inner:
+        return False
+    # 1. Contains any LaTeX backslash command (\to, \text, \circ, \le, etc.) or superscript/subscript
+    if re.search(r"\\[a-zA-Z]+|\^\s*(?:\{\\?circ\}|\\?circ|\{[0-9a-zA-Z+\-]+\}|[0-9a-zA-Z])", inner):
+        return True
+    # 2. Compact algebraic expression (e.g. "R + 18", "x = 5") that does not start with digits + prose
+    if re.match(r"^[A-Za-z]\s*[\+\-\*/=<>]\s*[A-Za-z0-9]+(?:\s*(?:px|deg|ms|s|%))?$", inner.strip()):
+        return True
+    return False
+
+
+def transpile_latex_math_to_unicode(text: str) -> str:
+    """
+    Convert inline LaTeX math spans ($R + 18\\text{px}$, $360^\\circ \\to 0^\\circ$, $\\le 45$)
+    into clean Unicode text for Slack mrkdwn while preserving currency ($100) and shell vars ($HOME).
+    """
+    if not text or "$" not in text:
+        return text
+
+    def _math_repl(match: re.Match) -> str:
+        inner = match.group(1)
+        if not _is_latex_math_span(inner):
+            return match.group(0)
+        converted = inner
+        # Unwrap \text{...}, \mathrm{...}, \textbf{...}, \textit{...}, \texttt{...}, \mathbf{...}
+        converted = re.sub(
+            r"\\(?:text|mathrm|textbf|textit|texttt|mathbf)\{([^\}]*)\}",
+            r"\1",
+            converted,
+        )
+        # Convert degree notations: ^{\circ}, ^\circ, \circ -> °
+        converted = re.sub(r"\^\s*\{\\circ\}|\^\s*\\circ|\\circ(?![a-zA-Z])", "°", converted)
+        # Convert common LaTeX symbols
+        for latex_cmd, uni_char in _LATEX_SYMBOL_MAP:
+            converted = re.sub(rf"{re.escape(latex_cmd)}(?![a-zA-Z])", uni_char, converted)
+        # Unescape literal braces \{ and \}
+        converted = converted.replace(r"\{", "{").replace(r"\}", "}")
+        # Clean up simple superscripts/subscripts braces like ^{2} -> ^2
+        converted = re.sub(r"\^\{([0-9a-zA-Z+\-]+)\}", r"^\1", converted)
+        converted = re.sub(r"_\{([0-9a-zA-Z+\-]+)\}", r"_\1", converted)
+        converted = re.sub(r"\s+°", "°", converted)
+        converted = re.sub(r"[ \t]{2,}", " ", converted).strip()
+        return converted
+
+    return LATEX_MATH_SPAN_PATTERN.sub(_math_repl, text)
+
 
 def strip_ansi(text: str) -> str:
     """Strip ANSI escape sequences (CSI, OSC, and control codes) from text."""
@@ -450,6 +540,13 @@ def transpile_markdown_to_mrkdwn(text: str) -> str:
         return f"{prefix}*{content}*"
 
     transpiled = ATX_HEADING_PATTERN.sub(_heading_repl, transpiled)
+
+    # 4. Convert Markdown unordered asterisk list markers (* item) to Slack bullets (• item)
+    # before bold transpilation so "* **Bold:**" becomes "• *Bold:*" instead of colliding as "* *Bold:*".
+    transpiled = re.sub(r"^([ \t]*)\*([ \t]+)", r"\1•\2", transpiled, flags=re.MULTILINE)
+
+    # 4b. Transpile inline LaTeX math ($R + 18\text{px}$, $360^\circ \to 0^\circ$, $\le 45$) to clean Unicode
+    transpiled = transpile_latex_math_to_unicode(transpiled)
 
     # 5. Convert Markdown bold-italic and bold
     # Remove empty bold ****

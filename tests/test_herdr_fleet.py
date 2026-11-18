@@ -215,6 +215,21 @@ class TestHerdrFleet(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(res["online"])
             self.assertIn("Online (up 45 days, 2 users)", res["status"])
 
+    async def test_probe_node_oci_machine_tailscale_logged_out(self):
+        """Verify probe_node on oci-machine detects when Tailscale is logged out."""
+        mock_proc = MagicMock()
+        mock_proc.returncode = 0
+        mock_output = b"up 11 days, 1 user, load average: 0.05\nLogged out.\n"
+        mock_proc.communicate = AsyncMock(return_value=(mock_output, b""))
+
+        with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
+            res = await self.fleet.probe_node("oci-machine")
+            self.assertFalse(res["online"])
+            self.assertFalse(res["healthy"])
+            self.assertFalse(res["tailscale_online"])
+            self.assertEqual(res["tailscale_status"], "Logged out")
+            self.assertIn("Degraded • Tailscale logged out on oci-machine (key expired)", res["status"])
+
     async def test_update_node_agy_localhost_and_remote(self):
         """Verify update_node_agy checks local and remote agy CLI binary versions."""
         mock_proc_local = MagicMock()

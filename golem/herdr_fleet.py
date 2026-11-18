@@ -1037,20 +1037,43 @@ class HerdrFleet:
                 try:
                     proc = await asyncio.create_subprocess_exec(
                         "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-T",
-                        ssh_target, "uptime",
+                        ssh_target, "uptime && (tailscale status 2>&1 || true)",
                         stdout=asyncio.subprocess.PIPE,
                         stderr=asyncio.subprocess.PIPE
                     )
                     stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
                     if proc.returncode == 0 and stdout:
-                        uptime_str = stdout.decode("utf-8", errors="replace").strip()
+                        raw_out = stdout.decode("utf-8", errors="replace").strip()
+                        lines = [l.strip() for l in raw_out.splitlines() if l.strip()]
+                        uptime_str = lines[0] if lines else raw_out
                         m = re.search(r"(up\s+[^,]+(?:,\s*[^,]+)?)", uptime_str)
                         uptime_val = m.group(1) if m else uptime_str
+
+                        # Check if Tailscale on oci-machine is logged out or key expired
+                        ts_output = "\n".join(lines[1:]) if len(lines) > 1 else ""
+                        ts_logged_out = any(
+                            p in ts_output.lower() or p in raw_out.lower()
+                            for p in ("logged out", "needslogin", "key expired", "node key expired")
+                        )
+                        if ts_logged_out:
+                            return {
+                                "node": "oci-machine",
+                                "role": "Cloud Operations (Production VPS)",
+                                "status": f"Degraded • Tailscale logged out on oci-machine (key expired) ({uptime_val})",
+                                "online": False,
+                                "healthy": False,
+                                "tailscale_online": False,
+                                "tailscale_status": "Logged out",
+                            }
+
                         return {
                             "node": "oci-machine",
                             "role": "Cloud Operations (Production VPS)",
                             "status": f"Online ({uptime_val})",
-                            "online": True
+                            "online": True,
+                            "healthy": True,
+                            "tailscale_online": True,
+                            "tailscale_status": "Running",
                         }
                     if attempt == 0:
                         await asyncio.sleep(0.5)
@@ -1071,13 +1094,33 @@ class HerdrFleet:
                 try:
                     proc = await asyncio.create_subprocess_exec(
                         "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-T",
-                        ssh_target, "uptime",
+                        ssh_target, "uptime && (tailscale status 2>&1 || true)",
                         stdout=asyncio.subprocess.PIPE,
                         stderr=asyncio.subprocess.PIPE
                     )
                     stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
                     if proc.returncode == 0 and stdout:
-                        uptime_str = stdout.decode("utf-8", errors="replace").strip()
+                        raw_out = stdout.decode("utf-8", errors="replace").strip()
+                        lines = [l.strip() for l in raw_out.splitlines() if l.strip()]
+                        uptime_str = lines[0] if lines else raw_out
+
+                        # Check for Tailscale logged out or key expired
+                        ts_output = "\n".join(lines[1:]) if len(lines) > 1 else ""
+                        ts_logged_out = any(
+                            p in ts_output.lower() or p in raw_out.lower()
+                            for p in ("logged out", "needslogin", "key expired", "node key expired")
+                        )
+                        if ts_logged_out:
+                            return {
+                                "node": node,
+                                "role": "Remote Node",
+                                "status": f"Degraded • Tailscale logged out on {node} (key expired) ({uptime_str})",
+                                "online": False,
+                                "healthy": False,
+                                "tailscale_online": False,
+                                "tailscale_status": "Logged out",
+                            }
+
                         return {
                             "node": node,
                             "role": "Remote Node",

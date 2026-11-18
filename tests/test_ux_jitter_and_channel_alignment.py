@@ -412,15 +412,56 @@ class TestTurnProgressCoalescingAndSpinLoopPrevention(unittest.IsolatedAsyncioTe
             )
 
         self.assertEqual(len(captured_payloads), 4)
-        # After MAX_CONSECUTIVE_READ_ONLY_HOPS (3), the 4th call's tools must not contain read-only tools
-        hop4_decls = [
-            d["name"]
-            for group in captured_payloads[3]["tools"]
-            for d in group.get("functionDeclarations", [])
+        # Tools array MUST remain 100% static across all hops (including Hop 4) to preserve Gemini prefix cache
+        self.assertEqual(captured_payloads[3]["tools"], captured_payloads[0]["tools"])
+        # Hop 4 user turn includes the [SYSTEM HOP CAP] steering instruction
+        hop4_user_parts = captured_payloads[3]["contents"][-1]["parts"]
+        self.assertTrue(
+            any("SYSTEM HOP CAP" in p.get("text", "") for p in hop4_user_parts if isinstance(p, dict)),
+            "Expected SYSTEM HOP CAP steering note on Hop 4 after 3 consecutive read-only hops",
+        )
+
+    async def test_consecutive_read_only_hops_hard_gate_blocks_fourth_read_only_call(self):
+        router = MagicMock()
+        gateway = IngressGateway(router=router)
+        session = MagicMock()
+        session.session_id = "sess-ro-hard"
+        session.target_cwd = "/tmp"
+        client = MagicMock()
+        client.chat_postMessage = AsyncMock(return_value={"ok": True, "ts": "300.2"})
+
+        # Model tries to call read_project_file a 4th time on Hop 4 -> hard gate breaks to Step 2 synthesis
+        responses = [
+            {"candidates": [{"content": {"parts": [{"functionCall": {"name": "read_project_file", "args": {"path": "/tmp/1"}}}]}}]},
+            {"candidates": [{"content": {"parts": [{"functionCall": {"name": "read_project_file", "args": {"path": "/tmp/2"}}}]}}]},
+            {"candidates": [{"content": {"parts": [{"functionCall": {"name": "read_project_file", "args": {"path": "/tmp/3"}}}]}}]},
+            {"candidates": [{"content": {"parts": [{"functionCall": {"name": "read_project_file", "args": {"path": "/tmp/4"}}}]}}]},
+            {"candidates": [{"content": {"parts": [{"text": "Synthesized after hard hop cap."}]}}]},
         ]
-        for ro_tool in READ_ONLY_HOP_TOOLS:
-            self.assertNotIn(ro_tool, hop4_decls)
-        self.assertIn("dispatch_task", hop4_decls)
+        captured_payloads = []
+
+        async def capture_gemini(payload, model, api_key):
+            captured_payloads.append(payload)
+            return responses[len(captured_payloads) - 1]
+
+        mock_exec_tool = AsyncMock(return_value={"status": "SUCCESS", "content": "ok"})
+        with patch.object(gateway, "_call_gemini_api", side_effect=capture_gemini), \
+             patch.object(gateway, "_execute_tool_call", mock_exec_tool):
+            await gateway._run_mouth_turn(
+                session=session,
+                prompt="Inspect files",
+                client=client,
+                channel="C123",
+                thread_ts="100.0",
+                ts="100.4",
+                is_imessage=False,
+            )
+
+        # Only 3 read_project_file tool executions occurred; the 4th was blocked by the hard gate
+        self.assertEqual(mock_exec_tool.await_count, 3)
+        # All 5 Gemini calls (4 hops + 1 Step 2 synthesis) kept the exact same tools array
+        for i in range(1, len(captured_payloads)):
+            self.assertEqual(captured_payloads[i]["tools"], captured_payloads[0]["tools"])
 
     async def test_steering_notes_drained_upon_hand_completion(self):
         from golem.protocol import FinishEvent

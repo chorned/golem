@@ -29,6 +29,10 @@ AlertType = Union[
         "blocker",
         "completion",
         "health_anomaly",
+        "health_recovery",
+        "health_resolution",
+        "all_clear",
+        "health_all_clear",
         "eye_log",
         "eye_attached",
         "eye_inspection",
@@ -40,6 +44,7 @@ AlertType = Union[
         "linear_assigned_tickets",
         "assigned_tickets",
         "linear_quota_exceeded",
+        "linear_quota_warning",
     ],
     str,
 ]
@@ -61,8 +66,13 @@ class ShoulderTapAlert:
     summary: str = ""
     data: Dict[str, Any] = field(default_factory=dict)
     details: Optional[Dict[str, Any]] = None
+    metadata: Optional[Dict[str, Any]] = None
 
     def __post_init__(self) -> None:
+        if self.metadata is not None and not self.data:
+            self.data = self.metadata
+        elif self.data and self.metadata is None:
+            self.metadata = self.data
         if self.details is not None and not self.data:
             self.data = self.details
         elif self.data and self.details is None:
@@ -85,6 +95,21 @@ class ShoulderTapAlert:
         return self.alert_type == "health_anomaly"
 
     @property
+    def is_health_recovery(self) -> bool:
+        """True if this alert signals an operational fleet/node health recovery or all-clear."""
+        return self.alert_type in ("health_recovery", "health_resolution", "all_clear", "health_all_clear")
+
+    @property
+    def is_health_resolution(self) -> bool:
+        """True if this alert signals an operational all-clear or health resolution."""
+        return self.alert_type in ("health_resolution", "all_clear", "health_all_clear")
+
+    @property
+    def is_all_clear(self) -> bool:
+        """True if this alert signals an all-clear system health resolution."""
+        return self.alert_type in ("health_resolution", "all_clear", "health_all_clear")
+
+    @property
     def is_eye_log(self) -> bool:
         """True if this alert signals an eye log frame."""
         return self.alert_type == "eye_log"
@@ -101,8 +126,15 @@ class ShoulderTapAlert:
 
     @property
     def is_nose_alert(self) -> bool:
-        """True if this alert signals a nose alert or health anomaly."""
-        return self.alert_type in ("nose_alert", "health_anomaly")
+        """True if this alert signals a nose alert, health anomaly, health recovery, or resolution."""
+        return self.alert_type in (
+            "nose_alert",
+            "health_anomaly",
+            "health_recovery",
+            "health_resolution",
+            "all_clear",
+            "health_all_clear",
+        )
 
     @property
     def is_email_received(self) -> bool:
@@ -119,9 +151,19 @@ class ShoulderTapAlert:
         """True if this alert signals Linear free tier quota exhaustion."""
         return self.alert_type == "linear_quota_exceeded"
 
+    @property
+    def is_linear_quota_warning(self) -> bool:
+        """True if this alert signals Linear active-issue count approaching free-tier limit."""
+        return self.alert_type == "linear_quota_warning"
+
+    @property
+    def is_linear_quota_alert(self) -> bool:
+        """True if this alert signals Linear free tier quota exhaustion or warning."""
+        return self.alert_type in ("linear_quota_exceeded", "linear_quota_warning")
+
     def to_dict(self) -> Dict[str, Any]:
         """Convert alert to serializable dictionary."""
-        return {
+        d = {
             "alert_type": self.alert_type,
             "source": self.source,
             "session_id": self.session_id,
@@ -131,10 +173,15 @@ class ShoulderTapAlert:
             "summary": self.summary,
             "data": dict(self.data),
         }
+        if self.metadata is not None:
+            d["metadata"] = dict(self.metadata)
+        return d
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> ShoulderTapAlert:
         """Construct alert from dictionary representation."""
+        metadata = data.get("metadata")
+        alert_data = data.get("data") or metadata or {}
         return cls(
             alert_type=data.get("alert_type", "blocker"),
             source=data.get("source", "system"),
@@ -143,7 +190,8 @@ class ShoulderTapAlert:
             thread_ts=data.get("thread_ts"),
             timestamp=data.get("timestamp", time.time()),
             summary=data.get("summary", ""),
-            data=data.get("data", {}),
+            data=alert_data,
+            metadata=metadata or alert_data,
         )
 
 

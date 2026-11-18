@@ -508,6 +508,136 @@ class TestLinearTicketsRoadmapAndHydration(unittest.IsolatedAsyncioTestCase):
         finally:
             _THREAD_PLAN_CACHE.pop(thread_ref, None)
 
+    async def test_sequential_subtasks_rotate_conversation_and_inject_distilled_handoff(self):
+        from golem.protocol import FinishEvent
+
+        class DummyAdapter:
+            def __init__(self):
+                self.conversation_id = "conv-subtask-1"
+
+        session = MagicMock()
+        session.adapter = DummyAdapter()
+        session._hand_stream_lock = asyncio.Lock()
+
+        recorded_prompts = []
+        recorded_conv_ids_at_start = []
+
+        async def fake_stream_events(sess, prompt):
+            recorded_conv_ids_at_start.append(sess.adapter.conversation_id)
+            recorded_prompts.append(prompt)
+            if sess.adapter.conversation_id is None:
+                sess.adapter.conversation_id = "conv-subtask-2"
+            yield FinishEvent(status="SUCCESS", response=f"Completed {len(recorded_prompts)} with key findings XYZ.")
+
+        self.gateway._stream_backstage_events = fake_stream_events
+        subtasks = [
+            {"issue_key": "CHO-301", "task_brief": "Step 1: Audit schema", "target_node": "localhost"},
+            {"issue_key": "CHO-302", "task_brief": "Step 2: Apply migration", "target_node": "localhost"},
+        ]
+        with patch("golem.linear_bridge.LinearBridge.update_issue_state", new_callable=AsyncMock), \
+             patch("golem.linear_bridge.LinearBridge.settle_subtask_and_evaluate_parent", new_callable=AsyncMock):
+            await self.gateway._execute_backstage_task(
+                subtasks=subtasks,
+                execution_mode="sequential",
+                parent_issue_key="CHO-300",
+                session=session,
+            )
+
+        self.assertEqual(len(recorded_prompts), 2)
+        # Subtask 1 starts on existing conv-subtask-1; Subtask 2 rotates conversation_id to None before starting
+        self.assertEqual(recorded_conv_ids_at_start[0], "conv-subtask-1")
+        self.assertIsNone(recorded_conv_ids_at_start[1])
+        # Subtask 2 prompt is seeded with Subtask 1's distilled settlement handoff
+        self.assertIn("[Prior Subtask Settlement Handoff]", recorded_prompts[1])
+        self.assertIn("CHO-301", recorded_prompts[1])
+        self.assertIn("Completed 1 with key findings XYZ.", recorded_prompts[1])
+
+
+class TestPlannedCurrentPastHandLifecycle(unittest.IsolatedAsyncioTestCase):
+    """Verify PLANNED -> QUEUED -> RUNNING -> EXIT_0 lifecycle and get_executing_hands exclusion."""
+
+    def setUp(self):
+        self.port = _get_free_port()
+        self.webui = WebUIServer(host="127.0.0.1", port=self.port)
+        self.gateway = IngressGateway(webui_server=self.webui)
+
+    def tearDown(self):
+        if self.webui.is_running:
+            asyncio.run(self.webui.stop())
+
+    async def test_plan_task_with_subtasks_preregisters_planned_hands_excluded_from_executing(self):
+        """plan_task_with_subtasks immediately populates PLANNED hand cards that are excluded from get_executing_hands."""
+        fake_plan = {
+            "parent": {"identifier": "CHO-647", "url": "https://linear.app/issue/CHO-647"},
+            "subtasks": [
+                {"identifier": "CHO-648", "title": "[1/3] Phase 2a: WASM Engine & Asset Mount"},
+                {"identifier": "CHO-649", "title": "[2/3] Phase 2b: ScummVM Initialization & Boot"},
+                {"identifier": "CHO-650", "title": "[3/3] Phase 2c: Verification & Screenshot"},
+            ],
+        }
+        with patch("golem.linear_bridge.LinearBridge.create_plan_with_subtasks", new_callable=AsyncMock) as mock_plan:
+            mock_plan.return_value = fake_plan
+            res = await self.gateway._execute_tool_call(
+                tool_name="plan_task_with_subtasks",
+                tool_args={
+                    "parent_title": "Execute Phase 2 for CHO-643",
+                    "parent_description": "ScummVM WASM integration",
+                    "subtasks": [
+                        {"title": "Phase 2a"},
+                        {"title": "Phase 2b"},
+                        {"title": "Phase 2c"},
+                    ],
+                },
+            )
+            self.assertEqual(res["status"], "PLAN_CREATED")
+
+        # All 3 planned hands are visible in _active_hands
+        self.assertIn("hand_CHO-648", self.webui._active_hands)
+        self.assertIn("hand_CHO-649", self.webui._active_hands)
+        self.assertIn("hand_CHO-650", self.webui._active_hands)
+        self.assertEqual(self.webui._active_hands["hand_CHO-648"]["status"], "PLANNED")
+        self.assertEqual(self.webui._active_hands["hand_CHO-649"]["status"], "PLANNED")
+        self.assertEqual(self.webui._active_hands["hand_CHO-650"]["status"], "PLANNED")
+
+        # None of the PLANNED hands are treated as executing by The Eyes / Nose
+        self.assertEqual(len(self.webui.get_executing_hands()), 0)
+
+        # When CHO-648 transitions to RUNNING via single dispatch_task, it upgrades hand_CHO-648 in-place
+        session = SessionHandle(session_id="sess_647", channel="C_TEST", thread_ts="1774901928.392839")
+        from golem.protocol import FinishEvent
+
+        observed_mid_run_states = {}
+
+        async def fake_stream(sess, prompt):
+            observed_mid_run_states["CHO-648"] = self.webui._active_hands["hand_CHO-648"]["status"]
+            observed_mid_run_states["CHO-649"] = self.webui._active_hands["hand_CHO-649"]["status"]
+            observed_mid_run_states["CHO-650"] = self.webui._active_hands["hand_CHO-650"]["status"]
+            observed_mid_run_states["executing_keys"] = list(self.webui.get_executing_hands().keys())
+            yield FinishEvent(status="SUCCESS", response="Phase 2a complete")
+
+        self.gateway._stream_backstage_events = fake_stream
+        with patch("golem.linear_bridge.LinearBridge.update_issue_state", new_callable=AsyncMock), \
+             patch("golem.linear_bridge.LinearBridge.settle_subtask_and_evaluate_parent", new_callable=AsyncMock):
+            await self.gateway._execute_backstage_task(
+                "Execute CHO-648 Phase 2a",
+                "localhost",
+                "/tmp",
+                session=session,
+                subtask_issue_id="CHO-648",
+            )
+
+        # Mid-run: CHO-648 was RUNNING while CHO-649 & CHO-650 remained PLANNED
+        self.assertEqual(observed_mid_run_states["CHO-648"], "RUNNING")
+        self.assertEqual(observed_mid_run_states["CHO-649"], "PLANNED")
+        self.assertEqual(observed_mid_run_states["CHO-650"], "PLANNED")
+        self.assertEqual(observed_mid_run_states["executing_keys"], ["hand_CHO-648"])
+
+        # Post-run: CHO-648 is retained as EXIT_0 (past hand) with settled_at recorded, while 649 & 650 remain PLANNED
+        self.assertEqual(self.webui._active_hands["hand_CHO-648"]["status"], "EXIT_0")
+        self.assertIsNotNone(self.webui._active_hands["hand_CHO-648"].get("settled_at"))
+        self.assertEqual(self.webui._active_hands["hand_CHO-649"]["status"], "PLANNED")
+        self.assertEqual(self.webui._active_hands["hand_CHO-650"]["status"], "PLANNED")
+
 
 if __name__ == "__main__":
     unittest.main()

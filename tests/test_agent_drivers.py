@@ -201,7 +201,7 @@ class TestConfigModule(unittest.TestCase):
 
     def test_disk_fallback_when_environ_cleared(self) -> None:
         with patch.dict(os.environ, {}, clear=True):
-            self.assertIn(get_mouth_model(), ("gemini-3.8-flash", "gemini-4-argon"))
+            self.assertIn(get_mouth_model(), ("gemini-3.8-flash", "gemini-3.8-flash-high"))
             self.assertEqual(get_eyes_model(), "gemini-flash-lite-latest")
             self.assertEqual(get_nose_model(), "gemini-flash-lite-latest")
             self.assertEqual(get_engine_model("antigravity"), "gemini-3.8-flash-high")

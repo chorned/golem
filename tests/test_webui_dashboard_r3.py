@@ -532,6 +532,18 @@ class TestCleanTerminalHeadersAndMobileLayout(unittest.IsolatedAsyncioTestCase):
         finally:
             await server.stop()
 
+    def test_hand_lifecycle_visual_distinction_classes_and_yarn_phases(self) -> None:
+        """Dashboard must define distinct CSS classes, phase classifier, and yarn styles for planned, current, and past hands."""
+        self.assertIn(".hand-card.hand-state-planned", self.template_content)
+        self.assertIn(".hand-card.hand-state-running", self.template_content)
+        self.assertIn(".hand-card.hand-state-past", self.template_content)
+        self.assertIn(".hand-card.hand-state-failed", self.template_content)
+        self.assertIn("function classifyHandPhase(", self.template_content)
+        self.assertIn("hand-phase-pill", self.template_content)
+        self.assertIn("yarn-phase-planned", self.template_content)
+        self.assertIn("yarn-phase-past", self.template_content)
+        self.assertIn("yarn-phase-running", self.template_content)
+
 
 if __name__ == "__main__":
     unittest.main()

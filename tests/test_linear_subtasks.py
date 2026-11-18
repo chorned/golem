@@ -1208,5 +1208,311 @@ async def test_get_project_task_tree_discovers_golem_projects_and_augments_activ
         assert "CHO-233" in children
 
 
+@pytest.mark.asyncio
+async def test_single_sweep_dispatch_task_reconciles_all_planned_subtasks():
+    """
+    Regression test for CHO-615 / CHO-616..619 single-sweep desync:
+    When Turn 1 creates a plan with 4 subtasks (CHO-616, CHO-617, CHO-619, CHO-618) and
+    Turn 2 executes the entire master spec in a single dispatch_task call before emitting
+    the final Executive Briefing, all 4 subtasks must be settled to Claimed Fixed in Linear.
+    """
+    from golem.ingress import _THREAD_PLAN_CACHE
+
+    gateway = IngressGateway()
+    client = MagicMock()
+    client.chat_postMessage = AsyncMock(return_value={"ok": True, "ts": "615.1"})
+    client.chat_update = AsyncMock(return_value={"ok": True, "ts": "615.1"})
+    client.reactions_add = AsyncMock(return_value={"ok": True})
+    client.reactions_remove = AsyncMock(return_value={"ok": True})
+
+    thread_ref = "C_ATHANOR:615.0"
+    mock_plan = {
+        "parent": {
+            "id": "p-615",
+            "identifier": "CHO-615",
+            "url": "https://linear.app/chorned/issue/CHO-615",
+            "title": "Athanor Extension: Canvas Hit-Masks, 360 Spin Engine, Interaction & Content Polish",
+            "state": "In Progress",
+        },
+        "subtasks": [
+            {"id": "c-616", "identifier": "CHO-616", "title": "[1/4] Canvas Interaction & Hit-Masks", "state": "Todo"},
+            {"id": "c-617", "identifier": "CHO-617", "title": "[2/4] 360 Continuous Rotation Engine", "state": "Todo"},
+            {"id": "c-619", "identifier": "CHO-619", "title": "[3/4] External Link Isolation & Step 3 Lore", "state": "Todo"},
+            {"id": "c-618", "identifier": "CHO-618", "title": "[4/4] Deep Lore Drawer & Thumbnail Lightbox", "state": "Todo"},
+        ],
+    }
+
+    # Turn 1: Plan creation + pause for approval
+    t1_plan_call = {
+        "candidates": [
+            {
+                "content": {
+                    "parts": [
+                        {
+                            "functionCall": {
+                                "name": "plan_task_with_subtasks",
+                                "args": {
+                                    "parent_title": mock_plan["parent"]["title"],
+                                    "parent_description": "Master spec for Athanor polish",
+                                    "subtasks": [s["title"] for s in mock_plan["subtasks"]],
+                                },
+                            }
+                        }
+                    ]
+                }
+            }
+        ]
+    }
+    t1_plan_reply = {
+        "candidates": [
+            {
+                "content": {
+                    "parts": [
+                        {"text": "Created plan `CHO-615` with 4 subtasks (`CHO-616`, `CHO-617`, `CHO-619`, `CHO-618`). Ready to proceed?"}
+                    ]
+                }
+            }
+        ]
+    }
+
+    # Turn 2: Single-sweep dispatch_task followed by final Executive Briefing on Hop 2
+    t2_single_dispatch = {
+        "candidates": [
+            {
+                "content": {
+                    "parts": [
+                        {
+                            "functionCall": {
+                                "name": "dispatch_task",
+                                "args": {
+                                    "task_description": "Implement all four milestones of the Athanor master spec and run Vitest.",
+                                    "target_node": "hermes",
+                                },
+                            }
+                        }
+                    ]
+                }
+            }
+        ]
+    }
+    t2_final_briefing = {
+        "candidates": [
+            {
+                "content": {
+                    "parts": [
+                        {
+                            "text": (
+                                "All requirements from the master task have been implemented and committed to main (54887ea) on hermes.\n"
+                                "Tracked in Linear under [CHO-615](https://linear.app/chorned/issue/CHO-615):\n"
+                                "1. Canvas Interaction (CHO-616)\n"
+                                "2. Full 360 Continuous Rotation (CHO-617)\n"
+                                "3. External Link Isolation & Step 3 Labels (CHO-619)\n"
+                                "4. Deep Lore Drawer & Overview Thumbnail Polish (CHO-618)"
+                            )
+                        }
+                    ]
+                }
+            }
+        ]
+    }
+
+    settled_subtasks = []
+
+    async def mock_settle(subtask_id=None, settlement_receipt=None, **kwargs):
+        eff = subtask_id or kwargs.get("subtask_issue_id")
+        settled_subtasks.append(eff)
+        is_last = len(settled_subtasks) >= 4
+        return {"parent_settled": is_last, "parent_key": "CHO-615", "subtask_settled": True}
+
+    async def mock_backstage(task_desc, target_node, target_cwd, **kwargs):
+        sub_id = kwargs.get("subtask_issue_id")
+        if sub_id:
+            await mock_settle(subtask_id=sub_id)
+        return {
+            "status": "SUCCESS",
+            "duration_seconds": 2.1,
+            "output_tail": "Completed CHO-616, CHO-617, CHO-619, CHO-618 in commit 54887ea",
+            "subtask_issue_id": sub_id,
+        }
+
+    try:
+        with patch("golem.gateway.ingress.call_gemini_api", new_callable=AsyncMock) as mock_gemini, \
+             patch("golem.linear_bridge.LinearBridge.create_plan_with_subtasks", new_callable=AsyncMock, return_value=mock_plan), \
+             patch("golem.linear_bridge.LinearBridge.settle_subtask_and_evaluate_parent", side_effect=mock_settle), \
+             patch.object(gateway, "_execute_backstage_task", side_effect=mock_backstage), \
+             patch("golem.ingress.set_assistant_status", new_callable=AsyncMock):
+
+            mock_gemini.side_effect = [
+                t1_plan_call,
+                t1_plan_reply,
+                t2_single_dispatch,
+                t2_final_briefing,
+            ]
+
+            await gateway.handle_message(
+                {"channel": "C_ATHANOR", "ts": "615.0", "thread_ts": "615.0", "text": "Plan the Athanor polish"},
+                client,
+            )
+            await gateway.handle_message(
+                {"channel": "C_ATHANOR", "ts": "615.2", "thread_ts": "615.0", "text": "Green light, run the whole spec"},
+                client,
+            )
+
+            assert settled_subtasks == ["CHO-616", "CHO-617", "CHO-619", "CHO-618"]
+            cached = _THREAD_PLAN_CACHE.get(thread_ref)
+            assert cached is not None
+            assert all(st.get("settled") is True for st in cached["subtasks"])
+            assert cached["parent"]["state"] == "Claimed Fixed"
+    finally:
+        _THREAD_PLAN_CACHE.pop(thread_ref, None)
+
+
+@pytest.mark.asyncio
+async def test_ingress_settle_linear_subtasks_tool_call():
+    """Verify The Mouth can explicitly call settle_linear_subtasks to move completed subtasks to Claimed Fixed."""
+    from golem.ingress import _THREAD_PLAN_CACHE
+    from golem.mouth import SETTLE_LINEAR_SUBTASKS_DECLARATION
+
+    assert SETTLE_LINEAR_SUBTASKS_DECLARATION in MOUTH_TOOLS
+
+    gateway = IngressGateway()
+    client = MagicMock()
+    client.chat_postMessage = AsyncMock(return_value={"ok": True, "ts": "633.1"})
+    client.reactions_add = AsyncMock(return_value={"ok": True})
+    client.reactions_remove = AsyncMock(return_value={"ok": True})
+
+    thread_ref = "C_GOAT:633.0"
+    _THREAD_PLAN_CACHE[thread_ref] = {
+        "parent": {"id": "p-633", "identifier": "CHO-633", "title": "GoatGOTY", "state": "In Progress"},
+        "subtasks": [
+            {"id": "c-634", "identifier": "CHO-634", "title": "[1/4] Audit", "state": "Todo"},
+            {"id": "c-635", "identifier": "CHO-635", "title": "[2/4] UI", "state": "Claimed Fixed", "settled": True},
+            {"id": "c-637", "identifier": "CHO-637", "title": "[3/4] BSL", "state": "Todo"},
+            {"id": "c-636", "identifier": "CHO-636", "title": "[4/4] Deploy", "state": "Todo"},
+        ],
+    }
+
+    turn1_settle = {
+        "candidates": [
+            {
+                "content": {
+                    "parts": [
+                        {
+                            "functionCall": {
+                                "name": "settle_linear_subtasks",
+                                "args": {
+                                    "issue_keys": ["CHO-634", "CHO-637", "CHO-636"],
+                                    "completion_summary": "All GoatGOTY subtasks implemented and deployed to horned.se/goatgoty.",
+                                },
+                            }
+                        }
+                    ]
+                }
+            }
+        ]
+    }
+    turn2_reply = {
+        "candidates": [
+            {
+                "content": {
+                    "parts": [
+                        {"text": "Transitioned `CHO-634`, `CHO-637`, `CHO-636`, and parent `CHO-633` to `Claimed Fixed`."}
+                    ]
+                }
+            }
+        ]
+    }
+
+    settled_keys = []
+
+    async def mock_settle(subtask_id=None, **kwargs):
+        settled_keys.append(subtask_id)
+        return {"parent_settled": len(settled_keys) == 3, "parent_key": "CHO-633", "subtask_settled": True}
+
+    try:
+        with patch("golem.gateway.ingress.call_gemini_api", new_callable=AsyncMock, side_effect=[turn1_settle, turn2_reply]), \
+             patch("golem.linear_bridge.LinearBridge.settle_subtask_and_evaluate_parent", side_effect=mock_settle), \
+             patch("golem.ingress.set_assistant_status", new_callable=AsyncMock):
+            await gateway.handle_message(
+                {"channel": "C_GOAT", "ts": "633.2", "thread_ts": "633.0", "text": "Update the Linear subtasks"},
+                client,
+            )
+            assert settled_keys == ["CHO-634", "CHO-637", "CHO-636"]
+            cached = _THREAD_PLAN_CACHE[thread_ref]
+            assert all(st.get("settled") is True for st in cached["subtasks"])
+            assert cached["parent"]["state"] == "Claimed Fixed"
+    finally:
+        _THREAD_PLAN_CACHE.pop(thread_ref, None)
+
+
+@pytest.mark.asyncio
+async def test_nose_nudge_evaluation_auto_settles_claimed_fixed_via_tool_call():
+    """
+    Verify synthesize_linear_ticket_nudge uses native tool calling (settle_linear_subtasks)
+    to move completed subtasks to Claimed Fixed and suppress stale stall nudges when
+    the agent sees the work was already completed.
+    """
+    import os
+    from golem.mouth import synthesize_linear_ticket_nudge
+
+    ticket = {
+        "identifier": "CHO-633",
+        "title": "GoatGOTY: Retail Main Menu Default",
+        "state": {"name": "In Progress"},
+        "subtasks": [
+            {"identifier": "CHO-634", "title": "[1/4] Audit", "state": {"name": "Todo"}, "settled": False},
+            {"identifier": "CHO-635", "title": "[2/4] UI", "state": {"name": "Claimed Fixed"}, "settled": True},
+            {"identifier": "CHO-637", "title": "[3/4] BSL", "state": {"name": "Todo"}, "settled": False},
+            {"identifier": "CHO-636", "title": "[4/4] Deploy", "state": {"name": "Todo"}, "settled": False},
+        ],
+    }
+    telemetry = {
+        "is_in_flight": False,
+        "is_queued_in_batch": False,
+        "last_mouth_briefing": "Deployed GoatGOTY retail main menu, custom mission & loadout selector to horned.se/goatgoty.",
+        "recent_git_commits": "a1b2c3d Deploy GoatGOTY retail main menu and BSL loadout injector",
+    }
+
+    mock_bridge = MagicMock()
+    mock_bridge.settle_subtask_and_evaluate_parent = AsyncMock(
+        return_value={"parent_settled": True, "parent_key": "CHO-633", "subtask_settled": True}
+    )
+
+    llm_tool_response = {
+        "candidates": [
+            {
+                "content": {
+                    "parts": [
+                        {
+                            "functionCall": {
+                                "name": "settle_linear_subtasks",
+                                "args": {
+                                    "issue_keys": ["CHO-634", "CHO-637", "CHO-636"],
+                                    "completion_summary": "Verified deployed in last_mouth_briefing and recent_git_commits.",
+                                },
+                            }
+                        }
+                    ]
+                }
+            }
+        ]
+    }
+
+    with patch.dict(os.environ, {"FIRSTMATE_TEST_MODE": "0", "GOLEM_TEST_MODE": "0"}), \
+         patch("golem.mouth.get_gemini_api_key", return_value="fake-key"), \
+         patch("golem.mouth.call_gemini_api", new_callable=AsyncMock, return_value=llm_tool_response):
+        nudge_text = await synthesize_linear_ticket_nudge(
+            ticket,
+            runtime_telemetry=telemetry,
+            linear_bridge=mock_bridge,
+        )
+        assert nudge_text == ""
+        assert mock_bridge.settle_subtask_and_evaluate_parent.await_count == 3
+        assert telemetry.get("auto_settled_keys") == ["CHO-634", "CHO-637", "CHO-636"]
+        assert telemetry.get("parent_settled") is True
+
+
+
+
 
 

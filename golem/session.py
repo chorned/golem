@@ -133,6 +133,9 @@ class SessionHandle:
         self._hand_stream_lock: asyncio.Lock = asyncio.Lock()
         self._active_backstage_hand: Optional[Dict[str, Any]] = None
         self._harness_torn_down: bool = False
+        self._cancelled_mid_turn: bool = False
+        self._last_cancel_reason: str = ""
+        self._salvaged_buffer: str = ""
 
         # Conversational metadata
         self.current_turn: int = 0
@@ -531,21 +534,60 @@ class SessionHandle:
 
         return EyesStatusResult(coro_func=_fetch, initial_dict=fallback_computed)
 
-    async def cancel_execution(self) -> bool:
+    async def cancel_execution(self, reason: str = "cancelled") -> bool:
         """
         Sends interrupt / cancellation to Pane 2 out-of-band and resets active_execution.
+        Preserves any partial output in _salvaged_buffer and flags _cancelled_mid_turn.
         Returns True on successful cancellation dispatch.
         """
         pane = self.runner_pane_id or self.runner_pane or "runner"
-        logger.info(f"Cancelling execution in session '{self.session_id}' (pane={pane})")
+        logger.info(f"Cancelling execution in session '{self.session_id}' (pane={pane}, reason={reason})")
+        self._cancelled_mid_turn = True
+        self._last_cancel_reason = reason
 
-        # 1. Kill active PID if known and local
+        # Salvage any partial buffer before resetting active_execution
+        if self.active_execution is not None:
+            raw_out = getattr(self.active_execution, "stdout", None) or getattr(self.active_execution, "output_tail", None)
+            if raw_out and isinstance(raw_out, str) and raw_out.strip():
+                self._salvaged_buffer = raw_out.strip()
+            task_id = getattr(self.active_execution, "task_id", None)
+            if not self._salvaged_buffer and task_id:
+                log_path = Path(f"/tmp/herdr_tasks/{task_id}.log")
+                if log_path.is_file():
+                    try:
+                        self._salvaged_buffer = log_path.read_text(encoding="utf-8", errors="replace").strip()[-4000:]
+                    except Exception:
+                        pass
+        if not self._salvaged_buffer:
+            for candidate_id in (
+                (self._active_backstage_hand or {}).get("task_id") if isinstance(self._active_backstage_hand, dict) else None,
+                self.session_id,
+            ):
+                if candidate_id:
+                    log_path = Path(f"/tmp/herdr_tasks/{candidate_id}.log")
+                    if log_path.is_file():
+                        try:
+                            self._salvaged_buffer = log_path.read_text(encoding="utf-8", errors="replace").strip()[-4000:]
+                            if self._salvaged_buffer:
+                                break
+                        except Exception:
+                            pass
+
+        # 1. Kill active PID (and process group if session leader) if known and local
         if self.active_execution is not None:
             pid = getattr(self.active_execution, "pid", None)
             if pid and isinstance(pid, int) and pid > 0:
                 try:
                     import signal
-                    os.kill(pid, signal.SIGINT)
+                    own_pgid = os.getpgrp() if hasattr(os, "getpgrp") else None
+                    try:
+                        pgid = os.getpgid(pid)
+                    except (ProcessLookupError, PermissionError, OSError):
+                        pgid = None
+                    if pgid and pgid > 0 and pgid != own_pgid:
+                        os.killpg(pgid, signal.SIGTERM)
+                    else:
+                        os.kill(pid, signal.SIGINT)
                 except (ProcessLookupError, PermissionError, Exception):
                     pass
 
@@ -566,8 +608,15 @@ class SessionHandle:
         except Exception as e:
             logger.debug(f"Sending C-c to runner pane {pane} encountered error: {e}")
 
-        # 3. Cancel owner task if active and working
-        if self._owner_task and not self._owner_task.done():
+        # 3. Cancel active backstage worker consumer task or owner task if active
+        hand_worker_task = (
+            self._active_backstage_hand.get("worker_task")
+            if isinstance(self._active_backstage_hand, dict)
+            else None
+        )
+        if hand_worker_task is not None and hasattr(hand_worker_task, "done") and not hand_worker_task.done():
+            hand_worker_task.cancel()
+        elif self._owner_task and not self._owner_task.done():
             cur_task = asyncio.current_task()
             if self._owner_task is not cur_task:
                 self._owner_task.cancel()
@@ -716,6 +765,9 @@ class SessionHandle:
                 raise RuntimeError(f"Session '{self.session_id}' is CLOSED; cannot send message.")
 
             self.touch()
+            self._cancelled_mid_turn = False
+            self._last_cancel_reason = ""
+            self._salvaged_buffer = ""
             self.state = SessionState.WORKING
             self.last_prompt = prompt
             self.current_turn += 1
@@ -799,9 +851,14 @@ class SessionHandle:
         Gracefully terminate underlying agent process and set state to CLOSED.
         """
         logger.info(f"Closing session '{self.session_id}' (reason: {reason})")
+        self._last_cancel_reason = reason
+        if self.state == SessionState.WORKING or self.is_executing:
+            self._cancelled_mid_turn = True
         self.state = SessionState.CLOSED
-        if self.active_execution is not None:
+        if self.active_execution is not None or (self._owner_task and not self._owner_task.done()):
             try:
+                await self.cancel_execution(reason=reason)
+            except TypeError:
                 await self.cancel_execution()
             except Exception:
                 pass

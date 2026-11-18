@@ -10,7 +10,13 @@ from typing import Dict, Any, Optional
 
 from golem.config import get_default_hand_worker
 from golem.execution.harness import DualPaneHarness
-from golem.execution.runner import ExecutionHandle, RunnerExecutor
+from golem.execution.runner import (
+    ExecutionHandle,
+    RunnerExecutor,
+    reap_process_tree,
+    async_reap_process_tree,
+    read_stream_with_teardown,
+)
 from golem.execution.buffer import RunnerBufferObserver
 from golem.execution.delegation import WorkerDelegator, sanitize_worker_output
 from golem.execution.mesh import (
@@ -69,6 +75,9 @@ __all__ = [
     # Runner Execution
     "ExecutionHandle",
     "RunnerExecutor",
+    "reap_process_tree",
+    "async_reap_process_tree",
+    "read_stream_with_teardown",
     # Buffer Observation & Blocker Detection
     "RunnerBufferObserver",
     # Subagent Delegation Sandbox

@@ -158,6 +158,18 @@ DISPATCH_TASK_TOOL_DECLARATION: Dict[str, Any] = {
                 "type": "BOOLEAN",
                 "description": "Set to True when running a non-mutating verification probe or inspection command.",
             },
+            "subtask_issue_id": {
+                "type": "STRING",
+                "description": "Optional single Linear subtask issue key (e.g. 'CHO-634') bound to this Hand execution.",
+            },
+            "subtask_issue_ids": {
+                "type": "ARRAY",
+                "items": {"type": "STRING"},
+                "description": (
+                    "Optional list of Linear subtask issue keys (e.g. ['CHO-634', 'CHO-635']) when a single "
+                    "Hand execution covers multiple planned subtasks in one cohesive sweep."
+                ),
+            },
         },
         "required": ["task_description"],
     },
@@ -317,6 +329,53 @@ APPROVE_LINEAR_TASK_DECLARATION: Dict[str, Any] = {
     },
 }
 
+SETTLE_LINEAR_SUBTASKS_DECLARATION: Dict[str, Any] = {
+    "name": "settle_linear_subtasks",
+    "description": (
+        "Transition one or more completed Linear subtasks (and automatically transition the parent issue "
+        "when all child subtasks are settled) to 'Claimed Fixed'. Call this whenever backstage execution, "
+        "verification, or status inspection confirms that planned subtasks have been completed."
+    ),
+    "parameters": {
+        "type": "OBJECT",
+        "properties": {
+            "issue_keys": {
+                "type": "ARRAY",
+                "items": {"type": "STRING"},
+                "description": "List of Linear subtask (or parent) issue identifiers completed (e.g. ['CHO-634', 'CHO-635']).",
+            },
+            "completion_summary": {
+                "type": "STRING",
+                "description": "Concise summary of the verified implementation or deliverable receipt.",
+            },
+        },
+        "required": ["issue_keys"],
+    },
+}
+
+SUPPRESS_TICKET_NUDGE_DECLARATION: Dict[str, Any] = {
+    "name": "suppress_ticket_nudge",
+    "description": (
+        "Suppress sending a Slack nudge for this Linear ticket because it is actively in flight, "
+        "queued in a batch, recently interacted with, or already awaiting Carl's UAT/signoff."
+    ),
+    "parameters": {
+        "type": "OBJECT",
+        "properties": {
+            "reason": {
+                "type": "STRING",
+                "description": "Brief explanation of why the nudge should be suppressed.",
+            },
+        },
+        "required": ["reason"],
+    },
+}
+
+EVALUATE_LINEAR_TICKET_TOOLS: List[Dict[str, Any]] = [
+    SETTLE_LINEAR_SUBTASKS_DECLARATION,
+    SUPPRESS_TICKET_NUDGE_DECLARATION,
+]
+
 DISPATCH_SUBTASKS_TOOL_DECLARATION: Dict[str, Any] = {
     "name": "dispatch_subtasks",
     "description": (
@@ -395,6 +454,7 @@ MOUTH_TOOLS: List[Dict[str, Any]] = [
     CONSULT_MEMORY_TOOL_DECLARATION,
     PLAN_TASK_WITH_SUBTASKS_DECLARATION,
     CHECK_LINEAR_TASK_STATUS_DECLARATION,
+    SETTLE_LINEAR_SUBTASKS_DECLARATION,
     APPROVE_LINEAR_TASK_DECLARATION,
     CANCEL_ACTIVE_TASK_DECLARATION,
 ]
@@ -456,6 +516,10 @@ Tickets starting with `[Hand]` are internal, ephemeral execution steps dispatche
 `check_eyes` is a single-shot status probe, NEVER a busy-wait polling loop. When a backstage Hand is already executing (`state: "RUNNING"` or `[BACKSTAGE TASK ALREADY RUNNING]`), call `check_eyes` at most ONCE in the turn, then immediately synthesize a concise status update for Carl and finish your turn. The running Hand will automatically deliver its own completion briefing when it settles—never loop on `check_eyes` waiting for it to finish.
 23. COHESIVE HAND DELEGATION (NO MICRO-DISPATCHED SHELL ONE-LINERS):
 Never chain multiple sequential `dispatch_task` calls in a single turn to run tiny shell inspection one-liners (e.g., separate dispatches for `crontab -l`, `ls ~/Library/LaunchAgents`, `cat ...`). A backstage Hand (`agy`) is a full autonomous agent—bundle inspection, implementation, and verification of a single logical objective into ONE cohesive `dispatch_task` brief.
+24. TARGET NODE & WORKSPACE CONTEXT GROUNDING:
+When summarizing task results, ground your analysis strictly in the output of the target node specified in the tool call (`target_node`). If a task executed on a remote node (e.g., `desktop-pc`, `oci-machine`, `personal-laptop`), never cite local git status, recent commits, or filesystem changes from `hermes` unless explicitly verified on that target node.
+25. SLACK MRKDWN & UNICODE FORMATTING HYGIENE:
+Slack does not render LaTeX math (`$...$`, `\\to`, `\\le`, `\\text{...}`, `^\\circ`) and treats leading `*` as bold rather than bullet points. Always use plain Unicode symbols (`→`, `≤`, `≥`, `°`, `×`) instead of LaTeX math, and use `•` or `-` for bullet lists (never `* item`).
 """
 
 BASE_SYSTEM_INSTRUCTION: str = BASE_CHIEF_OF_STAFF_INSTRUCTION
@@ -727,7 +791,8 @@ async def generate_mouth_response(
             ],
             "generationConfig": generation_config
         }
-        url = GEMINI_API_URL.format(model=active_model)
+        clean_active_model = re.sub(r"-(high|medium|low)$", "", active_model)
+        url = GEMINI_API_URL.format(model=clean_active_model)
         if "?key=" in url or "&key=" in url:
             raise ValueError("Security violation: Gemini API keys must not be passed via URL query parameters; use 'x-goog-api-key' header.")
         timeout = aiohttp.ClientTimeout(total=timeout_seconds)
@@ -837,7 +902,7 @@ def get_mouth_fallback_models() -> List[str]:
     primary = (get_mouth_model() or "").lower()
     if "argon" in primary or "gemini-4" in primary:
         return ["gemini-3.8-flash"]
-    return ["gemini-3.8-flash"]
+    return ["gemini-flash-lite-latest"]
 
 
 def calculate_token_cost(
@@ -955,7 +1020,9 @@ async def call_gemini_api(
 
     last_error_res: Optional[Dict[str, Any]] = None
     for attempt_idx, current_model in enumerate(models_to_try):
-        url = GEMINI_API_URL.format(model=current_model)
+        clean_model = current_model.strip()
+        clean_api_model = re.sub(r"-(high|medium|low)$", "", clean_model)
+        url = GEMINI_API_URL.format(model=clean_api_model)
         if "?key=" in url or "&key=" in url:
             raise ValueError("Security violation: Gemini API keys must not be passed via URL query parameters; use 'x-goog-api-key' header.")
 
@@ -973,14 +1040,14 @@ async def call_gemini_api(
                                 th_tok = usage.get("thoughtsTokenCount", 0) or 0
                                 cache_hit_rate = (cached_tok / p_tok * 100.0) if p_tok > 0 else 0.0
                                 cost = calculate_token_cost(
-                                    model=current_model,
+                                    model=clean_api_model,
                                     prompt_tokens=p_tok,
                                     cached_tokens=cached_tok,
                                     candidates_tokens=c_tok,
                                 )
                                 logger.info(
                                     "Gemini usageMetadata (%s): promptTokenCount=%s, cachedContentTokenCount=%s (Cache: %.1f%% hit), thoughtsTokenCount=%s, candidatesTokenCount=%s, cost=$%.4f",
-                                    current_model,
+                                    clean_api_model,
                                     p_tok,
                                     cached_tok,
                                     cache_hit_rate,
@@ -991,7 +1058,7 @@ async def call_gemini_api(
                         return data
                     else:
                         err_text = await resp.text()
-                        logger.warning(f"Gemini API ({current_model}) returned status {resp.status}: {err_text}")
+                        logger.warning(f"Gemini API ({clean_api_model}) returned status {resp.status}: {err_text}")
                         last_error_res = {
                             "_error": True,
                             "status": resp.status,
@@ -1003,6 +1070,7 @@ async def call_gemini_api(
                         is_quota_or_server_err = (
                             resp.status == 429
                             or resp.status >= 500
+                            or resp.status == 404
                             or "quota" in err_text.lower()
                             or "resource_exhausted" in err_text.lower()
                         )
@@ -1737,11 +1805,13 @@ def synthesize_assigned_tickets_prompt(
 async def synthesize_linear_ticket_nudge(
     ticket: Dict[str, Any],
     runtime_telemetry: Optional[Dict[str, Any]] = None,
+    linear_bridge: Optional[Any] = None,
 ) -> str:
     """
     Pass a single Linear sentinel ticket + live runtime telemetry through the Mouth LLM
-    to evaluate whether it is genuinely stalled vs. in-flight/queued, and formulate a
-    natural, context-aware prompt (or suppress silently).
+    with native function tools (`settle_linear_subtasks`, `suppress_ticket_nudge`)
+    to evaluate whether the work was already completed (auto-settling to Claimed Fixed),
+    should be suppressed, or is genuinely stalled and needs a natural nudge.
     """
     if not ticket or not isinstance(ticket, dict):
         return ""
@@ -1761,17 +1831,20 @@ async def synthesize_linear_ticket_nudge(
     try:
         sys_prompt = (
             "You are Golem, Carl's Chief of Staff in Slack.\n"
-            "The Linear sentinel surfaced a single ticket that may need Carl's attention.\n"
-            "First, evaluate Nudge Hygiene using the provided Live Runtime Telemetry:\n"
-            "- If this ticket or any of its subtasks has an active background worker, is queued in an active batch execution, "
-            "or had user/agent interaction within the last 15 minutes, output ONLY the exact token: SUPPRESS_NUDGE\n"
-            "- Otherwise, the ticket is genuinely stalled/idle. Formulate a concise Slack mrkdwn nudge for this single ticket:\n"
-            "  1. Include the ticket link (<URL|KEY>), bold title, status, and remaining subtask roadmap.\n"
-            "  2. NEVER use the robotic phrase 'Would you like me to start, continue, retry, or cancel this ticket?'.\n"
-            "  3. Formulate a natural call-to-action based on actual subtask state:\n"
-            "     • If 0/N subtasks are done and all are Todo/Planned (even if parent was marked In Progress), ask if Carl is ready for you to kick off Phase 1.\n"
-            "     • If some subtasks are settled or a runner paused mid-stream, ask if Carl wants to pick back up where we left off on Subtask X.\n"
-            "     • If the last run threw an error or failed verification, mention what broke and ask if Carl wants to retry.\n"
+            "The Nose sentinel surfaced a single Linear ticket that is still marked Todo / In Progress.\n"
+            "Evaluate the ticket and Live Runtime Telemetry using your judgment and tools:\n"
+            "1. COMPLETED WORK RECONCILIATION (`settle_linear_subtasks`): Inspect `last_mouth_briefing`, "
+            "`recent_git_commits`, `last_pane_output`, and subtask states. If the work for the remaining "
+            "subtasks (or the ticket itself) was actually completed and delivered, call `settle_linear_subtasks` "
+            "with the completed issue keys and a concise completion summary so Linear transitions to 'Claimed Fixed'.\n"
+            "2. NUDGE SUPPRESSION (`suppress_ticket_nudge`): If this ticket has an active background worker, "
+            "is queued in an active batch execution, had user/agent interaction within the last 15 minutes, "
+            "or is already awaiting Carl's UAT signoff, call `suppress_ticket_nudge`.\n"
+            "3. GENUINE STALL NUDGE (Plain Text): Only if the work is genuinely unfinished and idle, respond with "
+            "a concise Slack mrkdwn nudge for this single ticket:\n"
+            "  • Include the ticket link (<URL|KEY>), bold title, status, and remaining subtask roadmap.\n"
+            "  • Formulate a natural call-to-action based on actual subtask state (e.g. whether to kick off Phase 1, "
+            "pick back up on the next unfinished subtask, or retry after an error).\n"
             "Formatting: Slack mrkdwn (*bold*, `code`, <URL|Label>). No markdown headers (#)."
         )
         user_prompt = (
@@ -1781,6 +1854,7 @@ async def synthesize_linear_ticket_nudge(
         payload = {
             "systemInstruction": {"parts": [{"text": sys_prompt}]},
             "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+            "tools": [{"functionDeclarations": EVALUATE_LINEAR_TICKET_TOOLS}],
             "generationConfig": {"temperature": 0.2},
         }
         resp = await call_gemini_api(
@@ -1793,10 +1867,63 @@ async def synthesize_linear_ticket_nudge(
             if candidates and isinstance(candidates, list):
                 content = candidates[0].get("content") or {}
                 parts = content.get("parts") or []
-                text_chunks = [p.get("text", "") for p in parts if isinstance(p, dict)]
+                for p in parts:
+                    if not isinstance(p, dict):
+                        continue
+                    fn_call = p.get("functionCall")
+                    if isinstance(fn_call, dict):
+                        fn_name = fn_call.get("name")
+                        fn_args = fn_call.get("args") or {}
+                        if fn_name == "suppress_ticket_nudge":
+                            logger.info(
+                                f"Mouth suppressed nudge for {ticket.get('identifier')}: {fn_args.get('reason', '')}"
+                            )
+                            return ""
+                        if fn_name == "settle_linear_subtasks":
+                            raw_keys = fn_args.get("issue_keys") or []
+                            issue_keys = [str(k).strip() for k in raw_keys if str(k).strip()]
+                            if not issue_keys and ticket.get("identifier"):
+                                issue_keys = [str(ticket["identifier"]).strip()]
+                            summary = str(
+                                fn_args.get("completion_summary")
+                                or "Reconciled completed work to Claimed Fixed via Nose/Mouth evaluation."
+                            )
+                            bridge = linear_bridge
+                            if bridge is None:
+                                from golem.linear_bridge import LinearBridge
+                                bridge = LinearBridge()
+                            receipt = (
+                                f"### Autonomous Completion Reconciliation (`Claimed Fixed`)\n"
+                                f"- **Verified By:** The Nose & The Mouth\n"
+                                f"- **Summary:** {summary}\n"
+                            )
+                            settled_any: List[str] = []
+                            parent_settled = False
+                            for k in issue_keys:
+                                try:
+                                    res = await bridge.settle_subtask_and_evaluate_parent(
+                                        subtask_id=k,
+                                        settlement_receipt=receipt,
+                                        subtask_issue_id=k,
+                                        exit_code=0,
+                                        output_tail=summary,
+                                        pane_coordinate="nose-reconciler",
+                                    )
+                                    settled_any.append(k)
+                                    if isinstance(res, dict) and res.get("parent_settled"):
+                                        parent_settled = True
+                                except Exception as settle_err:
+                                    logger.warning(f"Failed to auto-settle {k} during nudge evaluation: {settle_err}")
+                            if isinstance(runtime_telemetry, dict) and settled_any:
+                                runtime_telemetry["auto_settled_keys"] = settled_any
+                                runtime_telemetry["parent_settled"] = parent_settled
+                            logger.info(
+                                f"Mouth auto-reconciled ticket {ticket.get('identifier')} subtasks {settled_any} "
+                                f"to Claimed Fixed (parent_settled={parent_settled})."
+                            )
+                            return ""
+                text_chunks = [p.get("text", "") for p in parts if isinstance(p, dict) and p.get("text")]
                 llm_text = "".join(text_chunks).strip()
-                if "SUPPRESS_NUDGE" in llm_text:
-                    return ""
                 if llm_text:
                     return llm_text
     except Exception as exc:

@@ -34,6 +34,57 @@ def test_peripheral_vision_rendering(tmp_path: Path):
     assert "Handles test workflows" in rendered
 
 
+def test_tiered_peripheral_vision(tmp_path: Path):
+    """Verify Tier 1 files (context/*) get both an index line and full <wiki_page> body,
+    while Tier 2 files (runbooks/*, skills/*) appear in <peripheral_vision_index> with title
+    and summary, but do NOT have a <wiki_page> full body in the rendered output."""
+    # Tier 1 file: context/rules/hermes.md
+    rule_dir = tmp_path / "context" / "rules"
+    rule_dir.mkdir(parents=True)
+    hermes_rule = rule_dir / "hermes.md"
+    hermes_rule.write_text("---\ntitle: Hermes Node Rules\nsummary: Rules for hermes host\n---\n# Hermes Node Rules\nStrict local execution rules.")
+
+    # Tier 2 files: runbooks/flows/test_flow.md and skills/spotify.md
+    flow_dir = tmp_path / "runbooks" / "flows"
+    flow_dir.mkdir(parents=True)
+    flow_file = flow_dir / "test_flow.md"
+    flow_file.write_text("---\ntitle: Test Flow\nsummary: Handles test workflows\n---\n# Test Flow Body\nPrivate flow execution details.")
+
+    skill_dir = tmp_path / "skills"
+    skill_dir.mkdir(parents=True)
+    skill_file = skill_dir / "spotify.md"
+    skill_file.write_text("---\ntitle: Spotify Skill\nsummary: Controls music playback\n---\n# Spotify Skill Body\nAPI tokens and controls.")
+
+    rendered = compile_peripheral_vision(wiki_root=tmp_path)
+
+    # Structure checks
+    assert "<peripheral_vision_knowledge>" in rendered
+    assert "</peripheral_vision_knowledge>" in rendered
+    assert "<peripheral_vision_index>" in rendered
+    assert "</peripheral_vision_index>" in rendered
+
+    # Tier 1 verification: both index line and full <wiki_page> body
+    assert "context/rules/hermes.md" in rendered
+    assert "Hermes Node Rules" in rendered
+    assert '<wiki_page path="context/rules/hermes.md">' in rendered
+    assert "Strict local execution rules." in rendered
+
+    # Tier 2 verification: appears in index with title and summary
+    assert "runbooks/flows/test_flow.md" in rendered
+    assert "Test Flow" in rendered
+    assert "Handles test workflows" in rendered
+
+    assert "skills/spotify.md" in rendered
+    assert "Spotify Skill" in rendered
+    assert "Controls music playback" in rendered
+
+    # Tier 2 verification: must NOT have <wiki_page> full body in rendered output
+    assert '<wiki_page path="runbooks/flows/test_flow.md">' not in rendered
+    assert '<wiki_page path="skills/spotify.md">' not in rendered
+    assert "Private flow execution details." not in rendered
+    assert "API tokens and controls." not in rendered
+
+
 @pytest.mark.asyncio
 async def test_ingress_rejects_fictional_precedent_path():
     result = await _execute_backstage_task(

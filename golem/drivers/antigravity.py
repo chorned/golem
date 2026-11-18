@@ -12,6 +12,7 @@ import os
 import re
 import time
 import json
+import signal
 import inspect
 import select
 import asyncio
@@ -369,6 +370,7 @@ class AntigravityDriver(BaseAgentDriver):
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env=proc_env,
+            start_new_session=True,
         )
 
         self._stderr_lines.clear()
@@ -602,17 +604,60 @@ class AntigravityDriver(BaseAgentDriver):
             tool_completed_time: Optional[float] = None
 
             bg_idle_timeout = float(os.getenv("AGY_BG_TASK_IDLE_TIMEOUT", "1.0"))
+            stream_idle_timeout = float(
+                getattr(
+                    self,
+                    "stream_idle_timeout",
+                    os.getenv("AGY_STREAM_IDLE_TIMEOUT", os.getenv("GOLEM_STREAM_IDLE_TIMEOUT", "300.0")),
+                )
+            )
 
             while True:
                 timeout: Optional[float] = None
                 if not in_tool_call and has_background_task and bool(text_since_last_tool):
                     timeout = bg_idle_timeout
+                effective_timeout = timeout if timeout is not None else stream_idle_timeout
 
                 try:
                     reader = self.process.stdout
                     has_buf = bool(getattr(reader, "_buffer", None)) if isinstance(reader, asyncio.StreamReader) else False
-                    if timeout is not None and not has_buf:
-                        line = await asyncio.wait_for(reader.readline(), timeout=timeout)
+                    if has_buf:
+                        line = await reader.readline()
+                    elif isinstance(self.process, asyncio.subprocess.Process):
+                        from golem.runner import _wait_for_leader_exit
+                        read_task = asyncio.create_task(reader.readline())
+                        wait_task = asyncio.create_task(_wait_for_leader_exit(self.process))
+                        try:
+                            done, _ = await asyncio.wait(
+                                [read_task, wait_task],
+                                timeout=effective_timeout,
+                                return_when=asyncio.FIRST_COMPLETED,
+                            )
+                            if not done:
+                                read_task.cancel()
+                                try:
+                                    await read_task
+                                except (asyncio.CancelledError, Exception):
+                                    pass
+                                raise asyncio.TimeoutError()
+                            if read_task in done:
+                                line = read_task.result()
+                            else:
+                                # Main process exited while child may still hold stdout FD open
+                                try:
+                                    line = await asyncio.wait_for(read_task, timeout=0.05)
+                                except asyncio.TimeoutError:
+                                    line = b""
+                        finally:
+                            for t in (read_task, wait_task):
+                                if not t.done():
+                                    t.cancel()
+                                    try:
+                                        await t
+                                    except (asyncio.CancelledError, Exception):
+                                        pass
+                    elif effective_timeout is not None:
+                        line = await asyncio.wait_for(reader.readline(), timeout=effective_timeout)
                     else:
                         line = await reader.readline()
                 except asyncio.TimeoutError:
@@ -633,19 +678,41 @@ class AntigravityDriver(BaseAgentDriver):
                             conversation_id=self.conversation_id,
                         )
                         break
+
+                    if timeout is None:
+                        logger.error(
+                            f"AntigravityDriver stream idle timeout ({effective_timeout}s) exceeded with zero bytes; "
+                            f"reaping process group and closing pipes."
+                        )
+                        await self.terminate_session()
+                        self._turn_in_flight = False
+                        completed_cleanly = True
+                        yield FinishEvent(
+                            response="".join(accumulated_text),
+                            status="ERROR",
+                            error=f"Stream idle timeout ({effective_timeout}s) exceeded with zero bytes emitted.",
+                            conversation_id=self.conversation_id,
+                        )
+                        break
                     continue
 
                 if not line:
-                    if self.process and self.process.returncode is None:
+                    leader_rc: Optional[int] = self.process.returncode if self.process else None
+                    if self.process and leader_rc is None:
                         try:
-                            await asyncio.wait_for(self.process.wait(), timeout=0.5)
+                            from golem.runner import _wait_for_leader_exit
+                            leader_rc = await asyncio.wait_for(_wait_for_leader_exit(self.process), timeout=0.5)
                         except Exception:
                             pass
-                    exit_code = self.process.returncode if self.process else None
+                    exit_code = (
+                        self.process.returncode
+                        if (self.process and self.process.returncode is not None)
+                        else leader_rc
+                    )
                     stderr_msg = "\n".join(self._stderr_lines) if self._stderr_lines else ""
-                    if not stderr_msg and self.process and self.process.stderr:
+                    if not stderr_msg and self.process and self.process.stderr and exit_code != 0:
                         try:
-                            stderr_bytes = await asyncio.wait_for(self.process.stderr.read(), timeout=0.5)
+                            stderr_bytes = await asyncio.wait_for(self.process.stderr.read(), timeout=0.2)
                             stderr_msg = stderr_bytes.decode("utf-8", errors="replace").strip()
                         except Exception:
                             pass
@@ -1006,6 +1073,14 @@ class AntigravityDriver(BaseAgentDriver):
 
         if self.process:
             proc = self.process
+            pid = getattr(proc, "pid", None)
+            pgid: Optional[int] = None
+            own_pgid = os.getpgrp() if hasattr(os, "getpgrp") else None
+            if isinstance(pid, int) and pid > 0:
+                try:
+                    pgid = os.getpgid(pid)
+                except (ProcessLookupError, PermissionError, OSError):
+                    pgid = pid
             try:
                 if proc.returncode is None:
                     # Unpause stdout/stderr readers first so a child blocked writing >64KB can flush
@@ -1022,10 +1097,20 @@ class AntigravityDriver(BaseAgentDriver):
                     except (asyncio.TimeoutError, Exception):
                         try:
                             self._resume_or_clear_reader(getattr(proc, "stdout", None))
+                            if pgid is not None and pgid > 0 and pgid != own_pgid:
+                                try:
+                                    os.killpg(pgid, signal.SIGTERM)
+                                except (ProcessLookupError, PermissionError, OSError):
+                                    pass
                             proc.terminate()
                             await asyncio.wait_for(proc.wait(), timeout=1.5)
                         except (asyncio.TimeoutError, Exception):
                             try:
+                                if pgid is not None and pgid > 0 and pgid != own_pgid:
+                                    try:
+                                        os.killpg(pgid, signal.SIGKILL)
+                                    except (ProcessLookupError, PermissionError, OSError):
+                                        pass
                                 proc.kill()
                             except Exception:
                                 pass
@@ -1035,6 +1120,11 @@ class AntigravityDriver(BaseAgentDriver):
                             except (asyncio.TimeoutError, Exception):
                                 pass
             finally:
+                if pgid is not None and pgid > 0 and pgid != own_pgid:
+                    try:
+                        os.killpg(pgid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError, OSError):
+                        pass
                 self._force_close_process_pipes(proc)
                 self.process = None
 

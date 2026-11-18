@@ -202,5 +202,167 @@ class TestNoAutomaticDeletionAndPrompting(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(hasattr(LinearBridge, "issueDelete"))
 
 
+class TestNoseAutoArchiveAndQuotaThreshold(unittest.IsolatedAsyncioTestCase):
+    """
+    CHO-423: Test automatic Done/Canceled ticket archiving, exclusion from assigned tickets,
+    and 200+ active issue ceiling warning alerts in NoseSentinel.
+    """
+
+    def setUp(self) -> None:
+        self.bus = ShoulderTapEventBus()
+        self.mock_bridge = MagicMock()
+        self.sentinel = NoseSentinel(
+            bus=self.bus,
+            linear_bridge=self.mock_bridge,
+            linear_quota_threshold=200,
+            linear_quota_ceiling=250,
+            linear_quota_cooldown_seconds=3600.0,
+        )
+
+    async def test_auto_archive_settled_tickets_invokes_bridge(self) -> None:
+        mock_summary = {
+            "archived_count": 3,
+            "archived_identifiers": ["CHO-10", "CHO-11", "CHO-12"],
+            "archived_ids": ["id-10", "id-11", "id-12"],
+            "skipped_parents": [],
+            "errors": [],
+            "dry_run": False,
+        }
+        self.mock_bridge.archive_done_and_canceled_issues = AsyncMock(return_value=mock_summary)
+
+        res = await self.sentinel.auto_archive_settled_tickets()
+        self.assertEqual(res["archived_count"], 3)
+        self.assertEqual(self.sentinel._last_linear_housekeeping["archived_identifiers"], ["CHO-10", "CHO-11", "CHO-12"])
+        self.mock_bridge.archive_done_and_canceled_issues.assert_called_once()
+
+    async def test_auto_archive_settled_tickets_disabled_flag(self) -> None:
+        self.sentinel.auto_archive_settled_linear_tickets = False
+        self.mock_bridge.archive_done_and_canceled_issues = AsyncMock()
+
+        res = await self.sentinel.auto_archive_settled_tickets()
+        self.assertEqual(res, {})
+        self.mock_bridge.archive_done_and_canceled_issues.assert_not_called()
+
+    async def test_sniff_assigned_tickets_filters_out_done_and_canceled(self) -> None:
+        raw_assigned = [
+            {"id": "1", "identifier": "CHO-1", "title": "Active Task", "state": {"name": "In Progress", "type": "started"}},
+            {"id": "2", "identifier": "CHO-2", "title": "Done Task", "state": {"name": "Done", "type": "completed"}},
+            {"id": "3", "identifier": "CHO-3", "title": "Canceled Task", "state": {"name": "Canceled", "type": "canceled"}},
+            {"id": "4", "identifier": "CHO-4", "title": "Todo Task", "state": {"name": "Todo", "type": "unstarted"}},
+        ]
+        self.mock_bridge.get_assigned_issues = AsyncMock(return_value=raw_assigned)
+
+        res = await self.sentinel.sniff_assigned_tickets()
+        self.assertEqual(len(res), 2)
+        identifiers = [t["identifier"] for t in res]
+        self.assertIn("CHO-1", identifiers)
+        self.assertIn("CHO-4", identifiers)
+        self.assertNotIn("CHO-2", identifiers)
+        self.assertNotIn("CHO-3", identifiers)
+
+    async def test_check_linear_workspace_quota_under_threshold(self) -> None:
+        status_under = {
+            "active_count": 150,
+            "limit": 250,
+            "threshold": 200,
+            "headroom": 100,
+            "is_near_limit": False,
+            "is_at_limit": False,
+        }
+        self.mock_bridge.get_workspace_quota_status = AsyncMock(return_value=status_under)
+
+        alert = await self.sentinel.check_linear_workspace_quota()
+        self.assertIsNone(alert)
+        self.assertFalse(self.sentinel._linear_quota_exceeded)
+        self.assertFalse(self.sentinel._linear_quota_warning_sent)
+
+    async def test_check_linear_workspace_quota_at_or_above_threshold_emits_warning(self) -> None:
+        received: list[ShoulderTapAlert] = []
+        self.bus.subscribe(lambda a: received.append(a), alert_types=["linear_quota_warning"])
+
+        status_over = {
+            "active_count": 215,
+            "limit": 250,
+            "threshold": 200,
+            "headroom": 35,
+            "is_near_limit": True,
+            "is_at_limit": False,
+            "breakdown_by_state": {"Done": 110, "Todo": 50, "In Progress": 55},
+        }
+        self.mock_bridge.get_workspace_quota_status = AsyncMock(return_value=status_over)
+
+        now = 1000.0
+        alert = await self.sentinel.check_linear_workspace_quota(now=now)
+
+        self.assertIsNotNone(alert)
+        self.assertEqual(alert.alert_type, "linear_quota_warning")
+        self.assertTrue(alert.is_linear_quota_warning)
+        self.assertTrue(self.sentinel._linear_quota_exceeded)
+        self.assertTrue(self.sentinel._linear_quota_warning_sent)
+        self.assertEqual(self.sentinel._last_linear_quota_details["active_count"], 215)
+        self.assertEqual(len(received), 1)
+
+        # Deduplication check: second call within cooldown (3600s) does NOT emit another alert
+        second_alert = await self.sentinel.check_linear_workspace_quota(now=now + 60.0)
+        self.assertIsNone(second_alert)
+        self.assertEqual(len(received), 1)
+
+        # Cooldown passed: after 3601s, re-emits alert
+        third_alert = await self.sentinel.check_linear_workspace_quota(now=now + 3601.0)
+        self.assertIsNotNone(third_alert)
+        self.assertEqual(len(received), 2)
+
+    async def test_check_linear_workspace_quota_resets_when_count_drops_below_threshold(self) -> None:
+        # Step 1: exceed threshold
+        self.mock_bridge.get_workspace_quota_status = AsyncMock(
+            return_value={"active_count": 210, "threshold": 200, "limit": 250}
+        )
+        await self.sentinel.check_linear_workspace_quota(now=1000.0)
+        self.assertTrue(self.sentinel._linear_quota_warning_sent)
+        self.assertTrue(self.sentinel._linear_quota_exceeded)
+
+        # Step 2: count drops to 160 (e.g. after archiving)
+        self.mock_bridge.get_workspace_quota_status = AsyncMock(
+            return_value={"active_count": 160, "threshold": 200, "limit": 250}
+        )
+        alert = await self.sentinel.check_linear_workspace_quota(now=1010.0)
+        self.assertIsNone(alert)
+        self.assertFalse(self.sentinel._linear_quota_warning_sent)
+        self.assertFalse(self.sentinel._linear_quota_exceeded)
+
+    async def test_telemetry_digest_reflects_housekeeping_and_warning(self) -> None:
+        self.sentinel._linear_quota_exceeded = True
+        self.sentinel._last_linear_quota_details = {
+            "status": "warning",
+            "active_count": 208,
+            "threshold": 200,
+            "ceiling": 250,
+        }
+        self.sentinel._last_linear_housekeeping = {
+            "archived_count": 5,
+            "archived_identifiers": ["CHO-1", "CHO-2", "CHO-3", "CHO-4", "CHO-5"],
+        }
+
+        digest = await self.sentinel.get_telemetry_digest(trigger_fresh_sniff=False)
+        self.assertTrue(digest["linear_quota_exceeded"])
+        self.assertTrue(digest["smells_off"])
+        self.assertIn("208/250", digest["verdict_summary"])
+        self.assertEqual(digest["linear_housekeeping"]["archived_count"], 5)
+        self.assertEqual(len(digest["linear_archived_tickets"]), 5)
+
+    async def test_mouth_synthesize_warning_nudge(self) -> None:
+        from golem.mouth import synthesize_linear_quota_nudge
+        warning_data = {
+            "status": "warning",
+            "active_count": 212,
+            "threshold": 200,
+            "ceiling": 250,
+        }
+        nudge = synthesize_linear_quota_nudge(warning_data)
+        self.assertIn("Linear Active Issue Quota Warning", nudge)
+        self.assertIn("212/250", nudge)
+        self.assertIn("200+", nudge)
+
+
 if __name__ == "__main__":
     unittest.main()

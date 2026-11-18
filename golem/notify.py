@@ -26,7 +26,11 @@ import re
 import time
 from typing import Any, Dict, List, Optional, Union
 
-from dotenv import load_dotenv
+try:
+    from dotenv import load_dotenv
+except ImportError:
+    def load_dotenv(*args: Any, **kwargs: Any) -> bool:
+        return False
 
 logger = logging.getLogger("Golem.Notify")
 

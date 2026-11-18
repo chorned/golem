@@ -62,6 +62,9 @@ OPERATIONAL_MEMORY_RULES = """--- 4-Tier Institutional Memory & Triage Directive
   - Notes spanning multiple tiers MUST generate multiple items in the changes array.
   - Invoke `propose_memory_update` with summary and changes."""
 
+CROSS_NODE_GROUNDING_RULES = """--- Target Node & Workspace Context Grounding ---
+• When summarizing task results, ground your analysis strictly in the output of the target node specified in the tool call (`target_node`). If a task executed on a remote node (e.g., `desktop-pc`, `oci-machine`, `personal-laptop`), never cite local git status, recent commits, or filesystem changes from `hermes` unless explicitly verified on that target node."""
+
 CALIBRATION_PROMPT = f"""{SLACK_MRKDWN_RULES}
 
 {CHOICE_FORMATTING_RULES}
@@ -72,7 +75,9 @@ CALIBRATION_PROMPT = f"""{SLACK_MRKDWN_RULES}
 
 {DUAL_PANE_EXECUTION_RULES}
 
-{OPERATIONAL_MEMORY_RULES}"""
+{OPERATIONAL_MEMORY_RULES}
+
+{CROSS_NODE_GROUNDING_RULES}"""
 
 
 def get_calibration_rules() -> str:

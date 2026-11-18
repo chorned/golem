@@ -417,7 +417,10 @@ class WebUIServer:
         """
         if identity is None:
             identity = (node, pane_id, pane_id)
-        terminal_statuses = {"EXIT_0", "COMPLETED", "FAILED", "DONE", "SETTLED", "CANCELLED", "SUCCESS"}
+        replaceable_statuses = {
+            "EXIT_0", "COMPLETED", "FAILED", "DONE", "SETTLED", "CANCELLED", "SUCCESS",
+            "PLANNED", "QUEUED", "PENDING",
+        }
         candidates = [pane_id, f"{pane_id}@{node}"]
         n = 2
         while True:
@@ -433,7 +436,7 @@ class WebUIServer:
                 if (
                     meta.get("pane_id") == pane_id
                     and meta.get("node") == node
-                    and (existing_status in terminal_statuses or existing.get("exit_code") is not None)
+                    and (existing_status in replaceable_statuses or existing.get("exit_code") is not None)
                 ):
                     return cand
             candidates = [f"{pane_id}@{node}#{n}"]
@@ -494,11 +497,20 @@ class WebUIServer:
         clean_cmd = _clean_hand_command(command)
         now_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
         pid_str = f"PID: {pid}" if pid is not None else "PID: N/A"
-        initial_log = (
-            f"{now_str} [INFO] Golem.Hands: Agent '{key}' initialized on {node}\n"
-            f"{now_str} [INFO] Golem.Hands: Command: {clean_cmd} [{pid_str}]\n"
-            f"{now_str} [INFO] Golem.Hands: Process buffer attached; streaming execution trace...\n"
-        )
+        status_val = str(kwargs.get("status", "RUNNING") or "RUNNING").upper()
+        if status_val in ("PLANNED", "QUEUED", "PENDING"):
+            phase_label = "Planned subtask" if status_val == "PLANNED" else "Queued subtask"
+            initial_log = (
+                f"{now_str} [INFO] Golem.Hands: Agent '{key}' initialized on {node}\n"
+                f"{now_str} [INFO] Golem.Hands: Command: {clean_cmd} [{pid_str}]\n"
+                f"{now_str} [INFO] Golem.Hands: {phase_label} staged; awaiting backstage execution slot...\n"
+            )
+        else:
+            initial_log = (
+                f"{now_str} [INFO] Golem.Hands: Agent '{key}' initialized on {node}\n"
+                f"{now_str} [INFO] Golem.Hands: Command: {clean_cmd} [{pid_str}]\n"
+                f"{now_str} [INFO] Golem.Hands: Process buffer attached; streaming execution trace...\n"
+            )
         now_ts = time.time()
         hand_model = kwargs.get("model")
         if not hand_model:
@@ -508,6 +520,12 @@ class WebUIServer:
             except Exception:
                 hand_model = worker or "agy"
 
+        prior_entry = self._active_hands.get(key, {})
+        prior_status = str(prior_entry.get("status", "")).upper()
+        started_at_val = kwargs.get("started_at", now_ts)
+        if prior_status in ("PLANNED", "QUEUED", "PENDING") and status_val == "RUNNING" and "started_at" not in kwargs:
+            started_at_val = now_ts
+
         self._active_hands[key] = {
             "pane_id": key,
             "herdr_pane_id": herdr_pane,
@@ -515,17 +533,20 @@ class WebUIServer:
             "command": clean_cmd,
             "pid": pid,
             "status": kwargs.get("status", "RUNNING"),
-            "buffer_tail": initial_log,
+            "buffer_tail": kwargs.get("buffer_tail") if kwargs.get("buffer_tail") is not None else initial_log,
             "worker": worker or "agy",
             "model": hand_model or worker or "agy",
-            "channel": kwargs.get("channel"),
-            "thread_ts": kwargs.get("thread_ts"),
-            "started_at": kwargs.get("started_at", now_ts),
+            "channel": kwargs.get("channel") or prior_entry.get("channel"),
+            "thread_ts": kwargs.get("thread_ts") or prior_entry.get("thread_ts"),
+            "role_name": kwargs.get("role_name") or prior_entry.get("role_name"),
+            "parent_key": kwargs.get("parent_key") or prior_entry.get("parent_key"),
+            "started_at": started_at_val,
             "last_activity_at": kwargs.get("last_activity_at", now_ts),
-            "last_real_activity_at": kwargs.get("last_real_activity_at", kwargs.get("started_at", now_ts)),
+            "last_real_activity_at": kwargs.get("last_real_activity_at", started_at_val),
+            "settled_at": kwargs.get("settled_at"),
         }
         self._hand_meta[key] = {"pane_id": pane_id, "node": node, "identity": identity}
-        if kwargs.get("mirror", True):
+        if kwargs.get("mirror", True) and status_val not in ("PLANNED", "QUEUED", "PENDING"):
             self._pane_targets[key] = herdr_pane
             self._mirror_attach(key, herdr_pane)
         else:
@@ -632,6 +653,7 @@ class WebUIServer:
                         "pane_id": key,
                         "exit_code": exit_code,
                         "status": status_str,
+                        "settled_at": now_ts,
                     })
             if not self.get_executing_hands():
                 obs = getattr(self, "_eyes_observer", None)
@@ -710,14 +732,19 @@ class WebUIServer:
 
     def clear_settled_hands(self, parent_key: Optional[str] = None) -> Any:
         """
-        Clear retained COMPLETED / EXIT_0 / FAILED hand cards from active registry
-        upon parent task resolution or explicit drain.
+        Clear retained COMPLETED / EXIT_0 / FAILED (and any leftover PLANNED / QUEUED)
+        hand cards from active registry upon parent task resolution or explicit drain.
         """
         to_remove = []
-        terminal_statuses = {"COMPLETED", "EXIT_0", "FAILED", "DONE", "SETTLED", "CANCELLED", "SUCCESS"}
+        clearable_statuses = {
+            "COMPLETED", "EXIT_0", "FAILED", "DONE", "SETTLED", "CANCELLED", "SUCCESS",
+            "PLANNED", "QUEUED", "PENDING",
+        }
         for k, h in list(self._active_hands.items()):
             st = str(h.get("status", "")).upper()
-            if st in terminal_statuses or h.get("exit_code") is not None:
+            if st in clearable_statuses or h.get("exit_code") is not None:
+                if parent_key and h.get("parent_key") and h.get("parent_key") != parent_key:
+                    continue
                 to_remove.append(k)
         for k in to_remove:
             self._active_hands.pop(k, None)
@@ -757,13 +784,16 @@ class WebUIServer:
     def get_executing_hands(self) -> Dict[str, Dict[str, Any]]:
         """
         Return dict of hands that are actively running, filtering out settled,
-        finished, or terminated hands.
+        finished, terminated, or unstarted planned/queued hands.
         """
         executing: Dict[str, Dict[str, Any]] = {}
-        terminal_statuses = {"EXIT_0", "COMPLETED", "FAILED", "DONE", "SETTLED", "CANCELLED", "SUCCESS"}
+        non_executing_statuses = {
+            "EXIT_0", "COMPLETED", "FAILED", "DONE", "SETTLED", "CANCELLED", "SUCCESS",
+            "PLANNED", "QUEUED", "PENDING",
+        }
         for k, h in list(self._active_hands.items()):
             st = str(h.get("status", "")).upper()
-            if st in terminal_statuses:
+            if st in non_executing_statuses:
                 continue
             if h.get("exit_code") is not None:
                 continue
@@ -1949,8 +1979,8 @@ class WebUIServer:
             telemetry_payload["timestamp"] = timestamp
             self.broadcast("nose_telemetry", telemetry_payload)
 
-        # 2b. Route Nose / Health Anomaly
-        elif source == "nose" or alert_type in ("health_anomaly", "nose_alert") or getattr(alert, "is_health_anomaly", False):
+        # 2b. Route Nose / Health Anomaly & Recovery
+        elif source == "nose" or alert_type in ("health_anomaly", "health_recovery", "nose_alert") or getattr(alert, "is_health_anomaly", False) or getattr(alert, "is_health_recovery", False):
             smells_off = bool(data.get("smells_off", True))
             log_line = f"{now_str} [{'WARN' if smells_off else 'INFO'}] Golem.Sensory.Nose: {summary}"
             self._append_recent_log("nose", log_line)

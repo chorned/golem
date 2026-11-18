@@ -300,6 +300,11 @@ async def herdr_spawn(
         "--cwd", effective_cwd,
         "--agent", effective_worker
     ]
+    if effective_worker in ("agy", "antigravity"):
+        from golem.config import get_engine_model, get_workhorse_model
+        hand_model = get_engine_model("antigravity") or get_workhorse_model()
+        if hand_model:
+            spawn_cmd.extend(["--model", hand_model])
     pane_id: Optional[str] = None
 
     try:

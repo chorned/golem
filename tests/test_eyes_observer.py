@@ -121,6 +121,134 @@ class TestBufferChangeHashing(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mock_classify_llm.call_count, 0)
         self.assertEqual(res.get("state"), "IDLE")
 
+    def test_clean_buffer_for_hash_heartbeat_advancement(self) -> None:
+        """
+        Verify _clean_buffer_for_hash produces the exact same string and SHA-256 hash
+        when runner heartbeat lines advance (+5s -> +10s -> +15s).
+        """
+        buf_5s = (
+            "🚀 [hermes] Spawned agy in pane runner\n"
+            "Compiling package assets...\n"
+            "⏳ [HEARTBEAT +5s] Task still actively executing on hermes...\n"
+        )
+        buf_10s = (
+            "🚀 [hermes] Spawned agy in pane runner\n"
+            "Compiling package assets...\n"
+            "⏳ [HEARTBEAT +10s] Task still actively executing on hermes...\n"
+        )
+        buf_15s = (
+            "🚀 [hermes] Spawned agy in pane runner\n"
+            "Compiling package assets...\n"
+            "⏳ [HEARTBEAT +15s] Task still actively executing on hermes...\n"
+        )
+
+        clean_5s = self.observer._clean_buffer_for_hash(buf_5s)
+        clean_10s = self.observer._clean_buffer_for_hash(buf_10s)
+        clean_15s = self.observer._clean_buffer_for_hash(buf_15s)
+
+        self.assertEqual(clean_5s, "Compiling package assets...")
+        self.assertEqual(clean_5s, clean_10s)
+        self.assertEqual(clean_10s, clean_15s)
+
+        hash_5s = hashlib.sha256(clean_5s.encode("utf-8")).hexdigest()
+        hash_10s = hashlib.sha256(clean_10s.encode("utf-8")).hexdigest()
+        hash_15s = hashlib.sha256(clean_15s.encode("utf-8")).hexdigest()
+
+        self.assertEqual(hash_5s, hash_10s)
+        self.assertEqual(hash_10s, hash_15s)
+
+        # Also verify observer.compute_buffer_hash matches across all 3
+        self.assertEqual(self.observer.compute_buffer_hash(buf_5s), self.observer.compute_buffer_hash(buf_10s))
+        self.assertEqual(self.observer.compute_buffer_hash(buf_10s), self.observer.compute_buffer_hash(buf_15s))
+
+    async def test_classify_buffer_skips_llm_on_spawn_banner_and_heartbeats(self) -> None:
+        """
+        Verify classify_buffer returns deterministic RUNNING classification
+        WITHOUT calling _call_gemini_classifier when the buffer only contains
+        a spawn banner and heartbeat lines.
+        """
+        mock_classifier = AsyncMock()
+        self.observer._call_gemini_classifier = mock_classifier
+
+        initial_buf = (
+            "🚀 [hermes] Spawned agy in pane runner\n"
+            "⏳ [HEARTBEAT +5s] Task still actively executing on hermes...\n"
+        )
+        res1 = await self.observer.classify_buffer(initial_buf)
+        self.assertEqual(mock_classifier.call_count, 0)
+        self.assertEqual(res1.get("state"), "RUNNING")
+        self.assertEqual(res1.get("blocker_prompt"), None)
+        self.assertIn("actively running", res1.get("summary", ""))
+
+        adv_buf = (
+            "🚀 [hermes] Spawned agy in pane runner\n"
+            "⏳ [HEARTBEAT +10s] Task still actively executing on hermes...\n"
+        )
+        res2 = await self.observer.classify_buffer(adv_buf)
+        self.assertEqual(mock_classifier.call_count, 0)
+        self.assertEqual(res2.get("state"), "RUNNING")
+
+    async def test_classify_buffer_heartbeat_advancement_only_calls_llm_once(self) -> None:
+        """
+        Verify that when real output is followed by advancing heartbeat lines
+        (+5s -> +10s -> +15s), _call_gemini_classifier is called exactly once.
+        """
+        mock_classifier = AsyncMock(return_value={
+            "state": "RUNNING",
+            "blocker_type": None,
+            "blocker_url": None,
+            "blocker_prompt": None,
+            "summary": "Actively building modules",
+        })
+        self.observer._call_gemini_classifier = mock_classifier
+
+        # Tick 1: Real command output arrives with first heartbeat
+        buf_5s = (
+            "🚀 [hermes] Spawned agy in pane runner\n"
+            "Building modules 1/10...\n"
+            "⏳ [HEARTBEAT +5s] Task still actively executing on hermes...\n"
+        )
+        res1 = await self.observer.classify_buffer(buf_5s)
+        self.assertEqual(mock_classifier.call_count, 1)
+        self.assertEqual(res1.get("state"), "RUNNING")
+
+        # Tick 2: Only heartbeat advances to +10s -> 0 LLM calls
+        buf_10s = (
+            "🚀 [hermes] Spawned agy in pane runner\n"
+            "Building modules 1/10...\n"
+            "⏳ [HEARTBEAT +10s] Task still actively executing on hermes...\n"
+        )
+        res2 = await self.observer.classify_buffer(buf_10s)
+        self.assertEqual(mock_classifier.call_count, 1)
+        self.assertEqual(res2.get("state"), "RUNNING")
+
+        # Tick 3: Only heartbeat advances to +15s -> 0 LLM calls
+        buf_15s = (
+            "🚀 [hermes] Spawned agy in pane runner\n"
+            "Building modules 1/10...\n"
+            "⏳ [HEARTBEAT +15s] Task still actively executing on hermes...\n"
+        )
+        res3 = await self.observer.classify_buffer(buf_15s)
+        self.assertEqual(mock_classifier.call_count, 1)
+        self.assertEqual(res3.get("state"), "RUNNING")
+
+    async def test_classify_buffer_with_pane_id_first_argument(self) -> None:
+        """Verify classify_buffer supports (pane_id, raw_buffer) argument order."""
+        mock_classifier = AsyncMock(return_value={
+            "state": "RUNNING",
+            "blocker_type": None,
+            "blocker_url": None,
+            "blocker_prompt": None,
+            "summary": "Executing in runner",
+        })
+        self.observer._call_gemini_classifier = mock_classifier
+
+        buf = "Task in progress..."
+        res = await self.observer.classify_buffer("runner", buf)
+        self.assertEqual(mock_classifier.call_count, 1)
+        self.assertEqual(res.get("state"), "RUNNING")
+        self.assertEqual(self.observer._last_hashes.get("runner"), hashlib.sha256(buf.encode("utf-8")).hexdigest())
+
 
 class TestZeroRegexClassification(unittest.IsolatedAsyncioTestCase):
     """Unit tests for zero-regex classification of terminal states via EYES_MODEL."""

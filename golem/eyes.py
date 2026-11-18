@@ -26,7 +26,7 @@ import asyncio
 import logging
 from typing import Dict, Any, Optional
 
-from golem.normalizer import strip_ansi
+from golem.normalizer import strip_ansi, strip_box_drawing
 from golem.bus import ShoulderTapAlert, ShoulderTapEventBus, get_default_event_bus
 from golem.mouth import get_gemini_api_key
 from golem.config import get_eyes_model as _config_get_eyes_model, get_llm_base_url
@@ -34,6 +34,7 @@ from golem.buffer import RunnerBufferObserver
 
 logger = logging.getLogger("Golem.Sensory.Eyes")
 
+STATE_RUNNING = "RUNNING"
 EYES_MODEL_DEFAULT = _config_get_eyes_model()
 GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 
@@ -257,9 +258,15 @@ class EyesTaskObserver:
         # Buffer hashing & deduplication state
         self._last_buffer_hash: Optional[str] = None
         self._last_buffer_hashes: Dict[str, str] = {}
+        self._last_hashes: Dict[str, str] = {}
+        self._last_classifications: Dict[str, Dict[str, Any]] = {}
         self._last_blocker_signature: Optional[str] = None
         self._last_emitted_state: Optional[str] = None
         self._active_taps: set[tuple[str, str, str]] = set()
+        self._last_tick_time: Optional[float] = None
+        self._last_diff_time: Optional[float] = None
+        self._last_activity_time: Optional[float] = None
+        self._last_observation_timestamp: Optional[float] = None
 
         # Coroutine lifecycle state
         self._watch_task: Optional[asyncio.Task[Any]] = None
@@ -275,6 +282,34 @@ class EyesTaskObserver:
     def is_monitoring(self) -> bool:
         """Alias for is_running."""
         return self.is_running
+
+    def has_recent_activity(
+        self,
+        pane: Optional[str] = None,
+        max_age_seconds: float = 120.0,
+        now_ts: Optional[float] = None,
+    ) -> bool:
+        """Check if EyesObserver has observed recent terminal buffer activity or active polling."""
+        curr = now_ts if now_ts is not None else time.time()
+        if pane is not None and self.pane:
+            clean_p = str(pane).split("@")[0].split("#")[0]
+            clean_self = str(self.pane).split("@")[0].split("#")[0]
+            if clean_p != clean_self and clean_p not in str(self.pane):
+                return False
+
+        for attr in ("_last_diff_time", "_last_activity_time", "_last_observation_timestamp", "_last_tick_time"):
+            val = getattr(self, attr, None)
+            if val is not None:
+                try:
+                    if curr - float(val) <= max_age_seconds:
+                        return True
+                except (ValueError, TypeError):
+                    pass
+
+        if self.is_running and getattr(self, "_last_emitted_state", "") in ("RUNNING", "ACTIVE"):
+            return True
+
+        return False
 
     def bind_runner_buffer(self, buffer_source: Any) -> None:
         """Bind a custom runner buffer source (callable, string, or object with read_buffer/get_buffer)."""
@@ -338,9 +373,9 @@ class EyesTaskObserver:
         return "\n".join(lines)
 
     def compute_buffer_hash(self, clean_buffer: str) -> str:
-        """Compute deterministic SHA-256 hash of normalized buffer text."""
-        clean = self.normalize_buffer_text(clean_buffer)
-        return hashlib.sha256(clean.strip().encode("utf-8")).hexdigest()
+        """Compute deterministic SHA-256 hash of cleaned buffer text."""
+        clean = self._clean_buffer_for_hash(clean_buffer)
+        return hashlib.sha256(clean.encode("utf-8")).hexdigest()
 
     def _is_mock_env(self) -> bool:
         """Detect mock or test environment where real Gemini API calls should be bypassed."""
@@ -455,14 +490,64 @@ class EyesTaskObserver:
         self._last_read_sources[target_pane] = None
         return ""
 
-    async def classify_buffer(self, clean_buffer: str, pane: Optional[str] = None) -> Dict[str, Any]:
+    @staticmethod
+    def _clean_buffer_for_hash(buffer: str) -> str:
+        """
+        Clean raw buffer for change hashing:
+        - Strip ANSI sequences and box-drawing characters.
+        - Strip synthetic runner heartbeat lines (e.g., ⏳ [HEARTBEAT +5s]...).
+        - Strip synthetic spawn banners (e.g., 🚀 [hermes] Spawned agy...).
+        - Collapse all whitespace to a single space and strip.
+        """
+        if not buffer:
+            return ""
+        cleaned = strip_ansi(buffer)
+        cleaned = strip_box_drawing(cleaned)
+        # Strip synthetic runner heartbeat lines (multiline and inline)
+        cleaned = re.sub(r"(?m)^\s*⏳\s*\[HEARTBEAT\s*\+\d+s\].*$", "", cleaned)
+        cleaned = re.sub(r"⏳\s*\[HEARTBEAT\s*\+\d+s\][^\n]*", "", cleaned)
+        # Strip synthetic spawn banners
+        cleaned = re.sub(r"(?m)^\s*🚀\s*\[[^\]]+\]\s*Spawned[^\n]*$", "", cleaned)
+        # Collapse whitespace
+        return re.sub(r"\s+", " ", cleaned).strip()
+
+    async def classify_buffer(
+        self,
+        *args: Any,
+        pane: Optional[str] = None,
+        pane_id: Optional[str] = None,
+        raw_buffer: Optional[str] = None,
+        clean_buffer: Optional[str] = None,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
         """
         Classify buffer state into structured JSON.
         Uses zero-regex semantic classification via EYES_MODEL (Gemini Flash-Lite),
         falling back to deterministic inspection in test/offline environments.
         Uses buffer change hashing to ensure 0 tokens are consumed if unchanged.
         """
-        if not clean_buffer or not clean_buffer.strip():
+        target_pane: str = pane_id or pane or getattr(self, "pane", None) or "runner"
+        buf: str = raw_buffer if raw_buffer is not None else (clean_buffer if clean_buffer is not None else "")
+
+        if len(args) == 1:
+            buf = str(args[0] if args[0] is not None else "")
+        elif len(args) >= 2:
+            a0, a1 = str(args[0] if args[0] is not None else ""), str(args[1] if args[1] is not None else "")
+            if "\n" in a0 and "\n" not in a1:
+                buf, target_pane = a0, a1
+            elif "\n" in a1 and "\n" not in a0:
+                target_pane, buf = a0, a1
+            elif len(a0) > len(a1):
+                buf, target_pane = a0, a1
+            elif len(a1) > len(a0):
+                target_pane, buf = a0, a1
+            else:
+                if a0 in (getattr(self, "pane", None), "runner") or (" " in a1 and " " not in a0):
+                    target_pane, buf = a0, a1
+                else:
+                    buf, target_pane = a0, a1
+
+        if not buf or not buf.strip():
             return {
                 "state": "IDLE",
                 "blocker_type": None,
@@ -471,40 +556,67 @@ class EyesTaskObserver:
                 "summary": "Terminal buffer is empty or initializing.",
             }
 
-        unwrapped = unwrap_terminal_buffer(clean_buffer)
-        norm_buf = self.normalize_buffer_text(unwrapped)
-        buf_hash = self.compute_buffer_hash(norm_buf)
+        cleaned = self._clean_buffer_for_hash(buf)
+        current_hash = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()
 
-        target_pane = pane or self.pane
-        last_hash = self._last_buffer_hashes.get(target_pane) if hasattr(self, "_last_buffer_hashes") else self._last_buffer_hash
-        # Buffer change hashing: 0 tokens consumed if unchanged!
-        if buf_hash == last_hash:
-            logger.debug(f"EyesTaskObserver: Buffer unchanged (hash={buf_hash[:8]}), skipping classification.")
-            return {
-                "state": "UNCHANGED",
-                "skipped": True,
+        if not hasattr(self, "_last_hashes"):
+            self._last_hashes = {}
+        if not hasattr(self, "_last_classifications"):
+            self._last_classifications = {}
+        if not hasattr(self, "_last_buffer_hashes"):
+            self._last_buffer_hashes = {}
+
+        prev_hash = self._last_hashes.get(target_pane)
+
+        if not cleaned:
+            classification = {
+                "state": STATE_RUNNING,
                 "blocker_type": None,
                 "blocker_url": None,
                 "blocker_prompt": None,
-                "summary": "Buffer unchanged",
+                "summary": "Task actively running (awaiting output).",
             }
+            self._last_hashes[target_pane] = current_hash
+            self._last_buffer_hashes[target_pane] = current_hash
+            self._last_buffer_hash = current_hash
+            self._last_classifications[target_pane] = classification
+            return dict(classification)
+
+        if current_hash == prev_hash and target_pane in self._last_classifications:
+            logger.debug(f"EyesTaskObserver: Buffer unchanged (hash={current_hash[:8]}), skipping classification.")
+            cached = dict(self._last_classifications[target_pane])
+            cached.setdefault("skipped", True)
+            return cached
 
         # Update last observed buffer hash
-        if not hasattr(self, "_last_buffer_hashes"):
-            self._last_buffer_hashes = {}
-        self._last_buffer_hashes[target_pane] = buf_hash
-        self._last_buffer_hash = buf_hash
+        self._last_hashes[target_pane] = current_hash
+        self._last_buffer_hashes[target_pane] = current_hash
+        self._last_buffer_hash = current_hash
+
+        unwrapped = unwrap_terminal_buffer(buf)
+        norm_buf = self.normalize_buffer_text(unwrapped)
 
         # Check offline / test mock environment fallback
-        if not _is_mock_object(getattr(self, "_call_gemini_classification", None)) and self._is_mock_env():
-            return self._classify_buffer_offline_fallback(norm_buf)
+        is_mocked = (
+            _is_mock_object(getattr(self, "_call_gemini_classifier", None))
+            or _is_mock_object(getattr(self, "_call_gemini_classification", None))
+        )
+        if not is_mocked and self._is_mock_env():
+            classification = self._classify_buffer_offline_fallback(norm_buf)
+        else:
+            # Real Gemini EYES_MODEL classification
+            try:
+                classification = await self._call_gemini_classifier(norm_buf)
+            except Exception as e:
+                logger.warning(f"Error calling EYES_MODEL classification; falling back to offline analysis: {e}")
+                classification = self._classify_buffer_offline_fallback(norm_buf)
 
-        # Real Gemini EYES_MODEL classification
-        try:
-            return await self._call_gemini_classification(norm_buf)
-        except Exception as e:
-            logger.warning(f"Error calling EYES_MODEL classification; falling back to offline analysis: {e}")
-            return self._classify_buffer_offline_fallback(norm_buf)
+        self._last_classifications[target_pane] = classification
+        return dict(classification)
+
+    async def _call_gemini_classifier(self, raw_buffer: str) -> Dict[str, Any]:
+        """Call Gemini REST API for semantic buffer classification."""
+        return await self._call_gemini_classification(raw_buffer)
 
     async def _call_gemini_classification(self, clean_buffer: str) -> Dict[str, Any]:
         """Call Gemini REST API for semantic buffer classification."""
@@ -567,6 +679,17 @@ class EyesTaskObserver:
                     base_url=base_url,
                     timeout_seconds=self.timeout_seconds,
                 )
+                if data and isinstance(data, dict) and "usageMetadata" in data:
+                    usage = data.get("usageMetadata") or {}
+                    model = self.model
+                    prompt_tokens = int(usage.get("promptTokenCount", 0) or 0)
+                    cached_tokens = int(usage.get("cachedContentTokenCount", 0) or 0)
+                    candidates_tokens = int(usage.get("candidatesTokenCount", 0) or 0)
+                    hit_rate = (cached_tokens / prompt_tokens * 100.0) if prompt_tokens > 0 else 0.0
+                    logger.info(
+                        "[TokenUsage][Eyes] model=%s prompt=%d cached=%d (%.1f%%) output=%d",
+                        model, prompt_tokens, cached_tokens, hit_rate, candidates_tokens
+                    )
             else:
                 url = GEMINI_API_URL.format(model=self.model)
                 if "?key=" in url or "&key=" in url:
@@ -587,6 +710,16 @@ class EyesTaskObserver:
                     async with client_session.post(url, json=payload, headers=headers) as resp:
                         if resp.status == 200:
                             data = await resp.json()
+                            usage = data.get("usageMetadata") or {}
+                            model = self.model
+                            prompt_tokens = int(usage.get("promptTokenCount", 0) or 0)
+                            cached_tokens = int(usage.get("cachedContentTokenCount", 0) or 0)
+                            candidates_tokens = int(usage.get("candidatesTokenCount", 0) or 0)
+                            hit_rate = (cached_tokens / prompt_tokens * 100.0) if prompt_tokens > 0 else 0.0
+                            logger.info(
+                                "[TokenUsage][Eyes] model=%s prompt=%d cached=%d (%.1f%%) output=%d",
+                                model, prompt_tokens, cached_tokens, hit_rate, candidates_tokens
+                            )
                         else:
                             logger.warning(f"EYES_MODEL ({self.model}) returned HTTP {resp.status}: {await resp.text()}")
                             data = None
@@ -817,8 +950,14 @@ class EyesTaskObserver:
                 except Exception as e:
                     logger.debug(f"EyesTaskObserver: Failed to update webui hand buffer: {e}")
 
+        now_ts = time.time()
+        self._last_tick_time = now_ts
+        self._last_observation_timestamp = now_ts
+
         # 1. Stream live buffer diffs to Eyes WebUI terminal
         if diff_lines:
+            self._last_diff_time = now_ts
+            self._last_activity_time = now_ts
             diff_preview = " | ".join(diff_lines[:3])
             if len(diff_preview) > 160:
                 diff_preview = diff_preview[:157] + "..."
@@ -1154,6 +1293,7 @@ class EyesTaskObserver:
 __all__ = [
     "EyesTaskObserver",
     "RunnerBufferObserver",
+    "STATE_RUNNING",
     "get_eyes_model",
     "unwrap_terminal_buffer",
 ]

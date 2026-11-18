@@ -1385,6 +1385,459 @@ class LinearBridge:
             raise LinearBridgeError(f"Issue '{key_or_id}' not found.")
         return issue["id"]
 
+    async def archive_issue(self, issue_id: str, trash: bool = False) -> bool:
+        """
+        Archive a single issue via Linear's issueArchive GraphQL mutation.
+
+        Args:
+            issue_id: Issue UUID or human-readable identifier (e.g. "CHO-123").
+            trash: If True, moves the issue to trash instead of standard archive.
+
+        Returns:
+            bool: True if archived successfully, False otherwise.
+
+        Raises:
+            LinearBridgeError: If LINEAR_API_KEY is missing or the GraphQL request fails.
+        """
+        if not self.api_key:
+            raise LinearBridgeError("LINEAR_API_KEY is not configured in environment.")
+
+        resolved_id = await self._resolve_issue_id(issue_id)
+        mutation = """
+        mutation ArchiveIssue($id: String!, $trash: Boolean) {
+            issueArchive(id: $id, trash: $trash) {
+                success
+                entity {
+                    id
+                    identifier
+                    archivedAt
+                }
+            }
+        }
+        """
+        variables: Dict[str, Any] = {"id": resolved_id}
+        if trash:
+            variables["trash"] = True
+
+        res = await self.execute_query(mutation, variables)
+        payload = res.get("issueArchive")
+        if isinstance(payload, dict) and payload.get("success"):
+            return True
+        return False
+
+    async def get_archivable_candidates(
+        self,
+        team_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Query active (unarchived) issues across the workspace/team that are in 'Done'
+        (state.type == 'completed') or 'Canceled' (state.type == 'canceled').
+
+        Paginates cleanly through all pages using pageInfo { hasNextPage endCursor }.
+
+        Evaluates parent/child hierarchy:
+          - Leaf / subtask issues are safe to archive.
+          - Parent issues are safe to archive ONLY if all their children are also
+            settled (either already archived, or in Done / Canceled states).
+          - Parents with active/uncompleted children are skipped.
+          - Eligible issues are ordered with subtasks/leafs first, then settled parents.
+
+        Returns:
+            Dict[str, Any] with keys:
+              - eligible: List of issue dicts safe to archive (leaf-first)
+              - skipped_parents: List of parent dicts with unsettled children
+              - all_matched: All matching unarchived Done/Canceled issues
+        """
+        if not self.api_key:
+            raise LinearBridgeError("LINEAR_API_KEY is not configured in environment.")
+
+        query = """
+        query GetDoneAndCanceledIssues($filter: IssueFilter, $after: String) {
+            issues(filter: $filter, includeArchived: false, first: 100, after: $after) {
+                pageInfo {
+                    hasNextPage
+                    endCursor
+                }
+                nodes {
+                    id
+                    identifier
+                    title
+                    state {
+                        id
+                        name
+                        type
+                    }
+                    parent {
+                        id
+                        identifier
+                    }
+                    project {
+                        id
+                        name
+                    }
+                    team {
+                        id
+                        key
+                        name
+                    }
+                    children {
+                        nodes {
+                            id
+                            identifier
+                            title
+                            state {
+                                id
+                                name
+                                type
+                            }
+                            archivedAt
+                        }
+                    }
+                }
+            }
+        }
+        """
+        filter_vars: Dict[str, Any] = {
+            "state": {"type": {"in": ["completed", "canceled"]}}
+        }
+        if team_key:
+            filter_vars["team"] = {"key": {"eq": team_key.strip().upper()}}
+
+        all_matched: List[Dict[str, Any]] = []
+        cursor: Optional[str] = None
+
+        while True:
+            variables: Dict[str, Any] = {"filter": filter_vars}
+            if cursor:
+                variables["after"] = cursor
+
+            data = await self.execute_query(query, variables)
+            issues_conn = data.get("issues", {})
+            nodes = issues_conn.get("nodes", [])
+            all_matched.extend(nodes)
+
+            page_info = issues_conn.get("pageInfo", {})
+            if not page_info.get("hasNextPage"):
+                break
+            cursor = page_info.get("endCursor")
+            if not cursor:
+                break
+
+        eligible: List[Dict[str, Any]] = []
+        skipped_parents: List[Dict[str, Any]] = []
+
+        for issue in all_matched:
+            children_nodes = issue.get("children", {}).get("nodes", [])
+            if not children_nodes:
+                eligible.append(issue)
+            else:
+                unsettled = []
+                for child in children_nodes:
+                    is_archived = child.get("archivedAt") is not None
+                    child_state_type = (child.get("state") or {}).get("type", "").lower()
+                    is_done_or_canceled = child_state_type in ("completed", "canceled")
+                    if not (is_archived or is_done_or_canceled):
+                        unsettled.append(child)
+
+                if not unsettled:
+                    eligible.append(issue)
+                else:
+                    skipped_parents.append({
+                        "id": issue.get("id"),
+                        "identifier": issue.get("identifier"),
+                        "title": issue.get("title", ""),
+                        "unsettled_children_count": len(unsettled),
+                        "unsettled_children": [
+                            {
+                                "id": c.get("id"),
+                                "identifier": c.get("identifier"),
+                                "title": c.get("title"),
+                                "state": (c.get("state") or {}).get("name"),
+                                "type": (c.get("state") or {}).get("type"),
+                            }
+                            for c in unsettled
+                        ],
+                    })
+
+        def _archive_priority(item: Dict[str, Any]) -> Tuple[int, int]:
+            has_children = 1 if item.get("children", {}).get("nodes") else 0
+            is_subtask = 0 if item.get("parent") is not None else 1
+            return (has_children, is_subtask)
+
+        eligible.sort(key=_archive_priority)
+
+        return {
+            "eligible": eligible,
+            "skipped_parents": skipped_parents,
+            "all_matched": all_matched,
+        }
+
+    async def get_done_and_canceled_issues(
+        self,
+        team_key: Optional[str] = None,
+        only_eligible: bool = True,
+    ) -> List[Dict[str, Any]]:
+        """
+        Query active (unarchived) issues across the workspace/team that are in 'Done'
+        or 'Canceled'.
+
+        Args:
+            team_key: Optional Linear team key filter (e.g. "CHO").
+            only_eligible: If True, only returns issues safe to archive (subtasks first,
+                           then parents whose children are all completed/canceled/archived).
+                           If False, returns all matched Done/Canceled issues.
+
+        Returns:
+            List of issue dictionaries.
+        """
+        candidates = await self.get_archivable_candidates(team_key=team_key)
+        return candidates["eligible"] if only_eligible else candidates["all_matched"]
+
+    async def archive_done_and_canceled_issues(
+        self,
+        team_key: Optional[str] = None,
+        dry_run: bool = False,
+        limit: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """
+        Batch archive all eligible unarchived Done and Canceled issues.
+
+        Args:
+            team_key: Optional Linear team key filter (e.g. "CHO").
+            dry_run: If True, identifies candidates without executing archive mutations.
+            limit: Optional cap on the number of issues to archive in this batch.
+
+        Returns:
+            Structured summary dict:
+                archived_count: int
+                archived_identifiers: List[str]
+                archived_ids: List[str]
+                skipped_parents: List[Dict[str, Any]]
+                errors: List[Dict[str, Any]]
+                dry_run: bool
+        """
+        candidates = await self.get_archivable_candidates(team_key=team_key)
+        eligible = candidates["eligible"]
+        skipped_parents = candidates["skipped_parents"]
+
+        if limit is not None and limit > 0:
+            eligible = eligible[:limit]
+
+        if dry_run:
+            return {
+                "archived_count": len(eligible),
+                "archived_identifiers": [i.get("identifier") for i in eligible if i.get("identifier")],
+                "archived_ids": [i["id"] for i in eligible if i.get("id")],
+                "skipped_parents": skipped_parents,
+                "errors": [],
+                "dry_run": True,
+            }
+
+        archived_identifiers: List[str] = []
+        archived_ids: List[str] = []
+        errors: List[Dict[str, Any]] = []
+
+        for issue in eligible:
+            issue_id = issue.get("id")
+            identifier = issue.get("identifier", issue_id)
+            if not issue_id:
+                continue
+            try:
+                success = await self.archive_issue(issue_id)
+                if success:
+                    archived_ids.append(issue_id)
+                    if identifier:
+                        archived_identifiers.append(identifier)
+                else:
+                    errors.append({
+                        "id": issue_id,
+                        "identifier": identifier,
+                        "error": "issueArchive mutation returned success=False",
+                    })
+            except Exception as exc:
+                logger.warning(f"Failed to archive issue {identifier} ({issue_id}): {exc}")
+                errors.append({
+                    "id": issue_id,
+                    "identifier": identifier,
+                    "error": str(exc),
+                })
+
+        return {
+            "archived_count": len(archived_ids),
+            "archived_identifiers": archived_identifiers,
+            "archived_ids": archived_ids,
+            "skipped_parents": skipped_parents,
+            "errors": errors,
+            "dry_run": False,
+        }
+
+    async def get_active_issue_count(self, team_key: Optional[str] = None) -> int:
+        """
+        Query total count of active (unarchived) issues across the workspace or team.
+        Attempts fast path via team issueCount, falling back to paginated issue query.
+        """
+        if not self.api_key:
+            raise LinearBridgeError("LINEAR_API_KEY is not configured in environment.")
+
+        # Fast path via teams query
+        try:
+            query = """
+            query GetTeamIssueCounts {
+                teams {
+                    nodes {
+                        id
+                        key
+                        name
+                        issueCount
+                    }
+                }
+            }
+            """
+            data = await self.execute_query(query)
+            teams = data.get("teams", {}).get("nodes", [])
+            if teams:
+                if team_key:
+                    target = team_key.strip().upper()
+                    matched = next((t for t in teams if t.get("key", "").upper() == target), None)
+                    if matched is not None:
+                        return int(matched.get("issueCount", 0))
+                else:
+                    return sum(int(t.get("issueCount", 0)) for t in teams)
+        except Exception as exc:
+            logger.debug(f"Fast path team issueCount query failed, falling back to issue pagination: {exc}")
+
+        # Fallback: paginate active issues
+        count = 0
+        cursor: Optional[str] = None
+        fallback_query = """
+        query CountActiveIssues($filter: IssueFilter, $after: String) {
+            issues(filter: $filter, includeArchived: false, first: 250, after: $after) {
+                pageInfo {
+                    hasNextPage
+                    endCursor
+                }
+                nodes {
+                    id
+                }
+            }
+        }
+        """
+        filter_vars: Dict[str, Any] = {}
+        if team_key:
+            filter_vars["team"] = {"key": {"eq": team_key.strip().upper()}}
+
+        while True:
+            variables: Dict[str, Any] = {"after": cursor} if cursor else {}
+            if filter_vars:
+                variables["filter"] = filter_vars
+            data = await self.execute_query(fallback_query, variables)
+            issues_conn = data.get("issues", {})
+            nodes = issues_conn.get("nodes", [])
+            count += len(nodes)
+            page_info = issues_conn.get("pageInfo", {})
+            if not page_info.get("hasNextPage"):
+                break
+            cursor = page_info.get("endCursor")
+            if not cursor:
+                break
+
+        return count
+
+    async def get_workspace_quota_status(
+        self,
+        threshold: int = 200,
+        limit: int = 250,
+        team_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Evaluate workspace quota status against Linear's free-tier active issue cap.
+        Paginates active (unarchived) issues to calculate totals, headroom, and breakdowns.
+        """
+        if not self.api_key:
+            raise LinearBridgeError("LINEAR_API_KEY is not configured in environment.")
+
+        query = """
+        query GetWorkspaceQuotaStatus($filter: IssueFilter, $after: String) {
+            issues(filter: $filter, includeArchived: false, first: 250, after: $after) {
+                pageInfo {
+                    hasNextPage
+                    endCursor
+                }
+                nodes {
+                    id
+                    identifier
+                    state {
+                        id
+                        name
+                        type
+                    }
+                    project {
+                        id
+                        name
+                    }
+                }
+            }
+        }
+        """
+        filter_vars: Dict[str, Any] = {}
+        if team_key:
+            filter_vars["team"] = {"key": {"eq": team_key.strip().upper()}}
+
+        all_nodes: List[Dict[str, Any]] = []
+        cursor: Optional[str] = None
+
+        while True:
+            variables: Dict[str, Any] = {"after": cursor} if cursor else {}
+            if filter_vars:
+                variables["filter"] = filter_vars
+            data = await self.execute_query(query, variables)
+            issues_conn = data.get("issues", {})
+            nodes = issues_conn.get("nodes", [])
+            all_nodes.extend(nodes)
+            page_info = issues_conn.get("pageInfo", {})
+            if not page_info.get("hasNextPage"):
+                break
+            cursor = page_info.get("endCursor")
+            if not cursor:
+                break
+
+        active_count = len(all_nodes)
+        breakdown_by_state: Dict[str, int] = {}
+        breakdown_by_state_type: Dict[str, int] = {}
+        breakdown_by_project: Dict[str, int] = {}
+        archivable_count = 0
+
+        for node in all_nodes:
+            state = node.get("state") or {}
+            s_name = state.get("name") or "Unknown"
+            s_type = state.get("type") or "unknown"
+            breakdown_by_state[s_name] = breakdown_by_state.get(s_name, 0) + 1
+            breakdown_by_state_type[s_type] = breakdown_by_state_type.get(s_type, 0) + 1
+
+            if s_type.lower() in ("completed", "canceled"):
+                archivable_count += 1
+
+            project = node.get("project") or {}
+            p_name = project.get("name") or "No Project"
+            breakdown_by_project[p_name] = breakdown_by_project.get(p_name, 0) + 1
+
+        headroom = max(0, limit - active_count)
+        is_near_limit = active_count >= threshold
+        is_at_limit = active_count >= limit
+
+        return {
+            "active_count": active_count,
+            "limit": limit,
+            "threshold": threshold,
+            "headroom": headroom,
+            "is_near_limit": is_near_limit,
+            "is_at_limit": is_at_limit,
+            "archivable_count": archivable_count,
+            "breakdown_by_state": breakdown_by_state,
+            "breakdown_by_state_type": breakdown_by_state_type,
+            "breakdown_by_project": breakdown_by_project,
+        }
+
     @staticmethod
     def resolve_key_from_plan_cache(
         plan_cache: Optional[Dict[str, Any]],
@@ -1469,9 +1922,60 @@ def resolve_key_from_plan_cache(
     return raw_str
 
 
+async def archive_issue(
+    issue_id: str,
+    trash: bool = False,
+    bridge: Optional[LinearBridge] = None,
+) -> bool:
+    b = bridge or LinearBridge()
+    return await b.archive_issue(issue_id, trash=trash)
+
+
+async def get_done_and_canceled_issues(
+    team_key: Optional[str] = None,
+    only_eligible: bool = True,
+    bridge: Optional[LinearBridge] = None,
+) -> List[Dict[str, Any]]:
+    b = bridge or LinearBridge()
+    return await b.get_done_and_canceled_issues(team_key=team_key, only_eligible=only_eligible)
+
+
+async def archive_done_and_canceled_issues(
+    team_key: Optional[str] = None,
+    dry_run: bool = False,
+    limit: Optional[int] = None,
+    bridge: Optional[LinearBridge] = None,
+) -> Dict[str, Any]:
+    b = bridge or LinearBridge()
+    return await b.archive_done_and_canceled_issues(team_key=team_key, dry_run=dry_run, limit=limit)
+
+
+async def get_active_issue_count(
+    team_key: Optional[str] = None,
+    bridge: Optional[LinearBridge] = None,
+) -> int:
+    b = bridge or LinearBridge()
+    return await b.get_active_issue_count(team_key=team_key)
+
+
+async def get_workspace_quota_status(
+    threshold: int = 200,
+    limit: int = 250,
+    team_key: Optional[str] = None,
+    bridge: Optional[LinearBridge] = None,
+) -> Dict[str, Any]:
+    b = bridge or LinearBridge()
+    return await b.get_workspace_quota_status(threshold=threshold, limit=limit, team_key=team_key)
+
+
 __all__ = [
     "LinearBridge",
     "LinearBridgeError",
     "LINEAR_GRAPHQL_ENDPOINT",
     "resolve_key_from_plan_cache",
+    "archive_issue",
+    "get_done_and_canceled_issues",
+    "archive_done_and_canceled_issues",
+    "get_active_issue_count",
+    "get_workspace_quota_status",
 ]

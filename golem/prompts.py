@@ -15,6 +15,7 @@ from .calibration import (
     TRIAGE_SUPPRESSION_RULES,
     DUAL_PANE_EXECUTION_RULES,
     OPERATIONAL_MEMORY_RULES,
+    CROSS_NODE_GROUNDING_RULES,
     get_calibration_rules,
     build_calibrated_system_prompt,
 )
@@ -27,6 +28,7 @@ __all__ = [
     "TRIAGE_SUPPRESSION_RULES",
     "DUAL_PANE_EXECUTION_RULES",
     "OPERATIONAL_MEMORY_RULES",
+    "CROSS_NODE_GROUNDING_RULES",
     "get_calibration_rules",
     "build_calibrated_system_prompt",
 ]

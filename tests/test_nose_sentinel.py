@@ -417,6 +417,110 @@ class TestFleetSniffer(unittest.IsolatedAsyncioTestCase):
             self.assertIn("KalKyl", ts["peers"])
             self.assertTrue(ts["peers"]["KalKyl"]["online"])
 
+    async def test_tailscale_probe_local_logged_out(self) -> None:
+        """Verify Tailscale probe detects when local node is logged out or key expired."""
+        mock_proc = AsyncMock()
+        mock_proc.returncode = 1
+        mock_proc.communicate = AsyncMock(return_value=(b"", b"Logged out.\n"))
+
+        with patch("shutil.which", return_value="/usr/local/bin/tailscale"), patch("asyncio.create_subprocess_exec", return_value=mock_proc):
+            ts = await self.sentinel.probe_tailscale()
+            self.assertFalse(ts["online"])
+            self.assertTrue(ts["logged_out"])
+            self.assertEqual(ts["backend_state"], "NeedsLogin")
+
+    async def test_tailscale_probe_peer_key_expired(self) -> None:
+        """Verify Tailscale probe identifies expired keys on remote fleet nodes."""
+        mock_output = json.dumps({
+            "BackendState": "Running",
+            "Self": {"HostName": "Carl's MacBook Pro", "TailscaleIPs": ["100.108.38.25"]},
+            "Peer": {
+                "node_1": {"HostName": "KalKyl", "Online": True, "TailscaleIPs": ["100.80.59.45"]},
+                "node_2": {"HostName": "claw-primary-nic", "Online": False, "KeyExpired": True, "TailscaleIPs": ["100.113.173.33"]},
+            }
+        }).encode("utf-8")
+
+        mock_proc = AsyncMock()
+        mock_proc.returncode = 0
+        mock_proc.communicate = AsyncMock(return_value=(mock_output, b""))
+
+        with patch("shutil.which", return_value="/usr/local/bin/tailscale"), patch("asyncio.create_subprocess_exec", return_value=mock_proc):
+            ts = await self.sentinel.probe_tailscale()
+            self.assertTrue(ts["online"])
+            self.assertIn("claw-primary-nic", ts["peers"])
+            self.assertTrue(ts["peers"]["claw-primary-nic"]["key_expired"])
+            self.assertEqual(len(ts["unhealthy_peers"]), 1)
+            uh = ts["unhealthy_peers"][0]
+            self.assertEqual(uh["fleet_node"], "oci-machine")
+            self.assertTrue(uh["key_expired"])
+            self.assertIn("Tailscale logged out on oci-machine (key expired)", uh["reason"])
+
+    async def test_nose_tick_detects_oci_tailscale_logged_out_smells_off(self) -> None:
+        """End-to-end: verify NoseSentinel tick flags smells_off=True and tracks incident when oci-machine Tailscale is logged out."""
+        published_anomalies: list[ShoulderTapAlert] = []
+        self.bus.subscribe(
+            lambda alert: published_anomalies.append(alert),
+            alert_types=["health_anomaly"],
+        )
+
+        # Snapshot with oci-machine degraded due to Tailscale logged out
+        degraded_snap = FleetSnapshot(
+            timestamp=time.time(),
+            nodes={
+                "hermes": {"node": "hermes", "online": True, "status": "Online"},
+                "oci-machine": {
+                    "node": "oci-machine",
+                    "online": False,
+                    "healthy": False,
+                    "tailscale_online": False,
+                    "status": "Degraded • Tailscale logged out on oci-machine (key expired) (up 11 days)",
+                },
+            },
+            tailscale={
+                "online": True,
+                "backend_state": "Running",
+                "peers": {
+                    "claw-primary-nic": {
+                        "hostname": "claw-primary-nic",
+                        "fleet_node": "oci-machine",
+                        "online": False,
+                        "key_expired": True,
+                    }
+                },
+                "unhealthy_peers": [
+                    {
+                        "peer": "claw-primary-nic",
+                        "fleet_node": "oci-machine",
+                        "key_expired": True,
+                        "reason": "Tailscale logged out on oci-machine (key expired)",
+                    }
+                ],
+            },
+            disk={"pressure": False},
+            docker={"docker_running": True},
+        )
+
+        with patch.object(self.sentinel, "sniff_fleet", new_callable=AsyncMock) as mock_sniff:
+            mock_sniff.return_value = degraded_snap
+
+            await self.sentinel.tick()
+
+            # 1. Incident recorded
+            self.assertIn("oci-machine", self.sentinel.unhealthy_nodes)
+            incident = self.sentinel.unhealthy_nodes["oci-machine"]
+            self.assertIn("Tailscale logged out", incident["initial_reason"])
+
+            # 2. Verdict summary & smells_off flag
+            self.assertTrue(self.sentinel.last_verdict.smells_off)
+            telem = await self.sentinel.get_telemetry_digest()
+            self.assertTrue(telem["smells_off"])
+            self.assertIn("oci-machine", telem["verdict_summary"])
+            self.assertIn("Tailscale logged out", telem["verdict_summary"])
+
+            # 3. Shoulder tap alert published
+            self.assertEqual(len(published_anomalies), 1)
+            self.assertEqual(published_anomalies[0].alert_type, "health_anomaly")
+
     async def test_tailscale_probe_failure_fallback(self) -> None:
         """Verify missing or failing Tailscale CLI falls back gracefully."""
         with patch("os.path.exists", return_value=False):

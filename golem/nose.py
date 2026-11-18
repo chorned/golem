@@ -36,6 +36,7 @@ import inspect
 import asyncio
 import logging
 import subprocess
+from enum import Enum
 from datetime import datetime
 from pathlib import Path
 from dataclasses import dataclass, field, asdict
@@ -60,6 +61,10 @@ DEFAULT_MAX_SLICE_BYTES = 32768
 
 # Default check interval in minutes
 DEFAULT_NOSE_INTERVAL_MINUTES = 15.0
+
+# Expedited follow-up polling cadence for degraded nodes
+DEFAULT_EXPEDITED_INTERVAL_SECONDS = 60.0
+MAX_EXPEDITED_INTERVAL_SECONDS = 300.0
 
 GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 
@@ -143,10 +148,49 @@ def _safe_int(val: Any, default: int = 0) -> int:
         return default
 
 
-def is_workstation(node_name: str) -> bool:
+def is_workstation(node_name: Any) -> bool:
     """Determine if a node is Carl's personal laptop / active workstation."""
-    normalized = node_name.lower().strip()
-    return normalized in ("personal-laptop", "laptop", "dev-grid") or "macbook" in normalized
+    if not node_name:
+        return False
+    if isinstance(node_name, dict):
+        node_name = node_name.get("node") or node_name.get("target") or node_name.get("role") or ""
+    normalized = str(node_name).lower().strip()
+    return (
+        normalized in ("personal-laptop", "laptop", "dev-grid", "personal_laptop")
+        or "macbook" in normalized
+        or "workstation" in normalized
+    )
+
+
+def map_peer_to_fleet_node(peer_info: Any) -> Optional[str]:
+    """Map a Tailscale peer record or hostname to a canonical fleet node name."""
+    if not peer_info:
+        return None
+    if isinstance(peer_info, str):
+        target = peer_info.lower().strip()
+        if "claw-primary-nic" in target or "oci-machine" in target or "100.113.173.33" in target:
+            return "oci-machine"
+        if "kalkyl" in target or "desktop-pc" in target or "100.80.59.45" in target:
+            return "desktop-pc"
+        if "macbook" in target or "personal-laptop" in target or "100.96.38.5" in target:
+            return "personal-laptop"
+        if "hermes" in target or "100.108.38.25" in target:
+            return "hermes"
+        return target
+
+    hostname = str(peer_info.get("hostname") or peer_info.get("HostName") or "").lower()
+    dns_name = str(peer_info.get("dns_name") or peer_info.get("DNSName") or "").lower()
+    ips = [str(ip) for ip in (peer_info.get("ips") or peer_info.get("TailscaleIPs") or [])]
+
+    if "claw-primary-nic" in hostname or "claw-primary-nic" in dns_name or "oci-machine" in hostname or "100.113.173.33" in ips:
+        return "oci-machine"
+    if "kalkyl" in hostname or "kalkyl" in dns_name or "desktop-pc" in hostname or "100.80.59.45" in ips:
+        return "desktop-pc"
+    if "macbook-pro" in hostname or "macbook-pro" in dns_name or "personal-laptop" in hostname or "100.96.38.5" in ips:
+        return "personal-laptop"
+    if "hermes" in hostname or "hermes" in dns_name or "100.108.38.25" in ips:
+        return "hermes"
+    return peer_info.get("fleet_node") or peer_info.get("node")
 
 
 # ==============================================================================
@@ -294,6 +338,14 @@ class StatusDelta:
         return ((k, self.get(k)) for k in self.keys())
 
 
+
+class NodeOutageTier(str, Enum):
+    """Lifecycle tiers for fleet node outages and alert escalation."""
+    NOMINAL = "nominal"
+    INITIAL_ADVISORY = "initial_advisory"      # Tier 1: Initial failure notification
+    ESCALATED_SILENCED = "escalated_silenced"  # Tier 2: Sustained failure, manual intervention required, silenced
+
+
 @dataclass
 class AnomalyVerdict:
     """Structured judgment returned by NOSE_MODEL or deterministic fallback."""
@@ -384,10 +436,12 @@ class FleetSniffer:
 
         if self.fleet is None:
             for node in target_nodes:
+                is_node_online = True if node in ("hermes", "localhost") else False
+                status = "Online" if is_node_online else ("Sleeping / Standby (Ad-hoc only)" if is_workstation(node) else "Offline")
                 results[node] = {
                     "node": node,
-                    "online": True if node in ("hermes", "localhost") else False,
-                    "status": "Online" if node in ("hermes", "localhost") else "Offline",
+                    "online": is_node_online,
+                    "status": status,
                     "role": node,
                 }
             return results
@@ -404,6 +458,13 @@ class FleetSniffer:
                     "role": node_name,
                 }
             except asyncio.TimeoutError:
+                if is_workstation(node_name):
+                    return node_name, {
+                        "node": node_name,
+                        "online": False,
+                        "status": "Sleeping / Standby (Ad-hoc only)",
+                        "role": "Personal Laptop (Active Workstation)",
+                    }
                 return node_name, {
                     "node": node_name,
                     "online": False,
@@ -411,6 +472,13 @@ class FleetSniffer:
                     "role": node_name,
                 }
             except Exception as e:
+                if is_workstation(node_name):
+                    return node_name, {
+                        "node": node_name,
+                        "online": False,
+                        "status": "Sleeping / Standby (Ad-hoc only)",
+                        "role": "Personal Laptop (Active Workstation)",
+                    }
                 return node_name, {
                     "node": node_name,
                     "online": False,
@@ -440,8 +508,11 @@ class FleetSniffer:
             return {
                 "backend_state": "NotFound",
                 "online": False,
+                "logged_out": False,
+                "key_expired": False,
                 "error": f"Tailscale binary not found at '{ts_bin}'",
                 "peers": {},
+                "unhealthy_peers": [],
             }
 
         try:
@@ -456,11 +527,20 @@ class FleetSniffer:
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
             if proc.returncode != 0:
                 err_msg = stderr.decode("utf-8", errors="replace").strip()
+                out_msg = stdout.decode("utf-8", errors="replace").strip()
+                combined = f"{err_msg} {out_msg}".strip()
+                is_logged_out = any(
+                    p in combined.lower()
+                    for p in ("logged out", "needslogin", "key expired", "node key expired", "stopped")
+                )
                 return {
-                    "backend_state": "Error",
+                    "backend_state": "NeedsLogin" if is_logged_out else "Error",
                     "online": False,
-                    "error": err_msg or f"Exited with code {proc.returncode}",
+                    "logged_out": is_logged_out,
+                    "key_expired": "key expired" in combined.lower(),
+                    "error": combined or f"Exited with code {proc.returncode}",
                     "peers": {},
+                    "unhealthy_peers": [],
                 }
 
             raw_json = stdout.decode("utf-8", errors="replace").strip()
@@ -468,8 +548,11 @@ class FleetSniffer:
                 return {
                     "backend_state": "Offline",
                     "online": False,
+                    "logged_out": False,
+                    "key_expired": False,
                     "error": "Tailscale status produced empty output",
                     "peers": {},
+                    "unhealthy_peers": [],
                 }
             try:
                 data = json.loads(raw_json)
@@ -477,8 +560,11 @@ class FleetSniffer:
                 return {
                     "backend_state": "Error",
                     "online": False,
+                    "logged_out": False,
+                    "key_expired": False,
                     "error": f"Invalid Tailscale JSON: {je}",
                     "peers": {},
+                    "unhealthy_peers": [],
                 }
             backend_state = data.get("BackendState", "Unknown")
             is_running = (str(backend_state).lower() == "running")
@@ -486,27 +572,67 @@ class FleetSniffer:
             self_node = data.get("Self", {})
             self_hostname = self_node.get("HostName", "")
             self_ips = self_node.get("TailscaleIPs", [])
+            auth_url = data.get("AuthURL") or ""
+            self_key_expired = bool(data.get("KeyExpired") or self_node.get("KeyExpired", False))
+
+            local_logged_out = (
+                str(backend_state).lower() in ("needslogin", "nostate", "stopped")
+                or bool(auth_url)
+                or self_key_expired
+            )
+            if local_logged_out:
+                is_running = False
 
             peers_dict: Dict[str, Dict[str, Any]] = {}
+            unhealthy_peers: List[Dict[str, Any]] = []
+
             for peer_key, peer_info in data.get("Peer", {}).items():
                 p_host = peer_info.get("HostName") or peer_key
-                peers_dict[p_host] = {
+                dns_name = peer_info.get("DNSName") or ""
+                ips = peer_info.get("TailscaleIPs", [])
+                peer_key_expired = bool(peer_info.get("KeyExpired", False))
+                peer_online = bool(peer_info.get("Online", False))
+                if peer_key_expired:
+                    peer_online = False
+
+                peer_entry = {
                     "hostname": p_host,
-                    "ips": peer_info.get("TailscaleIPs", []),
-                    "online": peer_info.get("Online", False),
+                    "dns_name": dns_name,
+                    "ips": ips,
+                    "online": peer_online,
                     "active": peer_info.get("Active", False),
+                    "key_expired": peer_key_expired,
+                    "key_expiry": peer_info.get("KeyExpiry"),
                     "os": peer_info.get("OS", ""),
                     "last_seen": peer_info.get("LastSeen"),
                 }
+                fleet_node = map_peer_to_fleet_node(peer_entry)
+                peer_entry["fleet_node"] = fleet_node
+                peers_dict[p_host] = peer_entry
+
+                if fleet_node and not is_workstation(fleet_node):
+                    if peer_key_expired or not peer_online:
+                        unhealthy_peers.append({
+                            "peer": p_host,
+                            "fleet_node": fleet_node,
+                            "key_expired": peer_key_expired,
+                            "online": peer_online,
+                            "reason": f"Tailscale logged out on {fleet_node} (key expired)" if peer_key_expired else f"Tailscale peer {fleet_node} is offline/unreachable",
+                        })
 
             return {
                 "backend_state": backend_state,
                 "online": is_running,
+                "logged_out": local_logged_out,
+                "key_expired": self_key_expired,
+                "auth_url": auth_url,
                 "self": {
                     "hostname": self_hostname,
                     "ips": self_ips,
+                    "key_expired": self_key_expired,
                 },
                 "peers": peers_dict,
+                "unhealthy_peers": unhealthy_peers,
                 "error": None,
             }
         except asyncio.TimeoutError:
@@ -668,17 +794,80 @@ class StatusDeltaCalculator:
                     severity="critical",
                 ))
 
-            oci = curr_nodes.get("oci-machine", {})
-            if oci and not oci.get("online"):
-                deltas.append(StatusDelta(
-                    category="node_offline",
-                    target="oci-machine",
-                    description=f"Production VPS (oci-machine) is offline at startup ({oci.get('status')})",
-                    previous_value=None,
-                    current_value=oci,
-                    benign=False,
-                    severity="critical",
-                ))
+            # Fleet nodes check at baseline startup
+            for n_name, n_info in curr_nodes.items():
+                if is_workstation(n_name):
+                    continue
+                if isinstance(n_info, dict):
+                    ts_lo = (
+                        n_info.get("tailscale_online") is False
+                        or "tailscale logged out" in str(n_info.get("status", "")).lower()
+                        or "key expired" in str(n_info.get("status", "")).lower()
+                    )
+                    if ts_lo:
+                        deltas.append(StatusDelta(
+                            category="tailscale_down",
+                            target=n_name,
+                            description=f"Tailscale logged out on {n_name} (key expired)",
+                            previous_value=None,
+                            current_value=n_info,
+                            benign=False,
+                            severity="critical",
+                        ))
+                    elif not n_info.get("online"):
+                        is_crit = n_name in ("oci-machine", "cloud-ops", "hermes", "localhost")
+                        deltas.append(StatusDelta(
+                            category="node_offline",
+                            target=n_name,
+                            description=f"Fleet node '{n_name}' is offline at startup ({n_info.get('status')})",
+                            previous_value=None,
+                            current_value=n_info,
+                            benign=False,
+                            severity="critical" if is_crit else "warning",
+                        ))
+
+            # Local Tailscale (hermes) check at baseline startup
+            if curr_ts:
+                ts_state = str(curr_ts.get("backend_state", ""))
+                is_lo = bool(curr_ts.get("logged_out") or curr_ts.get("key_expired") or ts_state.lower() in ("needslogin", "stopped"))
+                if not curr_ts.get("online") or is_lo:
+                    desc = "Tailscale logged out on hermes (key expired)" if is_lo else f"Tailscale mesh is offline at startup ({ts_state or 'Offline'})"
+                    deltas.append(StatusDelta(
+                        category="tailscale_down",
+                        target="hermes",
+                        description=desc,
+                        previous_value=None,
+                        current_value=curr_ts,
+                        benign=False,
+                        severity="critical",
+                    ))
+
+                # Peer Tailscale check at baseline startup
+                for uh in (curr_ts.get("unhealthy_peers") or []):
+                    t_node = uh.get("fleet_node") or uh.get("peer")
+                    if t_node and not any(d.target == t_node and d.category == "tailscale_down" for d in deltas):
+                        deltas.append(StatusDelta(
+                            category="tailscale_down",
+                            target=t_node,
+                            description=uh.get("reason", f"Tailscale logged out on {t_node} (key expired)"),
+                            previous_value=None,
+                            current_value=uh,
+                            benign=False,
+                            severity="critical",
+                        ))
+                for p_name, p_info in (curr_ts.get("peers") or {}).items():
+                    f_node = p_info.get("fleet_node") or map_peer_to_fleet_node(p_info)
+                    if f_node and not is_workstation(f_node) and p_info.get("key_expired"):
+                        if not any(d.target == f_node and d.category == "tailscale_down" for d in deltas):
+                            deltas.append(StatusDelta(
+                                category="tailscale_down",
+                                target=f_node,
+                                description=f"Tailscale logged out on {f_node} (key expired)",
+                                previous_value=None,
+                                current_value=p_info,
+                                benign=False,
+                                severity="critical",
+                            ))
 
             if not curr_docker.get("docker_running") and curr_docker.get("error"):
                 deltas.append(StatusDelta(
@@ -728,7 +917,7 @@ class StatusDeltaCalculator:
                         deltas.append(StatusDelta(
                             category="node_offline",
                             target=node_name,
-                            description=f"Fleet node '{node_name}' went offline: {curr_info.get('status')}",
+                            description=f"Fleet node '{node_name}' went offline: {curr_info.get('status')}. Checking again in 5 mins.",
                             previous_value=prev_info.get("status"),
                             current_value=curr_info.get("status"),
                             benign=False,
@@ -736,24 +925,57 @@ class StatusDeltaCalculator:
                         ))
 
             elif not prev_online and curr_online:
-                had_offline_alert = True
-                if failure_counts is not None:
-                    had_offline_alert = (failure_counts.get(node_name, 0) >= failure_threshold)
-                    failure_counts[node_name] = 0
+                if is_workstation(node_name):
+                    # Workstation waking up is benign ad-hoc activity; exempt from node_online alerts
+                    if failure_counts is not None:
+                        failure_counts[node_name] = 0
+                else:
+                    had_offline_alert = True
+                    if failure_counts is not None:
+                        had_offline_alert = (failure_counts.get(node_name, 0) >= failure_threshold)
+                        failure_counts[node_name] = 0
 
-                if had_offline_alert:
-                    deltas.append(StatusDelta(
-                        category="node_online",
-                        target=node_name,
-                        description=f"Fleet node '{node_name}' is back online ({curr_info.get('status')})",
-                        previous_value=prev_info.get("status"),
-                        current_value=curr_info.get("status"),
-                        benign=True,
-                        severity="info",
-                    ))
+                    if had_offline_alert:
+                        deltas.append(StatusDelta(
+                            category="node_online",
+                            target=node_name,
+                            description=f"Fleet node '{node_name}' is back online ({curr_info.get('status')})",
+                            previous_value=prev_info.get("status"),
+                            current_value=curr_info.get("status"),
+                            benign=True,
+                            severity="info",
+                        ))
             elif curr_online:
                 if failure_counts is not None:
                     failure_counts[node_name] = 0
+
+                # Check if an online node transitioned to having its Tailscale logged out
+                prev_ts_lo = bool(
+                    isinstance(prev_info, dict)
+                    and (
+                        prev_info.get("tailscale_online") is False
+                        or "tailscale logged out" in str(prev_info.get("status", "")).lower()
+                        or "key expired" in str(prev_info.get("status", "")).lower()
+                    )
+                )
+                curr_ts_lo = bool(
+                    isinstance(curr_info, dict)
+                    and (
+                        curr_info.get("tailscale_online") is False
+                        or "tailscale logged out" in str(curr_info.get("status", "")).lower()
+                        or "key expired" in str(curr_info.get("status", "")).lower()
+                    )
+                )
+                if not prev_ts_lo and curr_ts_lo and not is_workstation(node_name):
+                    deltas.append(StatusDelta(
+                        category="node_degraded",
+                        target=node_name,
+                        description=f"Tailscale logged out on {node_name} (key expired)",
+                        previous_value=prev_info.get("status"),
+                        current_value=curr_info.get("status"),
+                        benign=False,
+                        severity="critical",
+                    ))
 
         # 3. Docker Container Transitions
         if prev_docker.get("docker_running") and not curr_docker.get("docker_running"):
@@ -823,7 +1045,20 @@ class StatusDeltaCalculator:
         prev_state = str(prev_ts.get("backend_state", ""))
         curr_state = str(curr_ts.get("backend_state", ""))
 
-        if prev_state.lower() == "running" and curr_state.lower() != "running":
+        prev_lo = bool(prev_ts.get("logged_out") or prev_ts.get("key_expired") or prev_state.lower() in ("needslogin", "stopped"))
+        curr_lo = bool(curr_ts.get("logged_out") or curr_ts.get("key_expired") or curr_state.lower() in ("needslogin", "stopped"))
+
+        if not prev_lo and curr_lo:
+            deltas.append(StatusDelta(
+                category="tailscale_down",
+                target="hermes",
+                description="Tailscale logged out on hermes (key expired)",
+                previous_value=prev_state,
+                current_value=curr_state,
+                benign=False,
+                severity="critical",
+            ))
+        elif prev_state.lower() == "running" and curr_state.lower() != "running":
             deltas.append(StatusDelta(
                 category="tailscale_down",
                 target="tailscale",
@@ -833,6 +1068,47 @@ class StatusDeltaCalculator:
                 benign=False,
                 severity="critical",
             ))
+        elif prev_state.lower() != "running" and curr_state.lower() == "running" and not curr_lo:
+            deltas.append(StatusDelta(
+                category="tailscale_up",
+                target="tailscale",
+                description="Tailscale mesh reconnected and running",
+                previous_value=prev_state,
+                current_value=curr_state,
+                benign=True,
+                severity="info",
+            ))
+
+        # Tailscale peer transitions
+        prev_peers = prev_ts.get("peers") or {}
+        curr_peers = curr_ts.get("peers") or {}
+        for p_name, p_curr in curr_peers.items():
+            p_prev = prev_peers.get(p_name, {})
+            f_node = p_curr.get("fleet_node") or map_peer_to_fleet_node(p_curr)
+            if not f_node or is_workstation(f_node):
+                continue
+            prev_ke = bool(p_prev.get("key_expired"))
+            curr_ke = bool(p_curr.get("key_expired"))
+            if not prev_ke and curr_ke:
+                deltas.append(StatusDelta(
+                    category="tailscale_down",
+                    target=f_node,
+                    description=f"Tailscale logged out on {f_node} (key expired)",
+                    previous_value=p_prev.get("key_expired"),
+                    current_value=True,
+                    benign=False,
+                    severity="critical",
+                ))
+            elif p_prev.get("online", True) and not p_curr.get("online", True):
+                deltas.append(StatusDelta(
+                    category="tailscale_down",
+                    target=f_node,
+                    description=f"Tailscale peer '{f_node}' disconnected from mesh",
+                    previous_value=True,
+                    current_value=False,
+                    benign=False,
+                    severity="critical",
+                ))
 
         return deltas
 
@@ -869,6 +1145,9 @@ class ZeroRegexEvaluator:
             return False
         for d in deltas:
             benign = d.get("benign") if isinstance(d, dict) else getattr(d, "benign", False)
+            target = d.get("target") if isinstance(d, dict) else getattr(d, "target", "")
+            if is_workstation(target):
+                continue
             if not benign:
                 return False
         return True
@@ -919,7 +1198,7 @@ class ZeroRegexEvaluator:
             "Analyze the newly detected error logs and fleet status deltas, and judge whether an operational health anomaly exists ('smells_off').\n\n"
             "Strict Guidelines:\n"
             "- 'smells_off': true ONLY for genuine operational failures: unhandled daemon crash loops, "
-            "production VPS downtime (oci-machine), container crashes, host root disk exhaustion, or stalled/hung backstage hand agents (hand_stalled).\n"
+            "production VPS downtime (oci-machine), Tailscale mesh disconnection or node key expiration (e.g. Tailscale logged out on oci-machine/claw-primary-nic, desktop-pc, hermes), container crashes, host root disk exhaustion, or stalled/hung backstage hand agents (hand_stalled).\n"
             "- 'smells_off': false for benign/expected events: Carl's personal laptop (personal-laptop) sleeping/standby, "
             "routine test suite executions, or clean daemon restarts.\n"
             "- Output strictly valid JSON matching the schema.\n\n"
@@ -927,7 +1206,7 @@ class ZeroRegexEvaluator:
             "{\n"
             '  "smells_off": true | false,\n'
             '  "severity": "low" | "medium" | "high" | "critical",\n'
-            '  "category": "crash_loop" | "node_down" | "disk_pressure" | "container_crash" | "hand_stalled" | "network" | "other",\n'
+            '  "category": "tailscale_down" | "crash_loop" | "node_down" | "disk_pressure" | "container_crash" | "hand_stalled" | "network" | "other",\n'
             '  "summary": "<concise 1-2 sentence executive briefing>",\n'
             '  "affected_nodes": ["<node_names>"],\n'
             '  "recommended_action": "<concrete actionable next step for Carl>"\n'
@@ -970,6 +1249,17 @@ class ZeroRegexEvaluator:
                 base_url=base_url,
                 timeout_seconds=self.timeout_seconds,
             )
+            if data and isinstance(data, dict) and "usageMetadata" in data:
+                usage = data.get("usageMetadata") or {}
+                model = self.model
+                prompt_tokens = int(usage.get("promptTokenCount", 0) or 0)
+                cached_tokens = int(usage.get("cachedContentTokenCount", 0) or 0)
+                candidates_tokens = int(usage.get("candidatesTokenCount", 0) or 0)
+                hit_rate = (cached_tokens / prompt_tokens * 100.0) if prompt_tokens > 0 else 0.0
+                logger.info(
+                    "[TokenUsage][Nose] model=%s prompt=%d cached=%d (%.1f%%) output=%d",
+                    model, prompt_tokens, cached_tokens, hit_rate, candidates_tokens
+                )
         else:
             url = GEMINI_API_URL.format(model=self.model)
             if "?key=" in url or "&key=" in url:
@@ -990,6 +1280,16 @@ class ZeroRegexEvaluator:
                 async with session.post(url, json=payload, headers=headers) as resp:
                     if resp.status == 200:
                         data = await resp.json()
+                        usage = data.get("usageMetadata") or {}
+                        model = self.model
+                        prompt_tokens = int(usage.get("promptTokenCount", 0) or 0)
+                        cached_tokens = int(usage.get("cachedContentTokenCount", 0) or 0)
+                        candidates_tokens = int(usage.get("candidatesTokenCount", 0) or 0)
+                        hit_rate = (cached_tokens / prompt_tokens * 100.0) if prompt_tokens > 0 else 0.0
+                        logger.info(
+                            "[TokenUsage][Nose] model=%s prompt=%d cached=%d (%.1f%%) output=%d",
+                            model, prompt_tokens, cached_tokens, hit_rate, candidates_tokens
+                        )
                     else:
                         logger.warning(f"NOSE_MODEL API returned HTTP {resp.status}: {await resp.text()}")
                         data = None
@@ -1034,6 +1334,7 @@ class ZeroRegexEvaluator:
         actionable_deltas = [
             d for d in deltas
             if not (d.get("benign") if isinstance(d, dict) else getattr(d, "benign", False))
+            and not is_workstation(d.get("target") if isinstance(d, dict) else getattr(d, "target", ""))
         ]
 
         # 1. Critical deltas
@@ -1850,6 +2151,8 @@ class NoseSentinel:
         interval_seconds: Optional[float] = None,
         interval_minutes: Optional[float] = None,
         interval: Optional[float] = None,
+        expedited_interval_seconds: Optional[float] = None,
+        max_expedited_interval_seconds: Optional[float] = None,
         model: Optional[str] = None,
         nose_model: Optional[str] = None,
         api_key: Optional[str] = None,
@@ -1873,6 +2176,11 @@ class NoseSentinel:
         registry_path: Optional[str] = None,
         webui_server: Optional[Any] = None,
         server: Optional[Any] = None,
+        linear_quota_threshold: Optional[int] = None,
+        linear_quota_ceiling: Optional[int] = None,
+        linear_quota_cooldown_seconds: Optional[float] = None,
+        outage_escalation_seconds: Optional[float] = None,
+        auto_archive_settled_linear_tickets: bool = True,
     ) -> None:
         self.fleet = fleet
         self.bus = event_bus or bus or get_default_event_bus()
@@ -1890,6 +2198,26 @@ class NoseSentinel:
         self._last_linear_quota_details: Dict[str, Any] = {}
         self._linear_quota_alert_sent: bool = False
         self._last_alerted_quota_sig: Optional[Tuple[str, ...]] = None
+        self._linear_quota_warning_sent: bool = False
+        self._last_linear_quota_warning_ts: float = 0.0
+        self._last_linear_housekeeping: Dict[str, Any] = {}
+        self._last_workspace_quota_status: Dict[str, Any] = {}
+        self.linear_quota_threshold: int = int(
+            linear_quota_threshold
+            if linear_quota_threshold is not None
+            else os.environ.get("LINEAR_QUOTA_THRESHOLD", 200)
+        )
+        self.linear_quota_ceiling: int = int(
+            linear_quota_ceiling
+            if linear_quota_ceiling is not None
+            else os.environ.get("LINEAR_QUOTA_CEILING", 250)
+        )
+        self.linear_quota_cooldown_seconds: float = float(
+            linear_quota_cooldown_seconds
+            if linear_quota_cooldown_seconds is not None
+            else os.environ.get("LINEAR_QUOTA_COOLDOWN_SECONDS", 3600.0 * 6)
+        )
+        self.auto_archive_settled_linear_tickets: bool = auto_archive_settled_linear_tickets
         self._last_log_delta_bytes: int = 0
         self.last_sniff_receipt: Optional[Dict[str, Any]] = None
         self.last_sniff_receipt_str: str = ""
@@ -1913,6 +2241,29 @@ class NoseSentinel:
             raw_env = os.environ.get("NOSE_INTERVAL_MINUTES")
             self.interval_minutes = parse_interval_minutes(raw_env, default=DEFAULT_NOSE_INTERVAL_MINUTES)
             self.interval_seconds = self.interval_minutes * 60.0
+
+        # Expedited interval configuration (for active degraded node incidents)
+        if expedited_interval_seconds is not None:
+            self.expedited_interval_seconds = float(expedited_interval_seconds)
+        else:
+            raw_exp = os.environ.get("EXPEDITED_NOSE_INTERVAL_SECONDS") or os.environ.get("NOSE_EXPEDITED_INTERVAL_SECONDS")
+            if raw_exp:
+                try:
+                    self.expedited_interval_seconds = float(raw_exp)
+                except ValueError:
+                    self.expedited_interval_seconds = DEFAULT_EXPEDITED_INTERVAL_SECONDS
+            else:
+                self.expedited_interval_seconds = DEFAULT_EXPEDITED_INTERVAL_SECONDS
+
+        self.max_expedited_interval_seconds = float(max_expedited_interval_seconds or MAX_EXPEDITED_INTERVAL_SECONDS)
+        self._expedited_poll_count: int = 0
+
+        # Outage escalation configuration (Tier 1 -> Tier 2 escalation & alert silencing threshold)
+        if outage_escalation_seconds is not None:
+            self.outage_escalation_seconds = float(outage_escalation_seconds)
+        else:
+            raw_esc = os.environ.get("NOSE_OUTAGE_ESCALATION_SECONDS")
+            self.outage_escalation_seconds = float(raw_esc) if raw_esc else 300.0
 
         # Model configuration
         self.nose_model = model or nose_model or get_nose_model()
@@ -1952,6 +2303,11 @@ class NoseSentinel:
         self.last_verdict: Optional[AnomalyVerdict] = None
         self._last_error_count: int = 0
         self._node_consecutive_failures: Dict[str, int] = {}
+        self.unhealthy_nodes: Dict[str, Dict[str, Any]] = {}
+        self.active_anomaly: Optional[Dict[str, Any]] = None
+        self._active_anomalies: Dict[str, Dict[str, Any]] = {}
+        self._last_anomaly_active: bool = False
+        self._last_all_clear_timestamp: Optional[float] = None
 
         # Lifecycle & synchronization
         self._shutdown_event = shutdown_event or asyncio.Event()
@@ -1963,6 +2319,383 @@ class NoseSentinel:
     def is_running(self) -> bool:
         """True if background sentinel watchdog loop is active."""
         return self._is_running and self._task is not None and not self._task.done()
+
+    def record_incident(
+        self,
+        node: str,
+        reason: str = "",
+        down_timestamp: Optional[float] = None,
+        details: Optional[Dict[str, Any]] = None,
+        alert_dispatched: bool = False,
+        channel: Optional[str] = None,
+        thread_ts: Optional[str] = None,
+        outage_tier: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Record or update an active degraded/unhealthy node incident."""
+        if is_workstation(node):
+            logger.debug(f"Exempting workstation node '{node}' from unhealthy incident tracking")
+            return {
+                "node": node,
+                "initial_reason": reason or "Workstation standby/offline (exempt)",
+                "exempt": True,
+            }
+        now = down_timestamp if down_timestamp is not None else time.time()
+        existing = self.unhealthy_nodes.get(node)
+        if existing:
+            if reason:
+                existing["reason"] = reason
+                if not existing.get("initial_reason"):
+                    existing["initial_reason"] = reason
+            if details:
+                existing.setdefault("details", {}).update(details)
+            if alert_dispatched:
+                existing["alert_dispatched"] = True
+            if channel and not existing.get("channel"):
+                existing["channel"] = channel
+            if thread_ts and not existing.get("thread_ts"):
+                existing["thread_ts"] = thread_ts
+            if outage_tier:
+                existing["outage_tier"] = outage_tier
+            existing["consecutive_failures"] = existing.get("consecutive_failures", 1) + 1
+            return existing
+
+        incident = {
+            "node": node,
+            "down_timestamp": now,
+            "initial_reason": reason or "Node probe failed or degraded",
+            "reason": reason or "Node probe failed or degraded",
+            "alert_dispatched": alert_dispatched,
+            "details": details or {},
+            "channel": channel,
+            "thread_ts": thread_ts,
+            "outage_tier": outage_tier or NodeOutageTier.INITIAL_ADVISORY.value,
+            "consecutive_failures": 1,
+            "_last_incremented_tick": getattr(self, "_last_tick_time", None),
+            "tier1_alert_ts": None,
+            "tier2_alert_ts": None,
+            "tier1_alert_dispatched": False,
+            "tier2_alert_dispatched": False,
+            "silenced": False,
+            "needs_escalation_alert": False,
+        }
+        self.unhealthy_nodes[node] = incident
+        logger.info(f"Recorded unhealthy node incident for '{node}' ({incident['outage_tier']}): {incident['initial_reason']}")
+        return incident
+
+    def resolve_incident(
+        self,
+        node: str,
+        recovery_timestamp: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Clear an active incident and calculate duration."""
+        if is_workstation(node):
+            self.unhealthy_nodes.pop(node, None)
+            return None
+        incident = self.unhealthy_nodes.pop(node, None)
+        if incident is None:
+            return None
+        now = recovery_timestamp if recovery_timestamp is not None else time.time()
+        incident["recovery_timestamp"] = now
+        down_ts = incident.get("down_timestamp", now)
+        incident["duration_seconds"] = max(0.0, now - down_ts)
+        incident["duration"] = incident["duration_seconds"]
+        incident["outage_tier"] = NodeOutageTier.NOMINAL.value
+        incident["silenced"] = False
+        logger.info(f"Resolved incident for node '{node}' after {incident['duration_seconds']:.1f}s")
+        return incident
+
+    def _check_node_escalation(self, node: str, now_ts: Optional[float] = None) -> bool:
+        """
+        Check if an unhealthy node should transition from INITIAL_ADVISORY to ESCALATED_SILENCED.
+        Triggers on:
+        - Outage duration >= outage_escalation_seconds (default 300.0s / 5 minutes), OR
+        - Second consecutive failure (consecutive_failures >= 2) when outage_escalation_seconds <= 0.
+        """
+        incident = self.unhealthy_nodes.get(node)
+        if not incident:
+            return False
+
+        # Increment consecutive failure count at most once per tick
+        curr_tick = getattr(self, "_last_tick_time", None)
+        if curr_tick is None or incident.get("_last_incremented_tick") != curr_tick:
+            incident["consecutive_failures"] = incident.get("consecutive_failures", 1) + 1
+            incident["_last_incremented_tick"] = curr_tick
+
+        # Only escalate if currently in INITIAL_ADVISORY
+        if incident.get("outage_tier") != NodeOutageTier.INITIAL_ADVISORY.value:
+            return False
+
+        now = now_ts if now_ts is not None else time.time()
+        down_ts = incident.get("down_timestamp", now)
+        elapsed = max(0.0, now - down_ts)
+        failures = incident.get("consecutive_failures", 1)
+
+        should_escalate = (
+            (elapsed >= self.outage_escalation_seconds)
+            or (failures >= 2 and self.outage_escalation_seconds <= 0)
+        )
+
+        if should_escalate:
+            incident["outage_tier"] = NodeOutageTier.ESCALATED_SILENCED.value
+            incident["silenced"] = True
+            incident["needs_escalation_alert"] = True
+            logger.info(
+                f"NoseSentinel: Outage for node '{node}' escalated to ESCALATED_SILENCED "
+                f"after {elapsed:.1f}s ({failures} consecutive failures). Silencing recurring alerts."
+            )
+            return True
+        return False
+
+    def clear_incident(
+        self,
+        node: str,
+        recovery_timestamp: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Alias for resolve_incident."""
+        return self.resolve_incident(node, recovery_timestamp=recovery_timestamp)
+
+    def record_active_anomaly(
+        self,
+        verdict: Any,
+        details: Optional[Dict[str, Any]] = None,
+        channel: Optional[str] = None,
+        thread_ts: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Record or update an active operational health anomaly."""
+        now = time.time()
+        cat = verdict.category if hasattr(verdict, "category") else (verdict.get("category") if isinstance(verdict, dict) else "system")
+        sev = verdict.severity if hasattr(verdict, "severity") else (verdict.get("severity") if isinstance(verdict, dict) else "medium")
+        summary = verdict.summary if hasattr(verdict, "summary") else (verdict.get("summary") if isinstance(verdict, dict) else "Health anomaly detected")
+        affected = verdict.affected_nodes if hasattr(verdict, "affected_nodes") else (verdict.get("affected_nodes") if isinstance(verdict, dict) else [])
+
+        existing = self.active_anomaly
+        if existing:
+            existing["last_updated"] = now
+            existing["category"] = cat or existing.get("category", "system")
+            existing["severity"] = sev or existing.get("severity", "medium")
+            existing["summary"] = summary or existing.get("summary", "")
+            if channel and not existing.get("channel"):
+                existing["channel"] = channel
+            if thread_ts and not existing.get("thread_ts"):
+                existing["thread_ts"] = thread_ts
+            if details:
+                existing.setdefault("details", {}).update(details)
+            self._last_anomaly_active = True
+            self._active_anomalies[cat] = existing
+            return existing
+
+        record = {
+            "anomaly_id": f"anomaly-{int(now)}",
+            "category": cat,
+            "severity": sev,
+            "summary": summary,
+            "affected_nodes": list(affected) if affected else [],
+            "started_at": now,
+            "down_timestamp": now,
+            "last_updated": now,
+            "alert_dispatched": True,
+            "channel": channel,
+            "thread_ts": thread_ts,
+            "details": details or {},
+        }
+        self.active_anomaly = record
+        self._active_anomalies[cat] = record
+        self._last_anomaly_active = True
+        logger.info(f"Recorded active health anomaly (category='{cat}'): {summary}")
+        return record
+
+    def resolve_active_anomaly(
+        self,
+        recovery_timestamp: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Resolve tracked active anomaly and return resolved incident details."""
+        if not self.active_anomaly and not self._active_anomalies and not self._last_anomaly_active:
+            return None
+        now = recovery_timestamp if recovery_timestamp is not None else time.time()
+        record = self.active_anomaly or (next(iter(self._active_anomalies.values())) if self._active_anomalies else {})
+        started_at = record.get("started_at", record.get("down_timestamp", now))
+        duration_seconds = max(0.0, now - started_at)
+        duration_str = self.format_outage_duration(duration_seconds)
+
+        record["recovery_timestamp"] = now
+        record["duration_seconds"] = duration_seconds
+        record["duration"] = duration_seconds
+        record["duration_str"] = duration_str
+
+        self.active_anomaly = None
+        self._active_anomalies.clear()
+        self._last_anomaly_active = False
+        self._last_all_clear_timestamp = now
+        logger.info(f"Resolved active health anomaly after {duration_str}")
+        return record
+
+    def clear_active_anomaly(
+        self,
+        recovery_timestamp: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Alias for resolve_active_anomaly."""
+        return self.resolve_active_anomaly(recovery_timestamp=recovery_timestamp)
+
+    def _emit_all_clear(
+        self,
+        previous_anomaly: Optional[Dict[str, Any]] = None,
+        recovery_timestamp: Optional[float] = None,
+    ) -> Optional[ShoulderTapAlert]:
+        """Construct an 'All Clear' resolution alert and publish across ShoulderTapEventBus."""
+        now = recovery_timestamp if recovery_timestamp is not None else time.time()
+        prev = previous_anomaly or {}
+        started_at = prev.get("started_at") or prev.get("down_timestamp") or now
+        duration_seconds = prev.get("duration_seconds", max(0.0, now - started_at))
+        duration_str = prev.get("duration_str") or self.format_outage_duration(duration_seconds)
+        cat = prev.get("category", "system")
+
+        channel = prev.get("channel")
+        thread_ts = prev.get("thread_ts")
+
+        metadata: Dict[str, Any] = {
+            "status": "healthy",
+            "resolved": True,
+            "is_all_clear": True,
+            "duration": duration_seconds,
+            "duration_seconds": duration_seconds,
+            "duration_str": duration_str,
+            "down_timestamp": started_at,
+            "recovery_timestamp": now,
+            "resolved_category": cat,
+            "initial_summary": prev.get("summary", ""),
+            "affected_nodes": prev.get("affected_nodes", []),
+            "previous_anomaly": prev,
+        }
+        if channel:
+            metadata["channel"] = channel
+        if thread_ts:
+            metadata["thread_ts"] = thread_ts
+
+        summary = f"All Clear: System health restored after {duration_str}. Fleet and services are nominal."
+        alert = ShoulderTapAlert(
+            alert_type="health_resolution",
+            source="nose",
+            channel=channel,
+            thread_ts=thread_ts,
+            timestamp=now,
+            summary=summary,
+            data=metadata,
+            metadata=metadata,
+        )
+        if self.bus is not None:
+            try:
+                self.bus.publish(alert)
+                logger.info(f"Published health_resolution alert: {alert.summary}")
+            except Exception as e:
+                logger.warning(f"Error publishing health_resolution alert: {e}")
+        return alert
+
+    def get_current_interval_seconds(self) -> float:
+        """
+        Return current polling interval.
+        If any node is in unhealthy_nodes or an anomaly is actively tracked, returns an expedited interval (accelerated backoff)
+        so recovery is detected promptly (~60s) instead of waiting the standard interval (15m).
+        If all unhealthy nodes are silenced and no other anomaly is active, uses max_expedited_interval_seconds (or standard).
+        """
+        if self.unhealthy_nodes or self._last_anomaly_active or self.active_anomaly:
+            all_silenced = (
+                bool(self.unhealthy_nodes)
+                and all(info.get("silenced", False) for info in self.unhealthy_nodes.values())
+                and not self._last_anomaly_active
+                and not self.active_anomaly
+            )
+            if all_silenced:
+                return min(self.max_expedited_interval_seconds, self.interval_seconds)
+
+            base = self.expedited_interval_seconds
+            escalation = min(base * (1 + 0.5 * self._expedited_poll_count), self.max_expedited_interval_seconds)
+            return min(escalation, self.interval_seconds)
+        return self.interval_seconds
+
+    def get_effective_interval_seconds(self) -> float:
+        """Alias for get_current_interval_seconds."""
+        return self.get_current_interval_seconds()
+
+    @property
+    def current_interval_seconds(self) -> float:
+        """Dynamic property reflecting current interval in seconds."""
+        return self.get_current_interval_seconds()
+
+    @property
+    def effective_interval_seconds(self) -> float:
+        """Dynamic property reflecting current interval in seconds."""
+        return self.get_current_interval_seconds()
+
+    @staticmethod
+    def format_outage_duration(duration_seconds: float) -> str:
+        """Format outage duration into clean human-readable string (e.g. '45s', '2m 5s', '1h 10m')."""
+        sec_int = int(round(duration_seconds))
+        if sec_int < 60:
+            return f"{max(1, sec_int)}s"
+        elif sec_int < 3600:
+            mins = sec_int // 60
+            secs = sec_int % 60
+            return f"{mins}m {secs}s" if secs else f"{mins}m"
+        else:
+            hours = sec_int // 3600
+            mins = (sec_int % 3600) // 60
+            return f"{hours}h {mins}m" if mins else f"{hours}h"
+
+    def _emit_node_recovery(
+        self,
+        node: str,
+        node_info: Any = None,
+        recovery_timestamp: Optional[float] = None,
+    ) -> Optional[ShoulderTapAlert]:
+        """Resolve active incident for node, construct health_recovery ShoulderTapAlert, and publish."""
+        if is_workstation(node):
+            self.resolve_incident(node)
+            return None
+        incident = self.resolve_incident(node, recovery_timestamp=recovery_timestamp)
+        if not incident:
+            return None
+        now = incident.get("recovery_timestamp", time.time())
+        down_ts = incident.get("down_timestamp", now)
+        duration_seconds = incident.get("duration_seconds", max(0.0, now - down_ts))
+        duration_str = self.format_outage_duration(duration_seconds)
+
+        metadata: Dict[str, Any] = {
+            "node": node,
+            "status": "healthy",
+            "duration": duration_seconds,
+            "duration_seconds": duration_seconds,
+            "duration_str": duration_str,
+            "down_timestamp": down_ts,
+            "recovery_timestamp": now,
+            "initial_reason": incident.get("initial_reason", ""),
+            "incident": incident,
+            "outage_tier": NodeOutageTier.NOMINAL.value,
+        }
+        channel = incident.get("channel")
+        thread_ts = incident.get("thread_ts")
+        if channel:
+            metadata["channel"] = channel
+        if thread_ts:
+            metadata["thread_ts"] = thread_ts
+
+        summary = f"Node '{node}' has recovered after {duration_str}. Latency / connectivity restored."
+        alert = ShoulderTapAlert(
+            alert_type="health_recovery",
+            source="nose",
+            channel=channel,
+            thread_ts=thread_ts,
+            timestamp=now,
+            summary=summary,
+            data=metadata,
+            metadata=metadata,
+        )
+        if self.bus is not None:
+            try:
+                self.bus.publish(alert)
+                logger.info(f"Published health_recovery alert: {alert.summary}")
+            except Exception as e:
+                logger.warning(f"Error publishing health_recovery alert: {e}")
+        return alert
 
     def calibrate_startup(self, mode: Optional[str] = None, tail_bytes: int = 16384) -> int:
         """
@@ -2181,6 +2914,7 @@ class NoseSentinel:
         Query Linear for issues assigned strictly to Hermes (viewer / hermes.horned@gmail.com).
         Ignores tickets in 'Done' (or completed type), unassigned, or assigned to Carl.
         All non-Done statuses receive attention.
+        Explicitly filters out any Done or Canceled tickets.
         """
         bridge = self.get_linear_bridge()
         if not bridge:
@@ -2189,7 +2923,19 @@ class NoseSentinel:
             res = bridge.get_assigned_issues(non_done_only=True)
             if inspect.isawaitable(res):
                 res = await res
-            return list(res) if res else []
+            raw_list = list(res) if res else []
+            # Filter out Canceled / Done tickets if any remain
+            filtered_tickets = []
+            for t in raw_list:
+                state_str = str(t.get("state") or "").lower()
+                state_type_str = str(t.get("state_type") or "").lower()
+                if isinstance(t.get("state"), dict):
+                    state_str = str(t.get("state", {}).get("name") or "").lower()
+                    state_type_str = str(t.get("state", {}).get("type") or "").lower()
+                if state_str in ("done", "completed", "canceled", "cancelled") or state_type_str in ("completed", "canceled"):
+                    continue
+                filtered_tickets.append(t)
+            return filtered_tickets
         except Exception as exc:
             err_msg = str(exc)
             if (
@@ -2207,6 +2953,152 @@ class NoseSentinel:
                 }
             logger.warning(f"Error querying assigned Linear tickets in NoseSentinel: {exc}")
             return []
+
+    async def auto_archive_settled_tickets(self) -> Dict[str, Any]:
+        """
+        Auto-archive unarchived Done (completed) and Canceled (canceled) Linear tickets.
+        Ensures safe leaf-first settlement (only archives parents if all children settled).
+        Records archival telemetry on self._last_linear_housekeeping.
+        Returns archival summary dict.
+        """
+        if not getattr(self, "auto_archive_settled_linear_tickets", True):
+            return {}
+        bridge = self.get_linear_bridge()
+        if not bridge:
+            return {}
+        try:
+            method = getattr(bridge, "archive_done_and_canceled_issues", None)
+            if not method:
+                return {}
+            res = method()
+            if inspect.isawaitable(res):
+                res = await res
+            summary = dict(res) if isinstance(res, dict) else {}
+            self._last_linear_housekeeping = summary
+            archived_count = summary.get("archived_count", 0)
+            if archived_count > 0:
+                archived_ids = summary.get("archived_identifiers", [])
+                logger.info(
+                    f"NoseSentinel auto-archived {archived_count} settled Linear issue(s): {', '.join(archived_ids[:5])}"
+                )
+            return summary
+        except Exception as exc:
+            logger.warning(f"Error during NoseSentinel auto-archive of settled Linear tickets: {exc}")
+            return {"error": str(exc)}
+
+    async def check_linear_workspace_quota(
+        self,
+        now: Optional[float] = None,
+    ) -> Optional[ShoulderTapAlert]:
+        """
+        Inspect Linear active issue count against the free-tier ceiling (250).
+        If active issues >= threshold (default 200), sets linear_quota_exceeded=True,
+        updates linear_quota_details, and publishes a linear_quota_warning ShoulderTapAlert
+        with deduplication and cooldown.
+        Resets warning state when active issues drop below threshold.
+        """
+        current_time = now if now is not None else time.time()
+        bridge = self.get_linear_bridge()
+        if not bridge:
+            return None
+
+        quota_status: Dict[str, Any] = {}
+        try:
+            if hasattr(bridge, "get_workspace_quota_status"):
+                res = bridge.get_workspace_quota_status(
+                    threshold=self.linear_quota_threshold,
+                    limit=self.linear_quota_ceiling,
+                )
+                if inspect.isawaitable(res):
+                    res = await res
+                if isinstance(res, dict):
+                    quota_status = res
+            elif hasattr(bridge, "get_active_issue_count"):
+                res = bridge.get_active_issue_count()
+                if inspect.isawaitable(res):
+                    res = await res
+                if isinstance(res, (int, float)):
+                    quota_status = {
+                        "active_count": int(res),
+                        "limit": self.linear_quota_ceiling,
+                        "threshold": self.linear_quota_threshold,
+                        "headroom": max(0, self.linear_quota_ceiling - int(res)),
+                        "is_near_limit": int(res) >= self.linear_quota_threshold,
+                        "is_at_limit": int(res) >= self.linear_quota_ceiling,
+                    }
+        except Exception as exc:
+            logger.warning(f"Error querying workspace quota status in NoseSentinel: {exc}")
+            return None
+
+        if not quota_status:
+            return None
+
+        self._last_workspace_quota_status = quota_status
+        active_count = quota_status.get("active_count", 0)
+
+        # Drop below threshold -> reset warning state
+        if active_count < self.linear_quota_threshold:
+            if self._linear_quota_warning_sent:
+                logger.info(
+                    f"Linear active issues dropped below warning threshold ({active_count} < {self.linear_quota_threshold}); resetting quota warning state."
+                )
+                self._linear_quota_warning_sent = False
+                self._last_linear_quota_warning_ts = 0.0
+            # If linear_quota_exceeded was set due to warning (not hard USAGE_LIMIT_EXCEEDED), clear it
+            if getattr(self, "_last_linear_quota_details", {}).get("status") == "warning":
+                self._linear_quota_exceeded = False
+            return None
+
+        # Active count >= threshold (200+)
+        self._linear_quota_exceeded = True
+        self._last_linear_quota_details = {
+            "metric": "activeIssueCount",
+            "status": "warning",
+            "active_count": active_count,
+            "threshold": self.linear_quota_threshold,
+            "ceiling": self.linear_quota_ceiling,
+            "headroom": max(0, self.linear_quota_ceiling - active_count),
+            "breakdown_by_state": quota_status.get("breakdown_by_state", {}),
+            "breakdown_by_project": quota_status.get("breakdown_by_project", {}),
+            "timestamp": current_time,
+        }
+
+        # Deduplication & cooldown check
+        time_since_last = current_time - self._last_linear_quota_warning_ts
+        if self._linear_quota_warning_sent and time_since_last < self.linear_quota_cooldown_seconds:
+            logger.debug(
+                f"Suppressing linear_quota_warning: already sent ({time_since_last:.0f}s < {self.linear_quota_cooldown_seconds:.0f}s cooldown)"
+            )
+            return None
+
+        self._linear_quota_warning_sent = True
+        self._last_linear_quota_warning_ts = current_time
+
+        alert = ShoulderTapAlert(
+            alert_type="linear_quota_warning",
+            source="nose",
+            timestamp=current_time,
+            summary=f"Linear workspace active issue count ({active_count}) is approaching the free-tier ceiling ({self.linear_quota_ceiling}). Threshold: {self.linear_quota_threshold}.",
+            data={
+                "metric": "activeIssueCount",
+                "status": "warning",
+                "active_count": active_count,
+                "threshold": self.linear_quota_threshold,
+                "ceiling": self.linear_quota_ceiling,
+                "headroom": max(0, self.linear_quota_ceiling - active_count),
+                "details": quota_status,
+                "recommended_action": f"Workspace has {active_count} active issues nearing {self.linear_quota_ceiling} cap. Clean up or archive settled tasks.",
+            },
+        )
+
+        if self.bus is not None:
+            try:
+                self.bus.publish(alert)
+                logger.info(f"Published linear_quota_warning alert: {alert.summary}")
+            except Exception as e:
+                logger.warning(f"Error publishing linear_quota_warning alert: {e}")
+
+        return alert
 
     def detect_linear_quota_exceeded(
         self,
@@ -2230,8 +3122,14 @@ class NoseSentinel:
                 if line_str not in matching_lines:
                     matching_lines.append(line_str)
 
-        if not matching_lines and not getattr(self, "_linear_quota_exceeded", False):
-            return None
+        if not matching_lines:
+            if not getattr(self, "_linear_quota_exceeded", False):
+                return None
+            last_details = getattr(self, "_last_linear_quota_details", {}) or {}
+            if last_details.get("status") == "warning":
+                return None
+            if last_details.get("error_code") != "USAGE_LIMIT_EXCEEDED":
+                return None
 
         sample = matching_lines[:5] if matching_lines else getattr(self, "_last_linear_quota_details", {}).get("sample_lines", [])
         return {
@@ -2327,7 +3225,60 @@ class NoseSentinel:
         Returns AnomalyVerdict if an anomaly exists, or None if quiescent.
         """
         if self.evaluator.is_quiescent(error_logs, deltas):
-            return None
+            active_unhealthy = {
+                n: info for n, info in self.unhealthy_nodes.items()
+                if not info.get("silenced") or info.get("needs_escalation_alert")
+            }
+            if not active_unhealthy:
+                return None
+
+            escalating_nodes = [n for n, info in active_unhealthy.items() if info.get("needs_escalation_alert")]
+            initial_nodes = [n for n, info in active_unhealthy.items() if not info.get("silenced") and not info.get("tier1_alert_dispatched")]
+
+            if escalating_nodes:
+                items = []
+                for n in escalating_nodes:
+                    info = active_unhealthy[n]
+                    now_ts = time.time()
+                    down_ts = info.get("down_timestamp", now_ts)
+                    dur_str = self.format_outage_duration(max(0.0, now_ts - down_ts))
+                    items.append(f"Fleet node '{n}' is still offline after {dur_str}. Manual intervention required; silencing recurring alerts for now.")
+                return AnomalyVerdict(
+                    smells_off=True,
+                    severity="critical",
+                    category="fleet_degraded",
+                    summary="; ".join(items),
+                    affected_nodes=escalating_nodes,
+                    recommended_action="Manual intervention required. Silencing recurring alerts for now.",
+                )
+
+            if initial_nodes:
+                items = []
+                for n in initial_nodes:
+                    info = active_unhealthy[n]
+                    reason = info.get("reason", "")
+                    if reason:
+                        items.append(f"Fleet node '{n}' went offline: {reason}. Checking again in 5 mins.")
+                    else:
+                        items.append(f"Fleet node '{n}' went offline. Checking again in 5 mins.")
+                return AnomalyVerdict(
+                    smells_off=True,
+                    severity="critical",
+                    category="fleet_degraded",
+                    summary="; ".join(items),
+                    affected_nodes=initial_nodes,
+                    recommended_action="Inspect Tailscale and node connectivity immediately.",
+                )
+
+            unhealthy_items = [f"{n} ({info.get('reason', 'degraded')})" for n, info in active_unhealthy.items()]
+            return AnomalyVerdict(
+                smells_off=True,
+                severity="critical",
+                category="fleet_degraded",
+                summary=f"Unhealthy fleet node(s) detected: {'; '.join(unhealthy_items)}",
+                affected_nodes=list(active_unhealthy.keys()),
+                recommended_action="Inspect Tailscale and node connectivity immediately.",
+            )
         return await self._call_gemini_evaluation(error_logs, deltas)
 
     async def _call_gemini_evaluation(self, error_logs: List[str], deltas: List[Any]) -> AnomalyVerdict:
@@ -2339,6 +3290,186 @@ class NoseSentinel:
         except Exception as e:
             logger.warning(f"Error calling NOSE_MODEL ({self.nose_model}); falling back to offline analysis: {e}")
             return self.evaluator._evaluate_offline_fallback(error_logs, deltas)
+
+    def has_eyes_activity_for_hand(
+        self,
+        pane_id: str,
+        hand: Dict[str, Any],
+        max_age_seconds: float = 120.0,
+        now_ts: Optional[float] = None,
+    ) -> bool:
+        """
+        Cross-sensory verification: Check if EyesObserver is actively monitoring
+        the pane, has recent terminal buffer activity / diffs, or has a live heartbeat.
+        """
+        current_time = now_ts if now_ts is not None else time.time()
+        base_pane = str(pane_id).split("@")[0].split("#")[0]
+
+        # 1. Direct hand dict indicators
+        if isinstance(hand, dict):
+            if "has_eyes_activity" in hand:
+                return bool(hand["has_eyes_activity"])
+            for key in ("last_eyes_activity_at", "last_buffer_activity_at", "last_eyes_heartbeat_at", "last_buffer_change_at"):
+                ts = hand.get(key)
+                if ts is not None:
+                    try:
+                        if current_time - float(ts) <= max_age_seconds:
+                            return True
+                    except (ValueError, TypeError):
+                        pass
+
+        # 2. Check NoseSentinel's eyes_observer instance
+        candidates = []
+        if getattr(self, "eyes_observer", None) is not None:
+            candidates.append(self.eyes_observer)
+        if getattr(self, "eyes", None) is not None:
+            candidates.append(self.eyes)
+
+        # 3. Check WebUI server's eyes_observer
+        webui = getattr(self, "webui_server", None) or getattr(self, "server", None)
+        if webui is None:
+            try:
+                from golem.webui.server import get_active_webui_server
+                webui = get_active_webui_server()
+            except Exception:
+                webui = None
+
+        if webui is not None:
+            if getattr(webui, "eyes_observer", None) is not None:
+                candidates.append(webui.eyes_observer)
+            if getattr(webui, "_eyes_observer", None) is not None:
+                candidates.append(webui._eyes_observer)
+
+        for obs in candidates:
+            if not obs:
+                continue
+
+            # Check if observer is monitoring this pane
+            obs_pane = getattr(obs, "pane", None) or getattr(obs, "target_pane", None)
+            if obs_pane is not None:
+                clean_obs_pane = str(obs_pane).split("@")[0].split("#")[0]
+                if clean_obs_pane not in (pane_id, base_pane) and pane_id not in str(obs_pane):
+                    continue
+
+            # Check if observer has explicit helper method
+            if hasattr(obs, "has_recent_activity") and callable(obs.has_recent_activity):
+                try:
+                    if obs.has_recent_activity(pane_id, max_age_seconds=max_age_seconds, now_ts=current_time):
+                        return True
+                except TypeError:
+                    if obs.has_recent_activity(pane_id):
+                        return True
+
+            # Check observer state and timestamps
+            is_monitoring = getattr(obs, "is_running", False) or getattr(obs, "is_monitoring", False)
+            last_state = str(getattr(obs, "_last_emitted_state", "") or getattr(obs, "last_state", "")).upper()
+
+            for ts_attr in ("_last_activity_time", "_last_diff_time", "_last_observation_timestamp", "_last_tick_time"):
+                ts_val = getattr(obs, ts_attr, None)
+                if ts_val is not None:
+                    try:
+                        if current_time - float(ts_val) <= max_age_seconds:
+                            if last_state != "BLOCKER":
+                                return True
+                    except (ValueError, TypeError):
+                        pass
+
+            # If observer is actively running/monitoring and in RUNNING state
+            if is_monitoring and last_state in ("RUNNING", "ACTIVE"):
+                return True
+
+        return False
+
+    def has_active_child_subprocesses(
+        self,
+        hand: Dict[str, Any],
+        pane_id: Optional[str] = None,
+    ) -> bool:
+        """
+        Cross-sensory verification: Check whether the hand process has active child
+        subprocesses running (e.g. test suites, builds, compiler runs, subshells)
+        via pgrep -P <pid> or ps.
+        """
+        if not isinstance(hand, dict):
+            return False
+
+        # Support explicit test mocks/attributes on hand dict
+        if "has_child_processes" in hand:
+            return bool(hand["has_child_processes"])
+        if "child_pids" in hand:
+            return bool(hand["child_pids"])
+        if "active_children" in hand:
+            return bool(hand["active_children"])
+
+        pid = hand.get("pid")
+        if not pid:
+            # Attempt to resolve PID from running processes matching pane_id
+            if pane_id:
+                try:
+                    ps_out = subprocess.check_output(
+                        ["ps", "-eo", "pid,command"],
+                        text=True,
+                        stderr=subprocess.DEVNULL,
+                        timeout=1.5,
+                    )
+                    base_pane = str(pane_id).split("@")[0].split("#")[0]
+                    for line in ps_out.splitlines():
+                        if base_pane in line and "grep" not in line:
+                            parts = line.strip().split()
+                            if parts and parts[0].isdigit():
+                                pid = int(parts[0])
+                                break
+                except Exception:
+                    pass
+
+        if not pid:
+            return False
+
+        try:
+            pid_int = int(pid)
+        except (ValueError, TypeError):
+            return False
+
+        # Check if parent process itself is alive
+        try:
+            os.kill(pid_int, 0)
+        except OSError:
+            return False
+
+        # 1. Primary check: pgrep -P <pid>
+        try:
+            out = subprocess.check_output(
+                ["pgrep", "-P", str(pid_int)],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=1.5,
+            )
+            child_pids = [int(p.strip()) for p in out.splitlines() if p.strip().isdigit()]
+            if child_pids:
+                return True
+        except subprocess.CalledProcessError:
+            # pgrep returns exit code 1 when no processes match
+            pass
+        except Exception as exc:
+            logger.debug(f"pgrep -P {pid_int} error in NoseSentinel: {exc}")
+
+        # 2. Fallback check: ps -eo pid,ppid
+        try:
+            ps_out = subprocess.check_output(
+                ["ps", "-eo", "pid,ppid"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=1.5,
+            )
+            target_ppid = str(pid_int)
+            for line in ps_out.splitlines():
+                parts = line.strip().split()
+                if len(parts) >= 2 and parts[1] == target_ppid:
+                    return True
+        except Exception as exc:
+            logger.debug(f"ps fallback child check error in NoseSentinel: {exc}")
+
+        return False
 
     def probe_stalled_hands(self, now: Optional[float] = None) -> List[StatusDelta]:
         """
@@ -2417,6 +3548,26 @@ class NoseSentinel:
             elif elapsed >= effective_threshold and any("HEARTBEAT" in l for l in last_lines):
                 is_stuck = True
 
+            # Cross-Sensory Verification before alerting stall:
+            # Verify EyesObserver activity and child subprocess tree (pgrep -P)
+            if is_stuck:
+                has_eyes = self.has_eyes_activity_for_hand(
+                    pane_id=pane_id,
+                    hand=hand,
+                    max_age_seconds=effective_threshold,
+                    now_ts=now_ts,
+                )
+                has_children = self.has_active_child_subprocesses(
+                    hand=hand,
+                    pane_id=pane_id,
+                )
+                if has_eyes or has_children:
+                    logger.debug(
+                        f"NoseSentinel: Hand {pane_id} stream quiet for {int(idle_seconds)}s but active work verified "
+                        f"(eyes_activity={has_eyes}, child_subprocesses={has_children}). Suppressing stall alert."
+                    )
+                    is_stuck = False
+
             if is_stuck:
                 if pane_id not in self._alerted_stalled_hands and base_pane not in self._alerted_stalled_hands:
                     self._alerted_stalled_hands.add(pane_id)
@@ -2488,6 +3639,110 @@ class NoseSentinel:
             stalled_deltas = self.probe_stalled_hands()
             if stalled_deltas:
                 deltas.extend(stalled_deltas)
+
+            # 3b. Active Incident State Tracking & Recovery Transitions
+            recovery_alerts: List[ShoulderTapAlert] = []
+            nodes_data = {}
+            if hasattr(current_snapshot, "nodes") and isinstance(current_snapshot.nodes, dict):
+                nodes_data = current_snapshot.nodes
+            elif hasattr(current_snapshot, "get"):
+                nodes_data = current_snapshot.get("nodes", {}) or {}
+
+            # Process deltas for state transitions
+            for d in deltas:
+                cat = d.get("category") if isinstance(d, dict) else getattr(d, "category", "")
+                target = d.get("target") if isinstance(d, dict) else getattr(d, "target", "")
+                desc = d.get("description") if isinstance(d, dict) else getattr(d, "description", "")
+                benign = d.get("benign") if isinstance(d, dict) else getattr(d, "benign", False)
+                if is_workstation(target):
+                    continue
+                if cat in ("node_offline", "node_degraded", "tailscale_down") and not benign and target:
+                    target_node = map_peer_to_fleet_node(target) or target
+                    if target_node not in ("localhost", "docker", "tailscale") and not is_workstation(target_node):
+                        if target_node not in self.unhealthy_nodes:
+                            self.record_incident(target_node, reason=desc, details=d.to_dict() if hasattr(d, "to_dict") else dict(d))
+                        else:
+                            self._check_node_escalation(target_node)
+                elif cat == "node_online" and target and target in self.unhealthy_nodes:
+                    rec_alert = self._emit_node_recovery(target, nodes_data.get(target))
+                    if rec_alert and rec_alert not in recovery_alerts:
+                        recovery_alerts.append(rec_alert)
+
+            # Audit nodes directly from current snapshot for health status
+            for n_name, n_info in nodes_data.items():
+                if is_workstation(n_name):
+                    continue
+                is_online = (n_info.get("online") if isinstance(n_info, dict) else (bool(n_info) if not isinstance(n_info, str) else n_info.lower() in ("online", "healthy", "ok", "active", "up")))
+                status_str = str(n_info.get("status", "") if isinstance(n_info, dict) else n_info).lower()
+                is_degraded = (
+                    is_online is False
+                    or (isinstance(n_info, dict) and n_info.get("healthy") is False)
+                    or (isinstance(n_info, dict) and n_info.get("tailscale_online") is False)
+                    or "tailscale logged out" in status_str
+                    or "key expired" in status_str
+                    or status_str in ("degraded", "offline", "unreachable", "error", "failed")
+                    or status_str.startswith("[timeout")
+                    or status_str.startswith("[probe error")
+                )
+                if is_degraded:
+                    reason = n_info.get("status") if isinstance(n_info, dict) else str(n_info)
+                    if n_name not in self.unhealthy_nodes:
+                        self.record_incident(n_name, reason=str(reason), details=n_info if isinstance(n_info, dict) else {"status": str(n_info)})
+                    else:
+                        self.unhealthy_nodes[n_name]["reason"] = str(reason)
+                        self._check_node_escalation(n_name)
+                elif n_name in self.unhealthy_nodes:
+                    is_healthy = (
+                        is_online is True
+                        and (not isinstance(n_info, dict) or n_info.get("healthy") is not False)
+                        and (not isinstance(n_info, dict) or n_info.get("tailscale_online") is not False)
+                        and "tailscale logged out" not in status_str
+                        and "key expired" not in status_str
+                        and status_str not in ("degraded", "offline", "unreachable", "error", "failed")
+                        and not status_str.startswith("[timeout")
+                        and not status_str.startswith("[probe error")
+                    )
+                    if is_healthy:
+                        rec_alert = self._emit_node_recovery(n_name, n_info)
+                        if rec_alert and rec_alert not in recovery_alerts:
+                            recovery_alerts.append(rec_alert)
+
+            # Audit Tailscale health directly from current snapshot
+            ts_data = {}
+            if hasattr(current_snapshot, "tailscale") and isinstance(current_snapshot.tailscale, dict):
+                ts_data = current_snapshot.tailscale
+            elif hasattr(current_snapshot, "get"):
+                ts_data = current_snapshot.get("tailscale", {}) or {}
+
+            if isinstance(ts_data, dict):
+                ts_be = str(ts_data.get("backend_state", "")).lower()
+                if ts_data.get("logged_out") or ts_data.get("key_expired") or ts_be in ("needslogin", "stopped"):
+                    if "hermes" not in self.unhealthy_nodes:
+                        self.record_incident("hermes", reason="Tailscale logged out on hermes (key expired)", details=ts_data)
+                    else:
+                        self._check_node_escalation("hermes")
+                elif ts_data.get("online") is False and "hermes" not in self.unhealthy_nodes and ts_be not in ("unknown", ""):
+                    self.record_incident("hermes", reason=f"Tailscale mesh offline on hermes ({ts_data.get('backend_state')})", details=ts_data)
+                elif "hermes" in self.unhealthy_nodes:
+                    self._check_node_escalation("hermes")
+
+                for uh in (ts_data.get("unhealthy_peers") or []):
+                    f_target = uh.get("fleet_node") or map_peer_to_fleet_node(uh.get("peer")) or uh.get("peer")
+                    if f_target and not is_workstation(f_target):
+                        if f_target not in self.unhealthy_nodes:
+                            self.record_incident(f_target, reason=uh.get("reason", f"Tailscale logged out on {f_target} (key expired)"), details=uh)
+                        else:
+                            self._check_node_escalation(f_target)
+
+                for p_name, p_info in (ts_data.get("peers") or {}).items():
+                    f_node = p_info.get("fleet_node") or map_peer_to_fleet_node(p_info)
+                    if f_node and not is_workstation(f_node):
+                        if p_info.get("key_expired"):
+                            if f_node not in self.unhealthy_nodes:
+                                self.record_incident(f_node, reason=f"Tailscale logged out on {f_node} (key expired)", details=p_info)
+                            else:
+                                self._check_node_escalation(f_node)
+
             self.last_snapshot = current_snapshot
 
             # 4. Sniff email inbox
@@ -2497,7 +3752,14 @@ class NoseSentinel:
             except Exception as ee:
                 logger.warning(f"Error during email sniffing in NoseSentinel.tick: {ee}")
 
-            # 4b. Sniff assigned Linear tickets
+            # 4b. Linear Housekeeping, Assigned Tickets, and Quota Check
+            # 4b-0. Auto-archive settled Done/Canceled Linear issues
+            try:
+                await self.auto_archive_settled_tickets()
+            except Exception as he:
+                logger.warning(f"Error during Linear auto-archiving in NoseSentinel.tick: {he}")
+
+            # 4b-1. Sniff assigned Linear tickets (excluding Done/Canceled)
             assigned_tickets: List[Dict[str, Any]] = []
             linear_alert: Optional[ShoulderTapAlert] = None
             try:
@@ -2506,7 +3768,14 @@ class NoseSentinel:
                 logger.warning(f"Error checking Linear assigned tickets in NoseSentinel.tick: {le}")
             self._last_assigned_tickets = assigned_tickets
 
-            # 4b-1. Check for Linear free tier quota exhaustion
+            # 4b-2. Check workspace active issue quota & threshold (200+ warning)
+            quota_warning_alert: Optional[ShoulderTapAlert] = None
+            try:
+                quota_warning_alert = await self.check_linear_workspace_quota()
+            except Exception as we:
+                logger.warning(f"Error checking Linear workspace quota in NoseSentinel.tick: {we}")
+
+            # 4b-3. Check for Linear free tier quota exhaustion (hard error from logs)
             quota_alert: Optional[ShoulderTapAlert] = None
             try:
                 quota_alert = self.check_linear_quota(raw_text=raw, error_lines=errors)
@@ -2542,14 +3811,23 @@ class NoseSentinel:
                 if not self.is_ticket_actively_worked(t):
                     actionable_tickets.append(t)
 
+            assigned_prefixes = {
+                f"{t.get('identifier')}:"
+                for t in assigned_tickets
+                if isinstance(t, dict) and t.get("identifier")
+            }
+            prior_sigs = {
+                sig
+                for sig in getattr(self, "_last_alerted_ticket_signatures", set())
+                if any(sig.startswith(pref) for pref in assigned_prefixes)
+            }
             if actionable_tickets:
                 ticket_sig = {f"{t.get('identifier')}:{t.get('state')}" for t in actionable_tickets}
-                last_sig = getattr(self, "_last_alerted_ticket_signatures", set())
                 newly_actionable = [
                     t for t in actionable_tickets
-                    if f"{t.get('identifier')}:{t.get('state')}" not in last_sig
+                    if f"{t.get('identifier')}:{t.get('state')}" not in prior_sigs
                 ]
-                self._last_alerted_ticket_signatures = ticket_sig
+                self._last_alerted_ticket_signatures = prior_sigs | ticket_sig
                 if newly_actionable:
                     ticket_summaries = [f"[{t.get('identifier')}] {t.get('title')} ({t.get('state')})" for t in newly_actionable]
                     linear_alert = ShoulderTapAlert(
@@ -2569,7 +3847,7 @@ class NoseSentinel:
                         except Exception as e:
                             logger.warning(f"Error publishing linear assigned tickets alert: {e}")
             else:
-                self._last_alerted_ticket_signatures = set()
+                self._last_alerted_ticket_signatures = prior_sigs
 
             # 4c. Assemble & Stream Real-Time Sniff Cycle Telemetry Receipt
             nodes_data = {}
@@ -2669,6 +3947,8 @@ class NoseSentinel:
                     "actionable_count": actionable_count,
                     "ticket_ids": actionable_ids,
                     "tickets": actionable_tickets,
+                    "archived_count": len(getattr(self, "_last_linear_housekeeping", {}).get("archived_identifiers", [])),
+                    "active_workspace_count": getattr(self, "_last_workspace_quota_status", {}).get("active_count"),
                 },
                 "stalled_hands": stalled_list,
                 "timestamp": time.time(),
@@ -2710,7 +3990,12 @@ class NoseSentinel:
                     logger.warning(f"Error publishing nose_sniff alert to bus: {be}")
 
             # 5. Quiescent Zero-Regex Gate: 0 tokens if quiet
-            if self.evaluator.is_quiescent(errors, deltas):
+            has_active_unhealthy = any(
+                (not info.get("silenced") and not info.get("tier1_alert_dispatched"))
+                or info.get("needs_escalation_alert")
+                for info in self.unhealthy_nodes.values()
+            )
+            if self.evaluator.is_quiescent(errors, deltas) and not has_active_unhealthy:
                 logger.debug("NoseSentinel tick: Quiescent state, 0 errors, 0 actionable deltas.")
                 if stalled_list:
                     self.last_verdict = AnomalyVerdict(
@@ -2730,7 +4015,18 @@ class NoseSentinel:
                         affected_nodes=[],
                         recommended_action="",
                     )
-                return quota_alert or linear_alert or (email_alerts[0] if email_alerts else None)
+
+                all_clear_alert: Optional[ShoulderTapAlert] = None
+                if not stalled_list and (self._last_anomaly_active or self.active_anomaly) and not self.unhealthy_nodes:
+                    prev_anomaly = self.resolve_active_anomaly()
+                    if prev_anomaly:
+                        all_clear_alert = self._emit_all_clear(prev_anomaly)
+
+                if all_clear_alert:
+                    return all_clear_alert
+                if recovery_alerts:
+                    return recovery_alerts[0]
+                return quota_alert or quota_warning_alert or linear_alert or (email_alerts[0] if email_alerts else None)
 
             # 6. Evaluate via NOSE_MODEL
             verdict = await self.evaluate_anomaly(errors, deltas)
@@ -2745,11 +4041,34 @@ class NoseSentinel:
                     smells_off = bool(verdict.get("smells_off", False))
 
             if verdict and smells_off:
+                # Mark alert_dispatched on active incidents
+                affected = verdict.affected_nodes if hasattr(verdict, "affected_nodes") else (verdict.get("affected_nodes") if isinstance(verdict, dict) else [])
+                outage_tier = None
+                silenced_flag = False
+                for aff_node in (affected or []):
+                    if aff_node in self.unhealthy_nodes:
+                        inc = self.unhealthy_nodes[aff_node]
+                        inc["alert_dispatched"] = True
+                        if inc.get("needs_escalation_alert"):
+                            inc["tier2_alert_dispatched"] = True
+                            inc["tier2_alert_ts"] = time.time()
+                            inc["needs_escalation_alert"] = False
+                            outage_tier = NodeOutageTier.ESCALATED_SILENCED.value
+                            silenced_flag = True
+                        else:
+                            inc["tier1_alert_dispatched"] = True
+                            inc["tier1_alert_ts"] = time.time()
+                            outage_tier = inc.get("outage_tier", NodeOutageTier.INITIAL_ADVISORY.value)
+                            silenced_flag = inc.get("silenced", False)
+
                 v_cat = verdict.category if hasattr(verdict, "category") else (verdict.get("category") if isinstance(verdict, dict) else None)
-                if quota_alert is not None and v_cat == "linear_quota_exceeded":
-                    return quota_alert
+                if (quota_alert or quota_warning_alert) is not None and v_cat in ("linear_quota_exceeded", "linear_quota_warning"):
+                    return quota_alert or quota_warning_alert
 
                 summary = verdict.summary if hasattr(verdict, "summary") else verdict.get("summary", "Health anomaly detected")
+                if outage_tier == NodeOutageTier.INITIAL_ADVISORY.value:
+                    if "Checking again in 5 mins" not in summary and "silencing recurring alerts" not in summary:
+                        summary = f"{summary.rstrip('.')}. Checking again in 5 mins."
                 actionable_deltas = [
                     (d.to_dict() if hasattr(d, "to_dict") else dict(d))
                     for d in deltas
@@ -2759,6 +4078,11 @@ class NoseSentinel:
                 alert_data["deltas"] = actionable_deltas
                 alert_data["error_line_count"] = len(errors)
                 alert_data["error_sample"] = errors[-10:] if errors else []
+                if outage_tier:
+                    alert_data["outage_tier"] = outage_tier
+                    alert_data["silenced"] = silenced_flag
+                if affected and len(affected) == 1:
+                    alert_data["node"] = affected[0]
 
                 stalled_ch = getattr(self, "_last_stalled_hand_channel", None) if stalled_deltas else None
                 stalled_ts = getattr(self, "_last_stalled_hand_thread_ts", None) if stalled_deltas else None
@@ -2766,6 +4090,14 @@ class NoseSentinel:
                     alert_data["channel"] = stalled_ch
                 if stalled_ts:
                     alert_data["thread_ts"] = stalled_ts
+
+                # Record active anomaly state
+                self.record_active_anomaly(
+                    verdict,
+                    details=alert_data,
+                    channel=stalled_ch,
+                    thread_ts=stalled_ts,
+                )
 
                 alert = ShoulderTapAlert(
                     alert_type="health_anomaly",
@@ -2784,7 +4116,18 @@ class NoseSentinel:
 
                 return alert
 
-            return quota_alert or linear_alert or (email_alerts[0] if email_alerts else None)
+            # Transition to healthy / All Clear when smells_off is False after active anomaly
+            all_clear_alert = None
+            if (self._last_anomaly_active or self.active_anomaly) and not self.unhealthy_nodes:
+                prev_anomaly = self.resolve_active_anomaly()
+                if prev_anomaly:
+                    all_clear_alert = self._emit_all_clear(prev_anomaly)
+
+            if all_clear_alert:
+                return all_clear_alert
+            if recovery_alerts:
+                return recovery_alerts[0]
+            return quota_alert or quota_warning_alert or linear_alert or (email_alerts[0] if email_alerts else None)
 
     def start(self) -> asyncio.Task[Any]:
         """
@@ -2814,7 +4157,7 @@ class NoseSentinel:
         return self._task
 
     async def _run_loop(self) -> None:
-        """Internal monitoring loop running every interval_seconds until shutdown."""
+        """Internal monitoring loop running at dynamic interval until shutdown."""
         while self._is_running and not self._shutdown_event.is_set():
             try:
                 await self.tick()
@@ -2823,11 +4166,17 @@ class NoseSentinel:
             except Exception as e:
                 logger.error(f"Error during NoseSentinel tick: {e}", exc_info=True)
 
+            if self.unhealthy_nodes or self._last_anomaly_active or self.active_anomaly:
+                self._expedited_poll_count += 1
+            else:
+                self._expedited_poll_count = 0
+
+            sleep_timeout = self.get_current_interval_seconds()
             try:
                 # Sleep interval interrupted immediately when shutdown_event is set
                 await asyncio.wait_for(
                     self._shutdown_event.wait(),
-                    timeout=self.interval_seconds,
+                    timeout=sleep_timeout,
                 )
                 break  # shutdown_event was set
             except asyncio.TimeoutError:
@@ -2926,6 +4275,9 @@ class NoseSentinel:
         tailscale_dict = {
             "online": ts_online,
             "backend_state": ts_backend,
+            "logged_out": bool(ts_raw.get("logged_out", False)),
+            "key_expired": bool(ts_raw.get("key_expired", False)),
+            "unhealthy_peers": list(ts_raw.get("unhealthy_peers", [])),
             "peers": ts_peers,
         }
 
@@ -2939,13 +4291,30 @@ class NoseSentinel:
                 smells_off = bool(self.last_verdict.get("smells_off", False))
                 verdict_summary = str(self.last_verdict.get("summary") or verdict_summary)
 
+        # Tailscale logged out or key expired on local node (hermes)
+        if ts_raw.get("logged_out") or ts_raw.get("key_expired") or ts_backend.lower() in ("needslogin", "stopped"):
+            smells_off = True
+            if "All systems nominal" in verdict_summary:
+                verdict_summary = "⚠️ Tailscale logged out on hermes (key expired)."
+
+        # Unhealthy fleet nodes (including remote Tailscale logged out / expired key)
+        if getattr(self, "unhealthy_nodes", None):
+            smells_off = True
+            unhealthy_items = [f"{n} ({info.get('reason') or info.get('initial_reason') or 'degraded'})" for n, info in self.unhealthy_nodes.items()]
+            verdict_summary = f"⚠️ Unhealthy fleet node(s): {', '.join(unhealthy_items)}"
+
         if getattr(self, "_linear_quota_exceeded", False):
             smells_off = True
             if not self.last_verdict or not smells_off:
-                verdict_summary = "⚠️ Linear free tier issue limit reached (activeIssueCount exceeded); writes blocked."
+                active_num = getattr(self, "_last_linear_quota_details", {}).get("active_count")
+                if active_num is not None:
+                    verdict_summary = f"⚠️ Linear active issues near free-tier ceiling ({active_num}/{getattr(self, 'linear_quota_ceiling', 250)})."
+                else:
+                    verdict_summary = "⚠️ Linear free tier issue limit reached (activeIssueCount exceeded); writes blocked."
 
         recent_err_count = _safe_int(getattr(self, "_last_error_count", 0), 0)
         assigned_tickets_list = list(getattr(self, "_last_assigned_tickets", []))
+        housekeeping = dict(getattr(self, "_last_linear_housekeeping", {}))
 
         digest: Dict[str, Any] = {
             "seconds_ago": seconds_ago,
@@ -2962,8 +4331,14 @@ class NoseSentinel:
             "linear_assigned_tickets": assigned_tickets_list,
             "linear_quota_exceeded": bool(getattr(self, "_linear_quota_exceeded", False)),
             "linear_quota_details": dict(getattr(self, "_last_linear_quota_details", {})),
+            "linear_housekeeping": housekeeping,
+            "linear_archived_tickets": list(housekeeping.get("archived_identifiers", [])),
             "recent_error_count": recent_err_count,
             "error_count": recent_err_count,
+            "unhealthy_nodes": dict(getattr(self, "unhealthy_nodes", {})),
+            "active_incidents": len(getattr(self, "unhealthy_nodes", {})),
+            "active_anomaly": dict(self.active_anomaly) if self.active_anomaly else None,
+            "has_active_anomaly": bool(self.active_anomaly or self._last_anomaly_active),
         }
         return digest
 

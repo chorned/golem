@@ -344,6 +344,24 @@ class TestNormalizer(unittest.TestCase):
         self.assertNotIn("shortcuts", cleaned)
         self.assertEqual(cleaned, "Status ok.\nReady.")
 
+    def test_transpiles_latex_math_to_unicode_and_preserves_currency_and_env_vars(self):
+        """Verify inline LaTeX math ($R + 18\\text{px}$, $360^\\circ \\to 0^\\circ$, $\\le 45$) becomes clean Unicode."""
+        raw = (
+            "* **Corner Spandrels:** Added hit circles ($R + 18\\text{px}$, `pointer-events=\"all\"`).\n"
+            "  * **Rotation:** Eliminated snapbacks when crossing $360^\\circ \\to 0^\\circ$ ($30^\\circ$ clamp removed).\n"
+            "  * **Titles:** Scrubber \"3. Hexagram\" $\\to$ Card \"3. Interlaced Hexagram\" (capped $\\le 45$ words).\n"
+            "• Pricing stays $100 and $200 while $HOME and $PATH remain untouched."
+        )
+        cleaned = sanitize_for_slack(raw)
+        self.assertIn("• *Corner Spandrels:* Added hit circles (R + 18px, `pointer-events=\"all\"`).", cleaned)
+        self.assertIn("  • *Rotation:* Eliminated snapbacks when crossing 360° → 0° (30° clamp removed).", cleaned)
+        self.assertIn("  • *Titles:* Scrubber \"3. Hexagram\" → Card \"3. Interlaced Hexagram\" (capped ≤ 45 words).", cleaned)
+        self.assertIn("• Pricing stays $100 and $200 while $HOME and $PATH remain untouched.", cleaned)
+        self.assertNotIn("\\text{px}", cleaned)
+        self.assertNotIn("\\to", cleaned)
+        self.assertNotIn("^\\circ", cleaned)
+        self.assertNotIn("\\le", cleaned)
+
 
 if __name__ == "__main__":
     unittest.main()

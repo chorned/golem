@@ -46,9 +46,10 @@ def clear_peripheral_vision_cache() -> None:
 
 def compile_peripheral_vision(wiki_root: Optional[Path] = None) -> str:
     """
-    Crawls ~/.golem/wiki/ (context/ and runbooks/) and produces a high-density
-    table-of-contents along with full verbatim wiki context in memory for the
-    Mouth's system prompt.
+    Crawls ~/.golem/wiki/ and produces a 2-tier ambient peripheral vision:
+    - Tier 1 (Core Context & Node Rules - context/*): Embedded in full.
+    - Tier 2 (Domain Skills & Runbooks - skills/*, runbooks/*, etc.): Index-only,
+      loaded on demand via consult_memory(path=...).
     """
     global _CACHED_PERIPHERAL_VISION, _LAST_WIKI_MTIME, _LAST_WIKI_ROOT, _LAST_WIKI_COUNT
     if wiki_root is not None:
@@ -73,13 +74,15 @@ def compile_peripheral_vision(wiki_root: Optional[Path] = None) -> str:
         return _CACHED_PERIPHERAL_VISION
 
     lines = [
+        "<peripheral_vision_knowledge>",
         "### OPERATIONAL WIKI PERIPHERAL VISION (KNOWN PRECEDENTS & PLAYBOOKS)",
-        "Your institutional memory contains verified precedents for the following tasks and nodes.",
-        "When executing backstage tasks matching these domains, you MUST cite the corresponding path in `dispatch_task`:",
+        "Tier 1 core context & node rules (`context/*`) are embedded in full below, while Tier 2 domain skills and runbooks (`skills/*`, `runbooks/*`) are indexed in `<peripheral_vision_index>` and must be loaded on demand via `consult_memory(path=...)` before dispatching domain-specific work.",
+        "",
+        "<peripheral_vision_index>",
     ]
 
-    index_entries = []
-    wiki_pages = []
+    index_lines = []
+    full_pages = []
 
     if root.exists():
         all_md_files = []
@@ -87,7 +90,7 @@ def compile_peripheral_vision(wiki_root: Optional[Path] = None) -> str:
             if "logbook" in path.parts or path.name.startswith(".") or ".git" in path.parts:
                 continue
             try:
-                rel_path = str(path.relative_to(root))
+                rel_path = path.relative_to(root).as_posix()
             except ValueError:
                 continue
             if rel_path == "README.md":
@@ -125,28 +128,32 @@ def compile_peripheral_vision(wiki_root: Optional[Path] = None) -> str:
             except Exception:
                 continue
 
-            category = "flow" if "flows" in rel_path else ("skill" if "skills" in rel_path else "rule")
-            desc = f": {summary}" if summary else ""
-            index_entries.append(f"- [{category}] **{title}** (`{rel_path}`){desc}")
-            wiki_pages.append(f'<wiki_page path="{rel_path}">\n{raw_text.strip()}\n</wiki_page>')
+            summary_part = f" — {summary}" if summary else ""
+            index_lines.append(f"- `{rel_path}`{summary_part} (Title: {title})")
 
-    if index_entries:
-        lines.extend(index_entries)
+            # Tier 1 vs Tier 2 split
+            if rel_path.startswith("context/"):
+                full_pages.append(f'<wiki_page path="{rel_path}">\n{raw_text.strip()}\n</wiki_page>')
+
+    if index_lines:
+        lines.extend(index_lines)
     else:
         lines.append("- *(Wiki is empty or initializing: proceed with cautious exploration)*")
 
+    lines.append("</peripheral_vision_index>")
     lines.append("")
-    lines.append("### FULL WIKI CONTEXT & MANDATORY RUNBOOKS (LOADED IN MEMORY)")
-    if wiki_pages:
-        lines.extend(wiki_pages)
+    lines.append("### FULL CORE CONTEXT & NODE RULES (TIER 1 LOADED IN FULL)")
+    if full_pages:
+        lines.extend(full_pages)
     else:
         lines.append("*(No full context pages loaded)*")
 
     lines.append("")
     lines.append(
-        "OPERATIONAL MEMORY NOTE: All wiki context pages and runbooks/skills above are already loaded in full in your system prompt. "
-        "The `consult_memory(path)` tool remains available for `logbook/` entries or re-reading specific files."
+        "OPERATIONAL MEMORY NOTE: Tier 1 core context and node rules (`context/*`) are loaded in full above. "
+        "Tier 2 domain skills and runbooks indexed in `<peripheral_vision_index>` must be loaded on demand via `consult_memory(path=...)`."
     )
+    lines.append("</peripheral_vision_knowledge>")
 
     _CACHED_PERIPHERAL_VISION = "\n".join(lines)
     _LAST_WIKI_MTIME = current_mtime

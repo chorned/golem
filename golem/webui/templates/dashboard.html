@@ -433,6 +433,124 @@
             border-bottom: 2px dashed #D6BE96;
         }
 
+        /* Hand Lifecycle Phase Visual Distinction: PLANNED vs CURRENT vs PAST */
+        .hand-card {
+            transition: opacity 0.25s ease, transform 0.25s ease, box-shadow 0.25s ease, border-color 0.25s ease, filter 0.25s ease;
+        }
+
+        .hand-phase-pill {
+            font-family: var(--font-pixel);
+            font-size: 7px;
+            letter-spacing: 0.6px;
+            padding: 2px 5px;
+            border-radius: 4px;
+            text-transform: uppercase;
+            font-weight: 700;
+            line-height: 1;
+            white-space: nowrap;
+        }
+
+        /* 1. Planned / Queued Hands: un-stitched basting pattern, dashed amber frame, recessed pocket */
+        .hand-card.hand-state-planned {
+            opacity: 0.78;
+            border: 2px dashed rgba(243, 198, 95, 0.75) !important;
+            box-shadow: inset 0 0 18px rgba(243, 198, 95, 0.08), 0 3px 10px rgba(10, 6, 2, 0.35) !important;
+            background: rgba(14, 16, 24, 0.82);
+        }
+        .hand-card.hand-state-planned:hover {
+            opacity: 0.95;
+        }
+        .hand-card.hand-state-planned .arcade-header-red {
+            background: repeating-linear-gradient(
+                -45deg,
+                rgba(58, 43, 24, 0.88),
+                rgba(58, 43, 24, 0.88) 8px,
+                rgba(36, 27, 15, 0.92) 8px,
+                rgba(36, 27, 15, 0.92) 16px
+            ) !important;
+            border-bottom: 2px dashed rgba(243, 198, 95, 0.65) !important;
+            filter: saturate(0.75);
+        }
+        .hand-card.hand-state-planned .hand-card-body {
+            background: rgba(11, 13, 20, 0.78);
+        }
+        .hand-card.hand-state-planned .hand-card-cmd {
+            color: var(--runic-gold) !important;
+            font-style: italic;
+        }
+        .hand-card.hand-state-planned .hand-phase-pill {
+            background: rgba(243, 198, 95, 0.16);
+            color: #F3C65F;
+            border: 1px dashed rgba(243, 198, 95, 0.65);
+        }
+
+        /* 2. Current / Running Hands: full elevation, active cyan rim glow, pulsing indicator */
+        .hand-card.hand-state-running {
+            opacity: 1;
+            box-shadow: 0 6px 0 #1b2838, 0 0 18px rgba(0, 240, 255, 0.22), 0 14px 28px rgba(20, 12, 5, 0.65);
+        }
+        .hand-card.hand-state-running .hand-phase-pill {
+            background: rgba(0, 240, 255, 0.16);
+            color: var(--runic-cyan);
+            border: 1px solid rgba(0, 240, 255, 0.55);
+            box-shadow: 0 0 6px rgba(0, 240, 255, 0.25);
+        }
+        @keyframes handPulseCyan {
+            0%, 100% { transform: scale(1); opacity: 1; box-shadow: 0 0 6px var(--runic-cyan); }
+            50% { transform: scale(1.28); opacity: 0.75; box-shadow: 0 0 12px var(--runic-cyan); }
+        }
+        .hand-card.hand-state-running .hand-card-dot {
+            animation: handPulseCyan 1.6s infinite ease-in-out;
+        }
+
+        /* 3. Past / Settled Hands: stepped-back vintage patina, pressed low-relief shadow, sage stitch */
+        .hand-card.hand-state-past {
+            opacity: 0.68;
+            filter: saturate(0.58) brightness(0.92);
+            border: 2px solid #2d4739 !important;
+            box-shadow: 0 2px 0 #17261e, 0 4px 10px rgba(10, 6, 2, 0.35) !important;
+        }
+        .hand-card.hand-state-past:hover {
+            opacity: 0.96;
+            filter: saturate(0.88) brightness(1);
+        }
+        .hand-card.hand-state-past .arcade-header-red {
+            background: linear-gradient(135deg, #26382f 0%, #1a2620 100%) !important;
+            border-bottom: 2px solid rgba(38, 222, 129, 0.45) !important;
+        }
+        .hand-card.hand-state-past .hand-card-cmd {
+            color: #7bdcb5 !important;
+        }
+        .hand-card.hand-state-past .hand-phase-pill {
+            background: rgba(38, 222, 129, 0.14);
+            color: var(--runic-green);
+            border: 1px solid rgba(38, 222, 129, 0.45);
+        }
+
+        /* 4. Past Failed Hands: crimson settled border, dimmed dark-red header */
+        .hand-card.hand-state-failed {
+            opacity: 0.78;
+            filter: saturate(0.75);
+            border: 2px solid #6e2226 !important;
+            box-shadow: 0 2px 0 #3d1114, 0 4px 12px rgba(20, 5, 5, 0.45) !important;
+        }
+        .hand-card.hand-state-failed:hover {
+            opacity: 0.98;
+            filter: saturate(1);
+        }
+        .hand-card.hand-state-failed .arcade-header-red {
+            background: linear-gradient(135deg, #4d191d 0%, #2e0f12 100%) !important;
+            border-bottom: 2px solid rgba(252, 92, 101, 0.55) !important;
+        }
+        .hand-card.hand-state-failed .hand-card-cmd {
+            color: var(--runic-red) !important;
+        }
+        .hand-card.hand-state-failed .hand-phase-pill {
+            background: rgba(252, 92, 101, 0.16);
+            color: var(--runic-red);
+            border: 1px solid rgba(252, 92, 101, 0.55);
+        }
+
         /* Dynamic Braided Rainbow Yarn SVG Routing Layer */
         .yarn-router-layer {
             position: fixed;
@@ -1863,7 +1981,7 @@
                                 <span>Mouth Agent</span>
                             </div>
                             <div class="terminal-header-actions">
-                                <span id="mouth-model-badge" class="status-pill-badge badge-amber">gemini-4-argon</span>
+                                <span id="mouth-model-badge" class="status-pill-badge badge-amber">gemini-3.8-flash</span>
                                 <button class="arcade-ctrl-btn btn-expand" title="Expand to full viewport height" aria-label="Expand terminal">□</button>
                                 <button class="arcade-ctrl-btn btn-close" title="Close" aria-label="Close">×</button>
                             </div>
@@ -2629,8 +2747,32 @@
                 }
 
                 if (handsCountBadge) {
-                    handsCountBadge.textContent = `${count} GAUNTLET${count > 1 ? 'S' : ''} ONLINE`;
-                    handsCountBadge.className = 'status-pill-badge badge-green';
+                    let runningCount = 0;
+                    let plannedCount = 0;
+                    let pastCount = 0;
+                    for (const item of activeHands.values()) {
+                        const st = String(item.status || 'RUNNING').toUpperCase();
+                        if (st === 'PLANNED' || st === 'QUEUED' || st === 'PENDING') {
+                            plannedCount++;
+                        } else if (st === 'EXIT_0' || st === 'COMPLETED' || st === 'SUCCESS' || st === 'DONE' || st === 'SETTLED' || st === 'FAILED' || st === 'ERROR' || st === 'TIMED_OUT' || st === 'CANCELLED') {
+                            pastCount++;
+                        } else {
+                            runningCount++;
+                        }
+                    }
+                    if (plannedCount === 0 && pastCount === 0) {
+                        handsCountBadge.textContent = `${count} GAUNTLET${count > 1 ? 'S' : ''} ONLINE`;
+                        handsCountBadge.className = 'status-pill-badge badge-green';
+                    } else {
+                        const parts = [];
+                        if (runningCount > 0) parts.push(`${runningCount} CURRENT`);
+                        if (plannedCount > 0) parts.push(`${plannedCount} PLANNED`);
+                        if (pastCount > 0) parts.push(`${pastCount} PAST`);
+                        handsCountBadge.textContent = parts.join(' · ');
+                        handsCountBadge.className = runningCount > 0
+                            ? 'status-pill-badge badge-cyan'
+                            : (plannedCount > 0 ? 'status-pill-badge badge-amber' : 'status-pill-badge badge-green');
+                    }
                 }
                 setTimeout(updateYarnRouting, 20);
             }
@@ -2748,9 +2890,26 @@
                         clearTimeout(item.settleTimeout);
                         item.settleTimeout = null;
                     }
+                    const prevStatus = String(item.status || '').toUpperCase();
+                    const nextStatus = String(h.status || item.status || 'RUNNING').toUpperCase();
+                    if ((prevStatus === 'PLANNED' || prevStatus === 'QUEUED' || prevStatus === 'PENDING') && nextStatus === 'RUNNING') {
+                        item.started_at = h.started_at || nowSec;
+                        item.settled_at = null;
+                    }
                     if (h.last_activity_at) item.last_activity_at = h.last_activity_at;
+                    const prevBuffer = item.buffer_tail || '';
                     Object.assign(item, h);
+                    if (h.buffer_tail && h.buffer_tail !== prevBuffer && !item.paneRev) {
+                        if (h.buffer_tail.startsWith(prevBuffer)) {
+                            writeHandDelta(item, h.buffer_tail.slice(prevBuffer.length));
+                        } else if (item.xterm) {
+                            item.xterm.write('\x1b[0m\x1b[3J\x1b[H\x1b[2J' + h.buffer_tail);
+                        } else {
+                            writeHandDelta(item, h.buffer_tail);
+                        }
+                    }
                     updateCardUi(item);
+                    renderHandsState();
                     return item.el;
                 }
 
@@ -2769,9 +2928,10 @@
 
                 card.innerHTML = `
                     <div class="arcade-header-red">
-                        <div style="display: flex; align-items: center; gap: 6px;">
-                            <span class="hand-card-dot" style="width: 6px; height: 6px; background: var(--runic-cyan); border-radius: 50%; box-shadow: 0 0 6px var(--runic-cyan);"></span>
+                        <div style="display: flex; align-items: center; gap: 6px; min-width: 0;">
+                            <span class="hand-card-dot" style="width: 6px; height: 6px; background: var(--runic-cyan); border-radius: 50%; box-shadow: 0 0 6px var(--runic-cyan); flex-shrink: 0;"></span>
                             <span class="hand-card-title">${escapeHtml(paneId)}</span>
+                            <span class="hand-phase-pill">CURRENT</span>
                         </div>
                         <div class="terminal-header-actions">
                             <span class="status-pill-badge badge-amber hand-card-model" style="font-size: 8px;">${escapeHtml(handModel)}</span>
@@ -2812,10 +2972,12 @@
                     ...h,
                     started_at: startedAt,
                     last_activity_at: lastActivityAt,
+                    settled_at: h.settled_at || null,
                     el: card,
                     settleTimeout: null
                 };
                 activeHands.set(paneId, item);
+                updateCardUi(item);
                 renderHandsState();
 
                 // xterm.js is the only renderer for a Hand card; mount it now and seed it with any buffer we were handed.
@@ -2831,37 +2993,85 @@
                 return card;
             }
 
+            function classifyHandPhase(statusRaw) {
+                const st = String(statusRaw || 'RUNNING').toUpperCase();
+                if (st === 'PLANNED' || st === 'QUEUED' || st === 'PENDING') return 'planned';
+                if (st === 'EXIT_0' || st === 'COMPLETED' || st === 'SUCCESS' || st === 'DONE' || st === 'SETTLED') return 'past';
+                if (st === 'FAILED' || st === 'ERROR' || st === 'TIMED_OUT' || st === 'CANCELLED') return 'failed';
+                return 'running';
+            }
+
             function updateCardUi(item) {
                 if (!item || !item.el) return;
+                const status = String(item.status || 'RUNNING').toUpperCase();
+                const phase = classifyHandPhase(status);
+
+                item.el.classList.remove('hand-state-planned', 'hand-state-running', 'hand-state-past', 'hand-state-failed');
+                item.el.classList.add(`hand-state-${phase}`);
+                item.el.setAttribute('data-hand-phase', phase);
+
+                const phasePillEl = item.el.querySelector('.hand-phase-pill');
+                if (phasePillEl) {
+                    if (phase === 'planned') {
+                        phasePillEl.textContent = status === 'QUEUED' ? 'QUEUED' : 'PLANNED';
+                    } else if (phase === 'past') {
+                        phasePillEl.textContent = 'PAST';
+                    } else if (phase === 'failed') {
+                        phasePillEl.textContent = 'FAILED';
+                    } else {
+                        phasePillEl.textContent = 'CURRENT';
+                    }
+                }
+
                 const cmdEl = item.el.querySelector('.hand-card-cmd');
                 if (cmdEl && item.command) {
                     const pidDisplay = (item.pid !== undefined && item.pid !== null) ? ` [PID: ${item.pid}]` : '';
-                    const fullCmd = `${item.command}${pidDisplay}`;
-                    cmdEl.textContent = `> ${fullCmd}`;
+                    const rolePrefix = item.role_name ? `[${item.role_name}] ` : '';
+                    const fullCmd = `${rolePrefix}${item.command}${pidDisplay}`;
+                    if (phase === 'planned') {
+                        cmdEl.textContent = `⏳ ${fullCmd}`;
+                    } else if (phase === 'past') {
+                        cmdEl.textContent = `✓ ${fullCmd}`;
+                    } else if (phase === 'failed') {
+                        cmdEl.textContent = `✗ ${fullCmd}`;
+                    } else {
+                        cmdEl.textContent = `> ${fullCmd}`;
+                    }
                     cmdEl.title = fullCmd;
                 }
                 const badgeEl = item.el.querySelector('.status-badge');
                 const dotEl = item.el.querySelector('.hand-card-dot');
 
-                const status = item.status || 'RUNNING';
                 if (badgeEl) {
                     badgeEl.textContent = status;
-                    if (status === 'EXIT_0' || status === 'SUCCESS') {
+                    if (phase === 'past') {
                         badgeEl.className = 'status-pill-badge badge-green status-badge';
                         if (dotEl) {
                             dotEl.style.background = 'var(--runic-green)';
+                            dotEl.style.border = 'none';
                             dotEl.style.boxShadow = '0 0 6px var(--runic-green)';
                         }
-                    } else if (status === 'FAILED') {
+                    } else if (phase === 'failed') {
                         badgeEl.className = 'status-pill-badge badge-red status-badge';
                         if (dotEl) {
                             dotEl.style.background = 'var(--runic-red)';
+                            dotEl.style.border = 'none';
                             dotEl.style.boxShadow = '0 0 6px var(--runic-red)';
+                        }
+                    } else if (phase === 'planned') {
+                        badgeEl.className = status === 'QUEUED'
+                            ? 'status-pill-badge badge-purple status-badge'
+                            : 'status-pill-badge badge-amber status-badge';
+                        if (dotEl) {
+                            dotEl.style.background = 'transparent';
+                            dotEl.style.border = '1.5px dashed var(--runic-gold)';
+                            dotEl.style.boxShadow = 'none';
                         }
                     } else {
                         badgeEl.className = 'status-pill-badge badge-cyan status-badge';
                         if (dotEl) {
                             dotEl.style.background = 'var(--runic-cyan)';
+                            dotEl.style.border = 'none';
                             dotEl.style.boxShadow = '0 0 6px var(--runic-cyan)';
                         }
                     }
@@ -2870,6 +3080,7 @@
                 if (modelEl && (item.model || item.worker)) {
                     modelEl.textContent = item.model || item.worker.toUpperCase();
                 }
+                tickSignOfLife();
             }
 
             // Initial render: Hands start in standby mode until hydrated via /api/status or SSE
@@ -3257,7 +3468,9 @@
                             const status = data.status || (exitCode === 0 ? 'EXIT_0' : 'FAILED');
                             item.status = status;
                             item.exit_code = exitCode;
+                            item.settled_at = data.settled_at || (Date.now() / 1000);
                             updateCardUi(item);
+                            renderHandsState();
 
                             // Retain settled cards on WebUI for multi-agent observability until parent task resolution
                             if (item.settleTimeout) clearTimeout(item.settleTimeout);
@@ -3334,17 +3547,24 @@
                     const solBadge = item.el.querySelector('.hand-sol-badge');
                     if (!solBadge) continue;
 
-                    const started = item.started_at || now;
-                    const elapsed = Math.max(0, now - started);
-                    const elapsedStr = formatDuration(elapsed);
-
                     const status = (item.status || 'RUNNING').toUpperCase();
-                    const isSettled = status === 'EXIT_0' || status === 'FAILED' || status === 'SUCCESS' || status === 'COMPLETED';
+                    const phase = classifyHandPhase(status);
+                    const started = item.started_at || now;
 
-                    if (isSettled) {
-                        const dotColor = status === 'FAILED' ? 'var(--runic-red)' : 'var(--runic-green)';
-                        solBadge.innerHTML = `<span style="color: ${dotColor};">●</span> ⏱ ${elapsedStr} · settled`;
+                    if (phase === 'planned') {
+                        const label = status === 'QUEUED' ? 'queued · awaiting turn' : 'planned · awaiting dispatch';
+                        solBadge.innerHTML = `<span style="color: var(--runic-gold);">◌</span> ⏳ ${label}`;
+                    } else if (phase === 'past' || phase === 'failed') {
+                        const endTs = item.settled_at || item.last_activity_at || now;
+                        const settledElapsed = Math.max(0, endTs - started);
+                        const settledStr = formatDuration(settledElapsed);
+                        const dotColor = phase === 'failed' ? 'var(--runic-red)' : 'var(--runic-green)';
+                        const sym = phase === 'failed' ? '✖' : '✔';
+                        const suffix = phase === 'failed' ? 'failed' : 'past hand · settled';
+                        solBadge.innerHTML = `<span style="color: ${dotColor};">${sym}</span> ⏱ ${settledStr} · ${suffix}`;
                     } else {
+                        const elapsed = Math.max(0, now - started);
+                        const elapsedStr = formatDuration(elapsed);
                         const lastAct = item.last_activity_at || started;
                         const silenceSec = Math.max(0, Math.floor(now - lastAct));
                         const silenceStr = silenceSec <= 1 ? 'just now' : `${silenceSec}s ago`;
@@ -3578,9 +3798,37 @@
             };
 
             // Dynamic Braided Rainbow Yarn SVG Router
-            function createBraidedYarnGroup(pathD, idPrefix) {
+            function createBraidedYarnGroup(pathD, idPrefix, phase = 'running') {
+                if (phase === 'planned') {
+                    return `
+                        <g class="yarn-braid-group yarn-phase-planned" id="${idPrefix}" opacity="0.72">
+                            <!-- Soft basting shadow -->
+                            <path d="${pathD}" fill="none" stroke="rgba(20, 12, 5, 0.28)" stroke-width="4" stroke-dasharray="6 10" stroke-linecap="round"/>
+                            <!-- Basting stitch gold thread -->
+                            <path d="${pathD}" fill="none" stroke="#F3C65F" stroke-width="2.5" stroke-dasharray="6 10" stroke-linecap="round"/>
+                        </g>
+                    `;
+                }
+                if (phase === 'past') {
+                    return `
+                        <g class="yarn-braid-group yarn-phase-past" id="${idPrefix}" opacity="0.52">
+                            <path d="${pathD}" fill="none" stroke="rgba(20, 12, 5, 0.35)" stroke-width="5" stroke-linecap="round"/>
+                            <path d="${pathD}" fill="none" stroke="#1e2d24" stroke-width="3.5" stroke-linecap="round"/>
+                            <path d="${pathD}" fill="none" stroke="#26de81" stroke-width="2.2" stroke-dasharray="8 8" stroke-linecap="round"/>
+                        </g>
+                    `;
+                }
+                if (phase === 'failed') {
+                    return `
+                        <g class="yarn-braid-group yarn-phase-failed" id="${idPrefix}" opacity="0.62">
+                            <path d="${pathD}" fill="none" stroke="rgba(20, 12, 5, 0.35)" stroke-width="5" stroke-linecap="round"/>
+                            <path d="${pathD}" fill="none" stroke="#3a1619" stroke-width="3.5" stroke-linecap="round"/>
+                            <path d="${pathD}" fill="none" stroke="#fc5c65" stroke-width="2.2" stroke-dasharray="6 8" stroke-linecap="round"/>
+                        </g>
+                    `;
+                }
                 return `
-                    <g class="yarn-braid-group" id="${idPrefix}">
+                    <g class="yarn-braid-group yarn-phase-running" id="${idPrefix}">
                         <!-- Soft drop shadow -->
                         <path d="${pathD}" fill="none" stroke="rgba(20, 12, 5, 0.45)" stroke-width="7" stroke-linecap="round"/>
                         <!-- Dark underthread core -->
@@ -3664,8 +3912,10 @@
                         const y2 = hRect.top + 4;
                         const dy = Math.max(20, (y2 - mouthBottomY) * 0.5);
                         const pathD = `M ${mouthBottomX} ${mouthBottomY} C ${mouthBottomX} ${mouthBottomY + dy}, ${x2} ${y2 - dy}, ${x2} ${y2}`;
-                        svgHtml += createBraidedYarnGroup(pathD, `yarn-mouth-hand-${idx}`);
-                        svgHtml += createAnchorEyelet(x2, y2, '#F3C65F');
+                        const phase = card.getAttribute('data-hand-phase') || 'running';
+                        const eyeletColor = phase === 'past' ? '#26de81' : (phase === 'failed' ? '#fc5c65' : (phase === 'planned' ? '#F3C65F' : '#00f0ff'));
+                        svgHtml += createBraidedYarnGroup(pathD, `yarn-mouth-hand-${idx}`, phase);
+                        svgHtml += createAnchorEyelet(x2, y2, eyeletColor);
                     });
                     svgHtml += createAnchorEyelet(mouthBottomX, mouthBottomY, '#D82B67');
                 } else if (standbyCard && window.getComputedStyle(standbyCard).display !== 'none') {
