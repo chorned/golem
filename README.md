@@ -1,6 +1,7 @@
 # Golem: Autonomous Fleet Chief of Staff
 
-[![CI](https://github.com/chorned/golem/actions/workflows/ci.yml/badge.svg)](https://github.com/chorned/golem/actions)
+[![CI](https://github.com/chorned/golem/actions/workflows/ci.yml/badge.svg)](https://github.com/chorned/golem/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/badge/release-v1.1.0-brightgreen.svg)](CHANGELOG.md)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-blue.svg)](https://www.python.org/)
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Lineage](https://img.shields.io/badge/open--source-notable--projects-purple.svg)](#notable-open-source-projects)
@@ -368,6 +369,7 @@ Golem stands on the shoulders of notable open-source projects:
 - **[BlueBubbles](https://bluebubbles.app/)** — Open-source iMessage ecosystem bridge providing Apple tapback reactions, typing indicators, and message routing.
 
 ### Documentation & Resources
+- **Changelog & Releases:** [`CHANGELOG.md`](CHANGELOG.md)
 - **Operating Guidelines:** [`AGENTS.md`](AGENTS.md)
 - **Setup Guide:** [`SETUP.md`](SETUP.md)
 - **Contributing:** [`CONTRIBUTING.md`](CONTRIBUTING.md)
