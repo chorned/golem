@@ -70,10 +70,12 @@ Ask the operator for their model choices and endpoint preferences:
   - `LLM_API_KEY`: The API key for your chosen provider.
   - `LLM_BASE_URL` *(optional)*: Any OpenAI-compatible `/v1/` endpoint (e.g., OpenRouter, OpenAI, Ollama, LiteLLM, vLLM). Leave blank to use native Google Gemini.
 - **Model Assignments:**
-  - `MOUTH_MODEL`: Flagship conversational model (e.g., `gemini-3.8-flash`, `claude-sonnet-4-5`, `gpt-4o`).
-  - `EYES_MODEL` & `NOSE_MODEL`: Lightweight, cost-efficient observer models (e.g., `gemini-flash-lite-latest`, `gpt-4o-mini`).
+  - `MOUTH_MODEL`: Conversational liaison model (e.g., `gemini-4-hydrogen`, `gpt-4o`, `claude-sonnet-5-5`, or local `ollama/qwen2.5`).
+  - `MOUTH_REASONING_EFFORT` *(optional)*: Generic reasoning depth (`none | low | medium | high | xhigh`) translated per provider adapter.
+  - `EYES_MODEL` & `NOSE_MODEL`: Lightweight, cost-efficient observer models (e.g., `gemini-3.5-flash-lite`, `gpt-4o-mini`, or local small models).
   - `GOLEM_DEFAULT_HAND_WORKER`: Backstage execution worker (`agy` by default; `claude_code`, `codex`, or `opencode` supported).
-  - `HANDS_MODEL`: Execution model used by the backstage runner.
+  - `HANDS_MODEL`: Execution model used by the backstage runner (e.g., `gemini-4-neon` or `gemini-4-hydrogen-high`).
+  - `ESCALATION_MODEL` *(optional)*: Heavy coding/architecture escalation model (e.g., `gemini-4-neon`, `gemini-4-carbon`, or `claude-opus`).
 
 ### 4. Slack / BlueBubbles Credentials
 Ask the operator how they wish to communicate with Golem:

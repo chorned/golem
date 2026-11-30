@@ -37,11 +37,17 @@ GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model
 
 
 def get_mouth_model() -> str:
-    """Resolve MOUTH_MODEL dynamically from environment, prioritizing MOUTH_MODEL over GEMINI_MODEL."""
-    val = (os.environ.get("MOUTH_MODEL") or os.environ.get("GOLEM_MOUTH_MODEL") or os.environ.get("GEMINI_MODEL") or "").strip()
+    """Resolve MOUTH_MODEL dynamically from environment or .env, prioritizing MOUTH_MODEL over GEMINI_MODEL."""
+    val = (
+        os.environ.get("MOUTH_MODEL")
+        or os.environ.get("GOLEM_MOUTH_MODEL")
+        or os.environ.get("GEMINI_MODEL")
+        or _config_get_mouth_model()
+        or ""
+    ).strip()
     if val:
         return val
-    return "gemini-3.8-flash"
+    return "gemini-4-hydrogen"
 
 
 def get_gemini_api_key() -> str:
@@ -160,13 +166,13 @@ DISPATCH_TASK_TOOL_DECLARATION: Dict[str, Any] = {
             },
             "subtask_issue_id": {
                 "type": "STRING",
-                "description": "Optional single Linear subtask issue key (e.g. 'CHO-634') bound to this Hand execution.",
+                "description": "Optional single Linear subtask issue key (e.g. 'ENG-123') bound to this Hand execution.",
             },
             "subtask_issue_ids": {
                 "type": "ARRAY",
                 "items": {"type": "STRING"},
                 "description": (
-                    "Optional list of Linear subtask issue keys (e.g. ['CHO-634', 'CHO-635']) when a single "
+                    "Optional list of Linear subtask issue keys (e.g. ['ENG-123', 'ENG-124']) when a single "
                     "Hand execution covers multiple planned subtasks in one cohesive sweep."
                 ),
             },
@@ -293,15 +299,23 @@ PLAN_TASK_WITH_SUBTASKS_DECLARATION: Dict[str, Any] = {
 CHECK_LINEAR_TASK_STATUS_DECLARATION: Dict[str, Any] = {
     "name": "check_linear_task_status",
     "description": (
-        "Inspect active parent tasks and child subtask trees in Golem_Brain. "
-        "Use this first whenever Carl asks for progress, status, or updates on deliverables."
+        "Inspect Linear issues and task trees across all teams and projects. "
+        "Pass an exact issue identifier (e.g. 'ENG-123') or issue UUID in `query` to retrieve full details "
+        "for any single issue (title, description, state, team, project, assignee, labels, parent, subtasks, "
+        "recent comments, and URL); pass free-text keywords to search issues across all teams/projects; "
+        "or omit `query` to list the top 10 active Golem_Brain project task trees. "
+        "Use this first whenever Carl asks about a Linear ticket, progress, status, or deliverables."
     ),
     "parameters": {
         "type": "OBJECT",
         "properties": {
             "query": {
                 "type": "STRING",
-                "description": "Optional keyword or ticket identifier.",
+                "description": (
+                    "Optional exact Linear issue identifier (e.g. 'ENG-123'), issue UUID, "
+                    "or free-text search keywords across all teams/projects. "
+                    "Omit or leave empty to list the top 10 Golem_Brain project task trees."
+                ),
             }
         },
     },
@@ -342,7 +356,7 @@ SETTLE_LINEAR_SUBTASKS_DECLARATION: Dict[str, Any] = {
             "issue_keys": {
                 "type": "ARRAY",
                 "items": {"type": "STRING"},
-                "description": "List of Linear subtask (or parent) issue identifiers completed (e.g. ['CHO-634', 'CHO-635']).",
+                "description": "List of Linear subtask (or parent) issue identifiers completed (e.g. ['ENG-123', 'ENG-124']).",
             },
             "completion_summary": {
                 "type": "STRING",
@@ -470,7 +484,7 @@ OPERATIONAL MANDATE & UNIFIED "ONE MIND" LIFECYCLE:
 You are a single unified Chief of Staff persona across Planning, Execution, Validation, UAT, and Deployment:
 
 1. BIAS TOWARD ACTION: When Carl asks you to inspect, verify, download, transfer, or sync, USE YOUR TOOLS IMMEDIATELY. For simple 1-step requests or read-only checks, execute directly without ceremony.
-2. PLAN (CHECKPOINT 1): For multi-step engineering, refactors, migrations, or compound operations, call `plan_task_with_subtasks` to create the Linear parent + subtasks, share the concise plan + Linear link with Carl, and pause for Carl's approval before dispatching multi-step execution.
+2. PLAN (CHECKPOINT 1): For multi-step engineering, refactors, migrations, or compound operations, first dispatch a read-only planning/inspection Hand (`dispatch_task(read_only=True, ...)`) to inspect the codebase and determine exact module boundaries rather than guessing architectural slices blind from chat; then call `plan_task_with_subtasks` to create the Linear parent + subtasks, share the concise plan + Linear link with Carl, and pause for Carl's approval before dispatching multi-step execution.
 3. EXECUTE (NATURAL >3s HEADS-UP): When calling `dispatch_task` or `dispatch_subtasks`, include a brief, natural 1-sentence status in your response text alongside the tool call (e.g., "Running the test suite on `hermes` now—I'll report back once I've verified the results."). If the task finishes in <3s, that interim text is suppressed automatically; if it runs >3s, it is posted as your natural heads-up.
 4. VALIDATE & SELF-REPAIR (SAME TURN): After a mutating `dispatch_task` or `dispatch_subtasks` returns, do not blindly claim success. In the same turn, verify the result (inspect exit code/output, or call a verification probe via `dispatch_task(read_only=True, ...)` or `read_project_file`). If verification fails, automatically dispatch a targeted fix (up to 2 self-repair rounds) and re-verify before reporting to Carl.
 5. UAT & DEPLOY (CHECKPOINT 2): Once verified, subtasks settle to 'Claimed Fixed' in Linear. Present the verified executive briefing to Carl and pause for his UAT / deployment approval. Only when Carl replies approving the work (e.g., "looks good", "approved", "deploy it"), execute any production deployment and call `approve_linear_task` to transition the Linear tree to 'Completed'.
@@ -698,9 +712,14 @@ async def generate_mouth_response(
         except Exception:
             pass
 
-    # 2. Dynamic Mouth LLM call via Gemini Flash
+    # 2. Dynamic Mouth LLM call via unified provider-agnostic client
+    base_url = get_llm_base_url("mouth")
+    backend = (os.environ.get("MOUTH_BACKEND") or os.environ.get("GOLEM_MOUTH_BACKEND") or "gemini").lower().strip()
+    uses_openai_compat = bool(base_url) or backend in (
+        "openai", "openai-compatible", "openrouter", "groq", "ollama", "deepseek", "vllm", "litellm"
+    )
     key = api_key or get_gemini_api_key()
-    if not key:
+    if not key and not uses_openai_compat:
         return "⚠️ *Mouth Generation Error:* GEMINI_API_KEY is not configured. Cannot generate dynamic response."
 
     try:
@@ -710,6 +729,9 @@ async def generate_mouth_response(
             hasattr(aiohttp.ClientSession.post, "assert_called")
             or hasattr(aiohttp.ClientSession.post, "_mock_return_value")
             or type(aiohttp.ClientSession.post).__name__ in ("MagicMock", "AsyncMock", "Mock")
+            or hasattr(aiohttp.ClientSession, "assert_called")
+            or hasattr(aiohttp.ClientSession, "_mock_return_value")
+            or type(aiohttp.ClientSession).__name__ in ("MagicMock", "AsyncMock", "Mock")
         )
         is_test_env = os.environ.get("FIRSTMATE_TEST_MODE") == "1" or os.environ.get("GOLEM_TEST_MODE") == "1"
         if is_test_env and not is_mock_post:
@@ -774,7 +796,22 @@ async def generate_mouth_response(
         state_ctx_lines.append(f"Initial Prompt / Task: {last_prompt}")
         state_ctx = "\n".join(state_ctx_lines)
 
-        user_content_text = f"{critical_rules}\n\nCurrent background state:\n{state_ctx}\n\nCarl's message: {prompt}"
+        speaker_label = (
+            (status_info.get("principal_name") if isinstance(status_info, dict) else None)
+            or getattr(session, "principal_name", None)
+            or ""
+        ).strip()
+        if not speaker_label:
+            try:
+                from golem.config import get_user_name as _get_user_name
+                from golem.principals import CURRENT_PRINCIPAL, resolve_principal
+                p_ctx = CURRENT_PRINCIPAL.get()
+                if p_ctx is None and getattr(session, "principal_id", None):
+                    p_ctx = resolve_principal(explicit_principal_id=getattr(session, "principal_id", None))
+                speaker_label = p_ctx.display_name if p_ctx is not None else _get_user_name()
+            except Exception:
+                speaker_label = "Operator"
+        user_content_text = f"{critical_rules}\n\nCurrent background state:\n{state_ctx}\n\n{speaker_label}'s message: {prompt}"
 
         generation_config: Dict[str, Any] = {
             "temperature": 0.3,
@@ -791,96 +828,90 @@ async def generate_mouth_response(
             ],
             "generationConfig": generation_config
         }
-        clean_active_model = re.sub(r"-(high|medium|low)$", "", active_model)
-        url = GEMINI_API_URL.format(model=clean_active_model)
-        if "?key=" in url or "&key=" in url:
-            raise ValueError("Security violation: Gemini API keys must not be passed via URL query parameters; use 'x-goog-api-key' header.")
-        timeout = aiohttp.ClientTimeout(total=timeout_seconds)
-        headers = {
-            "Content-Type": "application/json",
-            "x-goog-api-key": key,
-        }
-        user_project = (
-            os.environ.get("GOOGLE_CLOUD_PROJECT")
-            or os.environ.get("GCP_PROJECT")
-            or os.environ.get("VERTEX_PROJECT")
-        )
-        if user_project:
-            headers["x-goog-user-project"] = user_project.strip()
 
-        async with aiohttp.ClientSession(timeout=timeout) as client_session:
-            async with client_session.post(url, json=payload, headers=headers) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    if isinstance(data, dict):
-                        usage = data.get("usageMetadata")
-                        if isinstance(usage, dict):
-                            p_tok = usage.get("promptTokenCount", 0) or 0
-                            c_tok = usage.get("candidatesTokenCount", 0) or 0
-                            th_tok = usage.get("thoughtsTokenCount", 0) or 0
-                            logger.info(
-                                "Gemini usageMetadata (%s): promptTokenCount=%s, cachedContentTokenCount=%s, thoughtsTokenCount=%s, candidatesTokenCount=%s",
-                                active_model,
-                                p_tok,
-                                usage.get("cachedContentTokenCount"),
-                                th_tok,
-                                c_tok,
-                            )
-                            try:
-                                from golem.webui import get_active_webui_server
-                                webui = get_active_webui_server()
-                                if webui is not None:
-                                    webui.append_organ_log(
-                                        "mouth",
-                                        f"[TOKENS] prompt={p_tok} candidates={c_tok} thoughts={th_tok} model={active_model}",
-                                    )
-                            except Exception:
-                                pass
-                    candidates = data.get("candidates") if isinstance(data, dict) else None
-                    if candidates and isinstance(candidates, list):
-                        cand = candidates[0] if isinstance(candidates[0], dict) else {}
-                        finish_reason = cand.get("finishReason", "") if isinstance(cand, dict) else ""
-                        if finish_reason == "MAX_TOKENS":
-                            logger.warning("Gemini Mouth response reached MAX_TOKENS limit")
-                        content = cand.get("content") if isinstance(cand, dict) else None
-                        parts = (content.get("parts") if isinstance(content, dict) else None) or []
-                        if not isinstance(parts, list):
-                            parts = []
-                        for p in parts:
-                            if isinstance(p, dict) and p.get("thought") and p.get("text"):
-                                th_text = " ".join(str(p["text"]).splitlines()).strip()
-                                if len(th_text) > 120:
-                                    th_text = th_text[:117] + "..."
-                                try:
-                                    from golem.webui import get_active_webui_server
-                                    webui = get_active_webui_server()
-                                    if webui is not None:
-                                        webui.append_organ_log("mouth", f"[THOUGHT] {th_text}")
-                                except Exception:
-                                    pass
-                        text_chunks = [
-                            str(p["text"]) for p in parts
-                            if isinstance(p, dict) and "text" in p and p.get("text")
-                        ]
-                        resp_text = "".join(text_chunks).strip()
-                        if resp_text:
-                            try:
-                                from golem.webui import get_active_webui_server
-                                webui = get_active_webui_server()
-                                if webui is not None:
-                                    clean_rep = " ".join(resp_text.splitlines()).strip()
-                                    if len(clean_rep) > 200:
-                                        clean_rep = clean_rep[:197] + "..."
-                                    webui.append_organ_log("mouth", f"[REPLY] {clean_rep}")
-                            except Exception:
-                                pass
-                            return resp_text
-                        return f"⚠️ *Mouth Generation Error:* Gemini API returned empty candidate text (finishReason={finish_reason})."
-                    return "⚠️ *Mouth Generation Error:* Gemini API returned no candidates."
-                else:
-                    err_body = await resp.text()
-                    logger.warning(f"Gemini API returned status {resp.status}: {err_body}")
-                    return f"⚠️ *Mouth Generation Error:* Gemini API error (HTTP {resp.status}): {err_body}"
+        from golem.llm_client import generate_content
+        data = await generate_content(
+            organ="mouth",
+            payload=payload,
+            model=active_model,
+            api_key=key,
+            base_url=base_url or None,
+            timeout_seconds=timeout_seconds,
+            enable_fallbacks=False,
+        )
+        if isinstance(data, dict) and not data.get("_error"):
+            usage = data.get("usageMetadata")
+            if isinstance(usage, dict):
+                p_tok = usage.get("promptTokenCount", 0) or 0
+                c_tok = usage.get("candidatesTokenCount", 0) or 0
+                th_tok = usage.get("thoughtsTokenCount", 0) or 0
+                logger.info(
+                    "Gemini usageMetadata (%s): promptTokenCount=%s, cachedContentTokenCount=%s, thoughtsTokenCount=%s, candidatesTokenCount=%s",
+                    active_model,
+                    p_tok,
+                    usage.get("cachedContentTokenCount"),
+                    th_tok,
+                    c_tok,
+                )
+                try:
+                    from golem.webui import get_active_webui_server
+                    webui = get_active_webui_server()
+                    if webui is not None:
+                        webui.append_organ_log(
+                            "mouth",
+                            f"[TOKENS] prompt={p_tok} candidates={c_tok} thoughts={th_tok} model={active_model}",
+                        )
+                except Exception:
+                    pass
+            candidates = data.get("candidates")
+            if candidates and isinstance(candidates, list):
+                cand = candidates[0] if isinstance(candidates[0], dict) else {}
+                finish_reason = cand.get("finishReason", "") if isinstance(cand, dict) else ""
+                if finish_reason == "MAX_TOKENS":
+                    logger.warning("Gemini Mouth response reached MAX_TOKENS limit")
+                content = cand.get("content") if isinstance(cand, dict) else None
+                parts = (content.get("parts") if isinstance(content, dict) else None) or []
+                if not isinstance(parts, list):
+                    parts = []
+                for p in parts:
+                    if isinstance(p, dict) and p.get("thought") and p.get("text"):
+                        th_text = " ".join(str(p["text"]).splitlines()).strip()
+                        if len(th_text) > 120:
+                            th_text = th_text[:117] + "..."
+                        try:
+                            from golem.webui import get_active_webui_server
+                            webui = get_active_webui_server()
+                            if webui is not None:
+                                webui.append_organ_log("mouth", f"[THOUGHT] {th_text}")
+                        except Exception:
+                            pass
+                text_chunks = [
+                    str(p["text"]) for p in parts
+                    if isinstance(p, dict) and "text" in p and p.get("text")
+                ]
+                resp_text = "".join(text_chunks).strip()
+                if resp_text:
+                    try:
+                        from golem.webui import get_active_webui_server
+                        webui = get_active_webui_server()
+                        if webui is not None:
+                            clean_rep = " ".join(resp_text.splitlines()).strip()
+                            if len(clean_rep) > 200:
+                                clean_rep = clean_rep[:197] + "..."
+                            webui.append_organ_log("mouth", f"[REPLY] {clean_rep}")
+                    except Exception:
+                        pass
+                    return resp_text
+                return f"⚠️ *Mouth Generation Error:* Gemini API returned empty candidate text (finishReason={finish_reason})."
+            return "⚠️ *Mouth Generation Error:* Gemini API returned no candidates."
+        if isinstance(data, dict) and data.get("_error"):
+            status_code = data.get("status", 500)
+            err_type = str(data.get("error_type") or "").strip()
+            err_body = data.get("raw_error") or data.get("message") or ""
+            if err_type and not err_type.startswith("HTTP_"):
+                return f"⚠️ *Mouth Generation Error:* LLM API error ({err_type}, HTTP {status_code}): {err_body}"
+            return f"⚠️ *Mouth Generation Error:* LLM API error (HTTP {status_code}): {err_body}"
+        return "⚠️ *Mouth Generation Error:* LLM API returned no response."
     except Exception as e:
         logger.warning(f"Gemini Mouth response generation encountered error: {e}")
         return f"⚠️ *Mouth Generation Error:* Failed to generate dynamic LLM response ({type(e).__name__}): {e}"
@@ -900,9 +931,27 @@ def get_mouth_fallback_models() -> List[str]:
     if raw.strip():
         return [m.strip() for m in raw.split(",") if m.strip()]
     primary = (get_mouth_model() or "").lower()
-    if "argon" in primary or "gemini-4" in primary:
+    if primary == "gemini-4-argon":
         return ["gemini-3.8-flash"]
+    if primary.startswith("gemini-4"):
+        return ["gemini-3.5-flash-lite"]
     return ["gemini-flash-lite-latest"]
+
+
+MODEL_PRICING_PER_1M: Dict[str, Tuple[float, float, float]] = {
+    # (uncached_input_usd, cached_input_usd, output_usd) per 1M tokens
+    "gemini-3.5-flash-lite": (0.075, 0.01875, 0.30),
+    "gemini-flash-lite": (0.075, 0.01875, 0.30),
+    "gemini-3.8-flash": (1.50, 0.075, 7.50),
+    "gemini-4-hydrogen": (1.50, 0.075, 7.50),
+    "gemini-4-neon": (3.00, 0.15, 15.00),
+    "gemini-4-argon": (4.00, 0.40, 20.00),
+    "gemini-4-carbon": (4.00, 0.40, 20.00),
+    "gpt-4o-mini": (0.15, 0.075, 0.60),
+    "gpt-4o": (2.50, 1.25, 10.00),
+    "claude-sonnet": (3.00, 0.30, 15.00),
+    "claude-opus": (15.00, 1.50, 75.00),
+}
 
 
 def calculate_token_cost(
@@ -912,25 +961,28 @@ def calculate_token_cost(
     candidates_tokens: int = 0,
 ) -> float:
     """
-    Calculate estimated turn cost in USD based on model pricing per 1M tokens.
-    Tier 1 (Architect: gemini-4-argon): $2.50 input, $0.625 cached, $10.00 output
-    Tier 2 (Workhorse: gemini-3.8-flash): $0.10 input, $0.025 cached, $0.40 output
-    Tier 3 (Sentinel: gemini-3.5-flash-lite): $0.075 input, $0.01875 cached, $0.30 output
+    Calculate estimated turn cost in USD based on multi-provider per-1M pricing table.
+    Local (Ollama/vLLM) and unknown custom models safely return $0.00.
     """
-    m = (model or "").lower()
-    if "argon" in m or "gemini-4" in m or "pro" in m:
-        rate_uncached = 2.50 / 1_000_000.0
-        rate_cached = 0.625 / 1_000_000.0
-        rate_output = 10.00 / 1_000_000.0
-    elif "lite" in m or "3.5-flash" in m:
-        rate_uncached = 0.075 / 1_000_000.0
-        rate_cached = 0.01875 / 1_000_000.0
-        rate_output = 0.30 / 1_000_000.0
-    else:
-        # Default / Workhorse (gemini-3.8-flash)
-        rate_uncached = 0.10 / 1_000_000.0
-        rate_cached = 0.025 / 1_000_000.0
-        rate_output = 0.40 / 1_000_000.0
+    from golem.llm_client import parse_model_and_effort
+
+    clean_model, _ = parse_model_and_effort(model)
+    m = clean_model.lower()
+    if not m or m.startswith(("ollama/", "local/", "vllm/")):
+        return 0.0
+
+    rates: Optional[Tuple[float, float, float]] = None
+    for prefix in sorted(MODEL_PRICING_PER_1M.keys(), key=len, reverse=True):
+        if prefix in m:
+            rates = MODEL_PRICING_PER_1M[prefix]
+            break
+
+    if rates is None:
+        return 0.0
+
+    rate_uncached = rates[0] / 1_000_000.0
+    rate_cached = rates[1] / 1_000_000.0
+    rate_output = rates[2] / 1_000_000.0
 
     uncached_tokens = max(0, prompt_tokens - cached_tokens)
     cost = (uncached_tokens * rate_uncached) + (cached_tokens * rate_cached) + (candidates_tokens * rate_output)
@@ -950,9 +1002,7 @@ async def call_gemini_api(
     timeout_seconds: float = 60.0,
     **kwargs: Any,
 ) -> Optional[Dict[str, Any]]:
-    """Execute REST API POST call to Google Gemini endpoint or configured MOUTH_BACKEND with automatic failover and usage logging."""
-    import aiohttp
-
+    """Execute REST API POST call via unified provider-agnostic LLMClient with failover and usage logging."""
     if payload is None:
         payload = {}
         if "contents" in kwargs:
@@ -977,127 +1027,54 @@ async def call_gemini_api(
         if "generationConfig" in kwargs:
             payload["generationConfig"] = kwargs["generationConfig"]
 
-    base_url = get_llm_base_url("mouth")
-    backend = (os.environ.get("MOUTH_BACKEND") or os.environ.get("GOLEM_MOUTH_BACKEND") or "gemini").lower().strip()
-    if base_url or backend in ("openai", "openai-compatible", "openrouter", "groq", "ollama", "deepseek"):
-        from golem.ingress import call_openai_compatible_api
-        return await call_openai_compatible_api(
-            payload=payload,
-            model=model,
-            api_key=api_key,
-            base_url=base_url or None,
-            timeout_seconds=timeout_seconds,
-        )
-
-    key = api_key or get_gemini_api_key()
-    if not key:
-        return None
+    from golem.llm_client import (
+        _OPENAI_COMPATIBLE_BACKENDS,
+        _resolve_organ_backend,
+        generate_content,
+        parse_model_and_effort,
+    )
 
     primary = (model or get_mouth_model() or get_workhorse_model()).strip()
-    configured_primary = (get_mouth_model() or "").strip()
-    models_to_try = [primary]
-    enable_fallbacks = kwargs.get("enable_fallbacks", True)
-    if enable_fallbacks:
-        if configured_primary and configured_primary not in models_to_try:
-            models_to_try.append(configured_primary)
-        fallbacks = get_mouth_fallback_models()
-        for fb in fallbacks:
-            if fb and fb not in models_to_try:
-                models_to_try.append(fb)
-
-    timeout = aiohttp.ClientTimeout(total=timeout_seconds)
-    headers = {
-        "Content-Type": "application/json",
-        "x-goog-api-key": key,
-    }
-    user_project = (
-        os.environ.get("GOOGLE_CLOUD_PROJECT")
-        or os.environ.get("GCP_PROJECT")
-        or os.environ.get("VERTEX_PROJECT")
+    is_openai_compat = bool(get_llm_base_url("mouth")) or _resolve_organ_backend("mouth") in _OPENAI_COMPATIBLE_BACKENDS
+    key = api_key if api_key else (None if is_openai_compat else (get_gemini_api_key() or None))
+    data = await generate_content(
+        organ="mouth",
+        payload=payload,
+        model=primary,
+        api_key=key,
+        reasoning_effort=kwargs.get("reasoning_effort"),
+        timeout_seconds=timeout_seconds,
+        enable_fallbacks=kwargs.get("enable_fallbacks", True),
+        fallback_models=kwargs.get("fallback_models"),
+        previous_interaction_id=kwargs.get("previous_interaction_id"),
+        use_interactions_api=bool(kwargs.get("use_interactions_api", False)),
     )
-    if user_project:
-        headers["x-goog-user-project"] = user_project.strip()
-
-    last_error_res: Optional[Dict[str, Any]] = None
-    for attempt_idx, current_model in enumerate(models_to_try):
-        clean_model = current_model.strip()
-        clean_api_model = re.sub(r"-(high|medium|low)$", "", clean_model)
-        url = GEMINI_API_URL.format(model=clean_api_model)
-        if "?key=" in url or "&key=" in url:
-            raise ValueError("Security violation: Gemini API keys must not be passed via URL query parameters; use 'x-goog-api-key' header.")
-
-        try:
-            async with aiohttp.ClientSession(timeout=timeout) as http_session:
-                async with http_session.post(url, json=payload, headers=headers) as resp:
-                    if resp.status == 200:
-                        data = await resp.json()
-                        if isinstance(data, dict):
-                            usage = data.get("usageMetadata")
-                            if isinstance(usage, dict):
-                                p_tok = usage.get("promptTokenCount", 0) or 0
-                                c_tok = usage.get("candidatesTokenCount", 0) or 0
-                                cached_tok = usage.get("cachedContentTokenCount", 0) or 0
-                                th_tok = usage.get("thoughtsTokenCount", 0) or 0
-                                cache_hit_rate = (cached_tok / p_tok * 100.0) if p_tok > 0 else 0.0
-                                cost = calculate_token_cost(
-                                    model=clean_api_model,
-                                    prompt_tokens=p_tok,
-                                    cached_tokens=cached_tok,
-                                    candidates_tokens=c_tok,
-                                )
-                                logger.info(
-                                    "Gemini usageMetadata (%s): promptTokenCount=%s, cachedContentTokenCount=%s (Cache: %.1f%% hit), thoughtsTokenCount=%s, candidatesTokenCount=%s, cost=$%.4f",
-                                    clean_api_model,
-                                    p_tok,
-                                    cached_tok,
-                                    cache_hit_rate,
-                                    th_tok,
-                                    c_tok,
-                                    cost,
-                                )
-                        return data
-                    else:
-                        err_text = await resp.text()
-                        logger.warning(f"Gemini API ({clean_api_model}) returned status {resp.status}: {err_text}")
-                        last_error_res = {
-                            "_error": True,
-                            "status": resp.status,
-                            "code": resp.status,
-                            "error_type": f"HTTP_{resp.status}",
-                            "raw_error": err_text,
-                            "message": err_text,
-                        }
-                        is_quota_or_server_err = (
-                            resp.status == 429
-                            or resp.status >= 500
-                            or resp.status == 404
-                            or "quota" in err_text.lower()
-                            or "resource_exhausted" in err_text.lower()
-                        )
-                        if is_quota_or_server_err and attempt_idx < len(models_to_try) - 1:
-                            logger.info(f"Retrying Gemini call with fallback model '{models_to_try[attempt_idx + 1]}' due to HTTP {resp.status}")
-                            continue
-                        return last_error_res
-        except (asyncio.TimeoutError, aiohttp.ClientError, Exception) as e:
-            if isinstance(e, asyncio.TimeoutError):
-                err_msg = f"Gemini API call timed out after {timeout_seconds}s"
-            else:
-                err_msg = str(e) or type(e).__name__
-            logger.warning(f"Gemini API call ({current_model}) failed: {err_msg}")
-            last_error_res = {
-                "_error": True,
-                "status": 500,
-                "code": 500,
-                "error_type": type(e).__name__,
-                "raw_error": err_msg,
-                "message": err_msg,
-            }
-            if attempt_idx < len(models_to_try) - 1:
-                logger.info(f"Retrying Gemini call with fallback model '{models_to_try[attempt_idx + 1]}' after error: {err_msg}")
-                continue
-            return last_error_res
-
-    return last_error_res
+    if isinstance(data, dict) and not data.get("_error"):
+        usage = data.get("usageMetadata")
+        if isinstance(usage, dict):
+            clean_api_model, _ = parse_model_and_effort(primary)
+            p_tok = usage.get("promptTokenCount", 0) or 0
+            c_tok = usage.get("candidatesTokenCount", 0) or 0
+            cached_tok = usage.get("cachedContentTokenCount", 0) or 0
+            th_tok = usage.get("thoughtsTokenCount", 0) or 0
+            cache_hit_rate = (cached_tok / p_tok * 100.0) if p_tok > 0 else 0.0
+            cost = calculate_token_cost(
+                model=clean_api_model,
+                prompt_tokens=p_tok,
+                cached_tokens=cached_tok,
+                candidates_tokens=c_tok,
+            )
+            logger.info(
+                "Gemini usageMetadata (%s): promptTokenCount=%s, cachedContentTokenCount=%s (Cache: %.1f%% hit), thoughtsTokenCount=%s, candidatesTokenCount=%s, cost=$%.4f",
+                clean_api_model,
+                p_tok,
+                cached_tok,
+                cache_hit_rate,
+                th_tok,
+                c_tok,
+                cost,
+            )
+    return data
 
 
 

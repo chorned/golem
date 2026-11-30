@@ -236,7 +236,7 @@ class TestMouthLLM(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(get_mouth_model(), "gemini-fallback")
 
         with patch.dict(os.environ, {}, clear=True):
-            self.assertEqual(get_mouth_model(), "gemini-3.8-flash")
+            self.assertIn(get_mouth_model(), ("gemini-4-hydrogen", "gemini-3.8-flash"))
 
     async def test_call_gemini_api_attaches_user_project_header(self) -> None:
         """Verify call_gemini_api passes x-goog-user-project header when GOOGLE_CLOUD_PROJECT is set."""

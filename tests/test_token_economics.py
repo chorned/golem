@@ -41,34 +41,44 @@ class TestTokenEconomics(unittest.TestCase):
     """Pillar 4: Token Economics & Turn Cost Telemetry."""
 
     def test_calculate_token_cost_architect(self):
-        """Verify cost calculation for Tier 1 Architect (gemini-4-argon)."""
-        # 10,000 prompt tokens (8,000 cached, 2,000 uncached), 500 output tokens
-        # uncached: 2000 * 2.50 / 1M = 0.005
-        # cached: 8000 * 0.625 / 1M = 0.005
-        # output: 500 * 10.00 / 1M = 0.005
-        # total = 0.015
-        cost = calculate_token_cost(
+        """Verify cost calculation for Tier 3 Escalation (gemini-4-neon & gemini-4-argon)."""
+        # gemini-4-neon: $3.00 input, $0.15 cached, $15.00 output
+        # uncached: 2000 * 3.00 / 1M = 0.006
+        # cached: 8000 * 0.15 / 1M = 0.0012
+        # output: 500 * 15.00 / 1M = 0.0075
+        # total = 0.0147
+        neon_cost = calculate_token_cost(
+            model="gemini-4-neon",
+            prompt_tokens=10000,
+            cached_tokens=8000,
+            candidates_tokens=500,
+        )
+        self.assertAlmostEqual(neon_cost, 0.0147, places=5)
+
+        # gemini-4-argon post-Dec 1: $4.00 input, $0.40 cached, $20.00 output
+        argon_cost = calculate_token_cost(
             model="gemini-4-argon",
             prompt_tokens=10000,
             cached_tokens=8000,
             candidates_tokens=500,
         )
-        self.assertAlmostEqual(cost, 0.015, places=4)
+        self.assertAlmostEqual(argon_cost, 0.0212, places=5)
 
     def test_calculate_token_cost_workhorse(self):
-        """Verify cost calculation for Tier 2 Workhorse (gemini-3.8-flash)."""
-        # 10,000 prompt tokens (8,000 cached, 2,000 uncached), 1,000 output tokens
-        # uncached: 2000 * 0.10 / 1M = 0.0002
-        # cached: 8000 * 0.025 / 1M = 0.0002
-        # output: 1000 * 0.40 / 1M = 0.0004
-        # total = 0.0008
+        """Verify cost calculation for Tier 2 Workhorse (gemini-4-hydrogen)."""
+        # gemini-4-hydrogen: $1.50 input, $0.075 cached, $7.50 output
+        # uncached: 2000 * 1.50 / 1M = 0.003
+        # cached: 8000 * 0.075 / 1M = 0.0006
+        # output: 1000 * 7.50 / 1M = 0.0075
+        # total = 0.0111
         cost = calculate_token_cost(
-            model="gemini-3.8-flash",
+            model="gemini-4-hydrogen",
             prompt_tokens=10000,
             cached_tokens=8000,
             candidates_tokens=1000,
         )
-        self.assertAlmostEqual(cost, 0.0008, places=4)
+        self.assertAlmostEqual(cost, 0.0111, places=5)
+        self.assertEqual(calculate_token_cost(model="ollama/qwen2.5", prompt_tokens=10000, candidates_tokens=1000), 0.0)
 
     def test_calculate_token_cost_sentinel(self):
         """Verify cost calculation for Tier 3 Sentinel (gemini-3.5-flash-lite)."""
@@ -187,8 +197,8 @@ class TestModelAffinityAndRouting(unittest.IsolatedAsyncioTestCase):
 
     def test_tier_model_resolution(self):
         """Verify Tier 1, Tier 2, Tier 3 resolution defaults and overrides."""
-        self.assertIn(get_architect_model(), ("gemini-3.8-flash", "gemini-3.8-flash-high"))
-        self.assertEqual(get_workhorse_model(), "gemini-3.8-flash")
+        self.assertIn(get_architect_model(), ("gemini-4-neon", "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.8-flash-high"))
+        self.assertIn(get_workhorse_model(), ("gemini-4-hydrogen", "gemini-3.8-flash"))
         self.assertEqual(get_sentinel_model(), "gemini-3.5-flash-lite")
 
         with patch.dict(os.environ, {"GOLEM_MODEL_ARCHITECT": "custom-architect-model"}):
@@ -315,12 +325,10 @@ class TestModelAffinityAndRouting(unittest.IsolatedAsyncioTestCase):
                 is_imessage=False,
             )
 
-        # First attempt on gemini-3.8-flash (fails)
-        self.assertEqual(called_models[0], "gemini-3.8-flash")
-        # Strike 1 retry on gemini-3.8-flash (fails)
-        self.assertEqual(called_models[1], "gemini-3.8-flash")
-        # Strike 2 retries on gemini-3.8-flash without escalating to gemini-4-argon (succeeds)
-        self.assertEqual(called_models[2], "gemini-3.8-flash")
+        expected_model = route_mouth_turn_model("Check the status of our fleet")
+        self.assertEqual(called_models[0], expected_model)
+        self.assertEqual(called_models[1], expected_model)
+        self.assertEqual(called_models[2], expected_model)
 
 
 class TestToolOutputCompaction(unittest.TestCase):
@@ -403,6 +411,111 @@ class TestToolOutputCompaction(unittest.TestCase):
         self.assertEqual(compacted["parent"]["url"], "https://linear.app/issue/ENG-101")
         self.assertEqual(len(compacted["subtasks"]), 1)
         self.assertEqual(compacted["subtasks"][0]["identifier"], "ENG-102")
+
+    def test_compact_check_linear_task_status_preserves_and_bounds_issue(self):
+        """Verify check_linear_task_status preserves full issue fields while bounding large descriptions and comments."""
+        huge_desc = "D" * 10000
+        many_comments = [
+            {
+                "id": f"cm-{i}",
+                "author": f"User {i}",
+                "createdAt": f"2026-11-{i + 1:02d}T00:00:00Z",
+                "body": f"Comment {i}: " + ("X" * 1500),
+            }
+            for i in range(15)
+        ]
+        raw_issue_result = {
+            "status": "SUCCESS",
+            "mode": "issue",
+            "query": "ENG-520",
+            "runtime_telemetry": {"heavy": "diagnostics"},
+            "issue": {
+                "ok": True,
+                "id": "uuid-520",
+                "identifier": "ENG-520",
+                "title": "Detailed single issue",
+                "description": huge_desc,
+                "url": "https://linear.app/eng/issue/ENG-520",
+                "priority": 2,
+                "createdAt": "2026-11-01T00:00:00Z",
+                "updatedAt": "2026-11-26T00:00:00Z",
+                "state": {"id": "st-internal", "name": "In Progress", "type": "started"},
+                "team": {"key": "ENG", "name": "Engineering"},
+                "project": {"id": "p-1", "name": "Platform"},
+                "assignee": {"name": "Hermes", "email": "hermes.horned@gmail.com"},
+                "labels": [f"lbl-{i}" for i in range(25)],
+                "parent": {"id": "p-0", "identifier": "ENG-500", "title": "Parent Epic", "extra": "drop"},
+                "subtasks": [
+                    {
+                        "id": f"st-{i}",
+                        "identifier": f"ENG-{600 + i}",
+                        "title": f"Subtask {i}",
+                        "state": {"name": "Todo", "type": "unstarted"},
+                        "url": f"https://linear.app/eng/issue/ENG-{600 + i}",
+                    }
+                    for i in range(35)
+                ],
+                "comments": many_comments,
+            },
+        }
+        compacted = compact_tool_output("check_linear_task_status", raw_issue_result)
+        self.assertEqual(compacted["status"], "SUCCESS")
+        self.assertEqual(compacted["mode"], "issue")
+        self.assertEqual(compacted["query"], "ENG-520")
+        self.assertNotIn("runtime_telemetry", compacted)
+        self.assertIn("issue", compacted)
+
+        iss = compacted["issue"]
+        self.assertEqual(iss["identifier"], "ENG-520")
+        self.assertEqual(iss["title"], "Detailed single issue")
+        self.assertEqual(iss["state"], {"name": "In Progress", "type": "started"})
+        self.assertEqual(iss["url"], "https://linear.app/eng/issue/ENG-520")
+        self.assertEqual(iss["team"], {"key": "ENG", "name": "Engineering"})
+        self.assertEqual(iss["project"], {"id": "p-1", "name": "Platform"})
+        self.assertEqual(iss["assignee"], {"name": "Hermes", "email": "hermes.horned@gmail.com"})
+        self.assertEqual(iss["parent"], {"id": "p-0", "identifier": "ENG-500", "title": "Parent Epic"})
+
+        # Bounded sizes
+        self.assertLess(len(iss["description"]), 4100)
+        self.assertIn("[description truncated", iss["description"])
+        self.assertEqual(len(iss["labels"]), 20)
+        self.assertEqual(len(iss["subtasks"]), 30)
+        self.assertEqual(iss["subtasks"][0]["state"], "Todo")
+        self.assertEqual(len(iss["comments"]), 10)
+        self.assertEqual(iss["comments"][0]["author"], "User 5")
+        self.assertLess(len(iss["comments"][0]["body"]), 850)
+        self.assertIn("[comment truncated]", iss["comments"][0]["body"])
+
+    def test_compact_check_linear_task_status_search_results_bounded(self):
+        """Verify search mode tasks keep summary metadata and truncate long descriptions."""
+        raw_search = {
+            "status": "SUCCESS",
+            "mode": "search",
+            "query": "podcast",
+            "tasks": [
+                {
+                    "identifier": "ENG-88",
+                    "title": "Podcast issue",
+                    "state": "In Progress",
+                    "url": "https://linear.app/eng/issue/ENG-88",
+                    "project": "Media",
+                    "team": "ENG",
+                    "assignee": "Hermes",
+                    "labels": ["audio"],
+                    "description": "A" * 600,
+                }
+            ],
+        }
+        compacted = compact_tool_output("check_linear_task_status", raw_search)
+        self.assertEqual(compacted["mode"], "search")
+        self.assertEqual(len(compacted["tasks"]), 1)
+        task = compacted["tasks"][0]
+        self.assertEqual(task["identifier"], "ENG-88")
+        self.assertEqual(task["project"], "Media")
+        self.assertEqual(task["team"], "ENG")
+        self.assertEqual(task["labels"], ["audio"])
+        self.assertLessEqual(len(task["description"]), 303)
+        self.assertTrue(task["description"].endswith("..."))
 
 
 class TestTimeoutAndErrorFormatting(unittest.IsolatedAsyncioTestCase):

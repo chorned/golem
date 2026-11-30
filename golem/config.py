@@ -276,27 +276,69 @@ def get_engine_fallback_models(engine: Optional[str] = None) -> list[str]:
 
 def get_architect_model() -> str:
     """
-    Resolve Tier 1 Architect / Liaison model (default: gemini-3.8-flash).
+    Resolve Tier 3 Architect / Escalation model from environment or .env.
     Resolves from GOLEM_MODEL_ARCHITECT, GOLEM_ARCHITECT_MODEL, or ARCHITECT_MODEL.
-    Strictly filters out gemini-4-argon to prevent cost escalations.
+    Falls back to get_mouth_model() or 'gemini-4-hydrogen' when unset.
     """
     candidates = ["GOLEM_MODEL_ARCHITECT", "GOLEM_ARCHITECT_MODEL", "ARCHITECT_MODEL"]
     for var in candidates:
         val = (os.environ.get(var) or "").strip()
-        if val and val != "gemini-4-argon":
+        if val:
             return val
     file_env = _get_file_env()
     for var in candidates:
         val = (file_env.get(var) or "").strip()
-        if val and val != "gemini-4-argon":
+        if val:
             return val
-    return get_mouth_model() or "gemini-3.8-flash"
+    return get_mouth_model() or "gemini-4-hydrogen"
+
+
+def get_escalation_model() -> str:
+    """
+    Resolve Tier 3 escalation model from GOLEM_ESCALATION_MODEL, ESCALATION_MODEL,
+    or fall back to get_architect_model().
+    """
+    candidates = ["GOLEM_ESCALATION_MODEL", "ESCALATION_MODEL"]
+    for var in candidates:
+        val = (os.environ.get(var) or "").strip()
+        if val:
+            return val
+    file_env = _get_file_env()
+    for var in candidates:
+        val = (file_env.get(var) or "").strip()
+        if val:
+            return val
+    return get_architect_model()
+
+
+def get_reasoning_effort(organ: str = "mouth") -> str:
+    """
+    Resolve generic reasoning effort level ('none'|'low'|'medium'|'high'|'xhigh')
+    for a given organ ('mouth', 'eyes', 'nose', 'hands') from env or .env.
+    Returns '' when unset.
+    """
+    org_upper = (organ or "mouth").strip().upper()
+    candidates = [
+        f"GOLEM_{org_upper}_REASONING_EFFORT",
+        f"{org_upper}_REASONING_EFFORT",
+    ]
+    for var in candidates:
+        val = (os.environ.get(var) or "").strip().lower()
+        if val:
+            return val
+    file_env = _get_file_env()
+    for var in candidates:
+        val = (file_env.get(var) or "").strip().lower()
+        if val:
+            return val
+    return ""
 
 
 def get_workhorse_model() -> str:
     """
-    Resolve Tier 2 Agentic Workhorse model (default: gemini-3.8-flash).
-    Resolves from GOLEM_MODEL_WORKHORSE, GOLEM_MODEL_AGENTIC, GOLEM_WORKHORSE_MODEL, or WORKHORSE_MODEL.
+    Resolve Tier 2 Workhorse model.
+    Resolves from GOLEM_MODEL_WORKHORSE, GOLEM_MODEL_AGENTIC, GOLEM_WORKHORSE_MODEL,
+    or WORKHORSE_MODEL; falls back to configured MOUTH_MODEL or 'gemini-4-hydrogen'.
     """
     candidates = [
         "GOLEM_MODEL_WORKHORSE",
@@ -313,12 +355,12 @@ def get_workhorse_model() -> str:
         val = (file_env.get(var) or "").strip()
         if val:
             return val
-    return "gemini-3.8-flash"
+    return get_mouth_model() or "gemini-4-hydrogen"
 
 
 def get_sentinel_model() -> str:
     """
-    Resolve Tier 3 Sentinel / Harvester model (default: gemini-3.5-flash-lite).
+    Resolve Tier 1 Sentinel / Harvester model (default: gemini-3.5-flash-lite).
     Resolves from GOLEM_MODEL_SENTINEL, GOLEM_SENTINEL_MODEL, or SENTINEL_MODEL.
     """
     candidates = ["GOLEM_MODEL_SENTINEL", "GOLEM_SENTINEL_MODEL", "SENTINEL_MODEL"]
@@ -359,7 +401,6 @@ def get_mouth_fallback_models() -> list[str]:
     Resolve ordered, comma-separated quota-fallback model list for Mouth.
     Resolves from GOLEM_MOUTH_FALLBACK_MODELS or MOUTH_FALLBACK_MODELS
     (via os.environ then _get_file_env()).
-    Strictly filters out gemini-4-argon.
     """
     candidates = ["GOLEM_MOUTH_FALLBACK_MODELS", "MOUTH_FALLBACK_MODELS"]
     raw = ""
@@ -377,12 +418,15 @@ def get_mouth_fallback_models() -> list[str]:
                 break
 
     if raw:
-        models = [m.strip() for m in raw.split(",") if m.strip() and m.strip() != "gemini-4-argon"]
+        models = [m.strip() for m in raw.split(",") if m.strip()]
         if models:
             return models
 
-    if get_mouth_model() == "gemini-4-argon":
+    mouth_model = (get_mouth_model() or "").strip().lower()
+    if mouth_model == "gemini-4-argon":
         return ["gemini-3.8-flash"]
+    if mouth_model.startswith("gemini-4"):
+        return ["gemini-3.5-flash-lite"]
 
     return ["gemini-flash-lite-latest"]
 
@@ -638,7 +682,9 @@ def get_config_dict() -> Dict[str, str]:
         "default_hand_worker": get_default_hand_worker(),
         "engine_model": get_engine_model(),
         "mouth_model": get_mouth_model(),
+        "mouth_reasoning_effort": get_reasoning_effort("mouth"),
         "architect_model": get_architect_model(),
+        "escalation_model": get_escalation_model(),
         "workhorse_model": get_workhorse_model(),
         "sentinel_model": get_sentinel_model(),
         "mouth_fallback_models": ",".join(get_mouth_fallback_models()),

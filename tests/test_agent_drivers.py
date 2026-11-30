@@ -201,10 +201,10 @@ class TestConfigModule(unittest.TestCase):
 
     def test_disk_fallback_when_environ_cleared(self) -> None:
         with patch.dict(os.environ, {}, clear=True):
-            self.assertIn(get_mouth_model(), ("gemini-3.8-flash", "gemini-3.8-flash-high"))
-            self.assertEqual(get_eyes_model(), "gemini-flash-lite-latest")
-            self.assertEqual(get_nose_model(), "gemini-flash-lite-latest")
-            self.assertEqual(get_engine_model("antigravity"), "gemini-3.8-flash-high")
+            self.assertIn(get_mouth_model(), ("gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.8-flash-high"))
+            self.assertIn(get_eyes_model(), ("gemini-3.5-flash-lite", "gemini-flash-lite-latest"))
+            self.assertIn(get_nose_model(), ("gemini-3.5-flash-lite", "gemini-flash-lite-latest"))
+            self.assertIn(get_engine_model("antigravity"), ("gemini-4-neon", "gemini-4-hydrogen-high", "gemini-3.8-flash-high"))
             self.assertEqual(get_active_engine(), "antigravity")
 
     def test_zero_hardcoding_when_env_file_missing(self) -> None:

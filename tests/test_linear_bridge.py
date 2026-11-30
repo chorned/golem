@@ -584,5 +584,235 @@ class TestLinearBridgeModuleConvenienceWrappers(unittest.IsolatedAsyncioTestCase
         mock_bridge.get_workspace_quota_status.assert_called_once_with(threshold=180, limit=250, team_key="CHO")
 
 
+class TestLinearBridgeGetAndSearchIssues(unittest.IsolatedAsyncioTestCase):
+    """Test LinearBridge.get_issue() and LinearBridge.search_issues()."""
+
+    def setUp(self) -> None:
+        self.bridge = LinearBridge(api_key="lin_api_mock_test_key_12345")
+
+    async def test_get_issue_by_identifier_full_details(self) -> None:
+        mock_node = {
+            "id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            "identifier": "CHO-520",
+            "title": "Audit cross-project Linear lookup",
+            "description": "Full issue specification here.",
+            "url": "https://linear.app/cho/issue/CHO-520",
+            "createdAt": "2026-11-01T10:00:00Z",
+            "updatedAt": "2026-11-26T12:00:00Z",
+            "priority": 2,
+            "state": {"id": "st-1", "name": "In Progress", "type": "started"},
+            "team": {"id": "tm-1", "key": "CHO", "name": "Chief Ops"},
+            "project": {"id": "pr-1", "name": "OtherProject"},
+            "assignee": {"id": "u-1", "name": "Hermes", "displayName": "Hermes", "email": "hermes.horned@gmail.com"},
+            "labels": {"nodes": [{"id": "l-1", "name": "backend", "color": "#fff"}, {"id": "l-2", "name": "p1", "color": "#f00"}]},
+            "parent": {"id": "p-1", "identifier": "CHO-500", "title": "Parent Epic"},
+            "children": {
+                "nodes": [
+                    {
+                        "id": "c-1",
+                        "identifier": "CHO-521",
+                        "title": "Subtask 1",
+                        "url": "https://linear.app/cho/issue/CHO-521",
+                        "state": {"id": "st-2", "name": "Done", "type": "completed"},
+                    }
+                ]
+            },
+            "comments": {
+                "nodes": [
+                    {
+                        "id": "cm-1",
+                        "body": "Initial context note.",
+                        "createdAt": "2026-11-20T09:00:00Z",
+                        "user": {"name": "Carl", "displayName": "Carl"},
+                    }
+                ]
+            },
+        }
+        self.bridge.execute_query = AsyncMock(return_value={"issue": mock_node})
+
+        res = await self.bridge.get_issue("cho-520")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["id"], "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+        self.assertEqual(res["identifier"], "CHO-520")
+        self.assertEqual(res["title"], "Audit cross-project Linear lookup")
+        self.assertEqual(res["description"], "Full issue specification here.")
+        self.assertEqual(res["url"], "https://linear.app/cho/issue/CHO-520")
+        self.assertEqual(res["createdAt"], "2026-11-01T10:00:00Z")
+        self.assertEqual(res["updatedAt"], "2026-11-26T12:00:00Z")
+        self.assertEqual(res["priority"], 2)
+        self.assertEqual(res["state"], {"name": "In Progress", "type": "started"})
+        self.assertEqual(res["team"], {"key": "CHO", "name": "Chief Ops"})
+        self.assertEqual(res["project"], {"id": "pr-1", "name": "OtherProject"})
+        self.assertEqual(res["assignee"], {"name": "Hermes", "email": "hermes.horned@gmail.com"})
+        self.assertEqual(res["labels"], ["backend", "p1"])
+        self.assertEqual(res["parent"], {"id": "p-1", "identifier": "CHO-500", "title": "Parent Epic"})
+        self.assertEqual(len(res["subtasks"]), 1)
+        self.assertEqual(res["subtasks"][0]["identifier"], "CHO-521")
+        self.assertEqual(res["subtasks"][0]["state"], {"name": "Done", "type": "completed"})
+        self.assertEqual(res["children"], res["subtasks"])
+        self.assertEqual(len(res["comments"]), 1)
+        self.assertEqual(res["comments"][0]["author"], "Carl")
+        self.assertEqual(res["comments"][0]["body"], "Initial context note.")
+
+        args, _ = self.bridge.execute_query.call_args
+        self.assertEqual(args[1]["id"], "CHO-520")
+        self.assertEqual(args[1]["commentLimit"], 10)
+
+    async def test_get_issue_by_uuid_preserves_case(self) -> None:
+        issue_uuid = "11111111-2222-3333-4444-555555555555"
+        self.bridge.execute_query = AsyncMock(
+            return_value={
+                "issue": {
+                    "id": issue_uuid,
+                    "identifier": "ENG-42",
+                    "title": "UUID lookup",
+                    "state": {"name": "Todo", "type": "unstarted"},
+                }
+            }
+        )
+        res = await self.bridge.get_issue(issue_uuid)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["id"], issue_uuid)
+        self.assertEqual(res["identifier"], "ENG-42")
+        args, _ = self.bridge.execute_query.call_args
+        self.assertEqual(args[1]["id"], issue_uuid)
+
+    async def test_get_issue_comments_limit(self) -> None:
+        comments = [
+            {"id": f"cm-{i}", "body": f"Comment {i}", "createdAt": f"2026-11-2{i}T00:00:00Z", "user": {"name": "Carl"}}
+            for i in range(5)
+        ]
+        self.bridge.execute_query = AsyncMock(
+            return_value={
+                "issue": {
+                    "id": "id-1",
+                    "identifier": "CHO-520",
+                    "title": "With comments",
+                    "state": {"name": "Todo", "type": "unstarted"},
+                    "comments": {"nodes": comments},
+                }
+            }
+        )
+        res = await self.bridge.get_issue("CHO-520", max_comments=2)
+        self.assertTrue(res["ok"])
+        self.assertEqual(len(res["comments"]), 2)
+        self.assertEqual([c["id"] for c in res["comments"]], ["cm-3", "cm-4"])
+        args, _ = self.bridge.execute_query.call_args
+        self.assertEqual(args[1]["commentLimit"], 2)
+
+        res_zero = await self.bridge.get_issue("CHO-520", max_comments=0)
+        self.assertTrue(res_zero["ok"])
+        self.assertEqual(res_zero["comments"], [])
+
+    async def test_get_issue_not_found_variants(self) -> None:
+        # 1. Empty string does not hit API
+        self.bridge.execute_query = AsyncMock()
+        res_empty = await self.bridge.get_issue("   ")
+        self.assertFalse(res_empty["ok"])
+        self.assertEqual(res_empty["error"], "NOT_FOUND")
+        self.bridge.execute_query.assert_not_called()
+
+        # 2. Null issue payload
+        self.bridge.execute_query = AsyncMock(return_value={"issue": None})
+        res_null = await self.bridge.get_issue("CHO-99999")
+        self.assertFalse(res_null["ok"])
+        self.assertEqual(res_null["error"], "NOT_FOUND")
+        self.assertEqual(res_null["identifier"], "CHO-99999")
+
+        # 3. GraphQL Entity not found error
+        self.bridge.execute_query = AsyncMock(
+            side_effect=LinearBridgeError("Linear GraphQL error: [{'message': 'Entity not found: Issue'}]")
+        )
+        res_gql = await self.bridge.get_issue("CHO-88888")
+        self.assertFalse(res_gql["ok"])
+        self.assertEqual(res_gql["error"], "NOT_FOUND")
+
+    async def test_get_issue_api_errors_propagate_loudly(self) -> None:
+        # HTTP 500 error must NOT be converted to NOT_FOUND
+        self.bridge.execute_query = AsyncMock(
+            side_effect=LinearBridgeError("HTTP 500 from Linear API: Internal Server Error")
+        )
+        with self.assertRaises(LinearBridgeError):
+            await self.bridge.get_issue("CHO-520")
+
+        # Auth GraphQL error must NOT be converted to NOT_FOUND
+        self.bridge.execute_query = AsyncMock(
+            side_effect=LinearBridgeError("Linear GraphQL error: [{'message': 'Authentication required - entity not found'}]")
+        )
+        with self.assertRaises(LinearBridgeError):
+            await self.bridge.get_issue("CHO-520")
+
+    async def test_search_issues_matching_results(self) -> None:
+        self.bridge.execute_query = AsyncMock(
+            return_value={
+                "searchIssues": {
+                    "nodes": [
+                        {
+                            "id": "id-1",
+                            "identifier": "CHO-520",
+                            "title": "Podcast pipeline audit",
+                            "description": "Verify long format audio",
+                            "url": "https://linear.app/cho/issue/CHO-520",
+                            "updatedAt": "2026-11-25T10:00:00Z",
+                            "priority": 3,
+                            "state": {"name": "In Progress", "type": "started"},
+                            "team": {"key": "CHO", "name": "Chief Ops"},
+                            "project": {"id": "p-1", "name": "Media"},
+                            "assignee": {"name": "Hermes", "email": "hermes.horned@gmail.com"},
+                            "labels": {"nodes": [{"name": "audio"}]},
+                            "parent": None,
+                        }
+                    ]
+                }
+            }
+        )
+        results = await self.bridge.search_issues("podcast", limit=5)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["identifier"], "CHO-520")
+        self.assertEqual(results[0]["project"], {"id": "p-1", "name": "Media"})
+        self.assertEqual(results[0]["labels"], ["audio"])
+        args, _ = self.bridge.execute_query.call_args
+        self.assertEqual(args[1], {"term": "podcast", "first": 5})
+
+    async def test_search_issues_empty_and_blank(self) -> None:
+        self.bridge.execute_query = AsyncMock()
+        self.assertEqual(await self.bridge.search_issues("   "), [])
+        self.bridge.execute_query.assert_not_called()
+
+        self.bridge.execute_query = AsyncMock(return_value={"searchIssues": {"nodes": []}})
+        self.assertEqual(await self.bridge.search_issues("nonexistent-topic"), [])
+
+    async def test_search_issues_schema_fallback_and_api_error(self) -> None:
+        # Schema fallback triggers ONLY when searchIssues is an unknown field
+        self.bridge.execute_query = AsyncMock(
+            side_effect=[
+                LinearBridgeError('Linear GraphQL error: [{"message": "Cannot query field \\"searchIssues\\" on type \\"Query\\"."}]'),
+                {
+                    "issues": {
+                        "nodes": [
+                            {
+                                "id": "id-2",
+                                "identifier": "ENG-77",
+                                "title": "Fallback match",
+                                "state": {"name": "Todo", "type": "unstarted"},
+                            }
+                        ]
+                    }
+                },
+            ]
+        )
+        res = await self.bridge.search_issues("fallback", limit=3)
+        self.assertEqual(len(res), 1)
+        self.assertEqual(res[0]["identifier"], "ENG-77")
+        self.assertEqual(self.bridge.execute_query.await_count, 2)
+
+        # Real API / HTTP errors propagate loudly without fallback
+        self.bridge.execute_query = AsyncMock(
+            side_effect=LinearBridgeError("HTTP 401 from Linear API: Unauthorized")
+        )
+        with self.assertRaises(LinearBridgeError):
+            await self.bridge.search_issues("podcast")
+
+
 if __name__ == "__main__":
     unittest.main()

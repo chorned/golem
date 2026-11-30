@@ -1155,6 +1155,8 @@ class ZeroRegexEvaluator:
     def _is_mock_env(self) -> bool:
         if os.environ.get("FIRSTMATE_TEST_MODE") == "1" or os.environ.get("GOLEM_TEST_MODE") == "1":
             return True
+        if get_llm_base_url("nose"):
+            return False
         key = self.api_key or get_gemini_api_key()
         if not key or key.startswith("your_") or key in ("test_api_key", "test-ci-key"):
             return True
@@ -1184,11 +1186,10 @@ class ZeroRegexEvaluator:
         error_logs: List[str],
         deltas: List[Any],
     ) -> AnomalyVerdict:
-        """Invoke Gemini REST API using NOSE_MODEL with strict JSON schema."""
-        import aiohttp
-
+        """Invoke unified sensory LLM client using NOSE_MODEL with strict JSON schema."""
+        base_url = get_llm_base_url("nose")
         key = self.api_key or get_gemini_api_key()
-        if not key:
+        if not key and not base_url:
             return self._evaluate_offline_fallback(error_logs, deltas)
 
         sys_instruction = (
@@ -1239,60 +1240,30 @@ class ZeroRegexEvaluator:
             },
         }
 
-        base_url = get_llm_base_url("nose")
-        if base_url:
-            from golem.ingress import call_openai_compatible_api
-            data = await call_openai_compatible_api(
-                payload=payload,
-                model=self.model,
-                api_key=key,
-                base_url=base_url,
-                timeout_seconds=self.timeout_seconds,
+        from golem.llm_client import generate_content
+        data = await generate_content(
+            organ="nose",
+            payload=payload,
+            model=self.model,
+            api_key=key or None,
+            base_url=base_url or None,
+            timeout_seconds=self.timeout_seconds,
+            enable_fallbacks=False,
+        )
+        if isinstance(data, dict) and data.get("_error"):
+            logger.warning("NOSE_MODEL API returned HTTP %s: %s", data.get("status"), data.get("message"))
+            data = None
+        elif data and isinstance(data, dict) and "usageMetadata" in data:
+            usage = data.get("usageMetadata") or {}
+            model = self.model
+            prompt_tokens = int(usage.get("promptTokenCount", 0) or 0)
+            cached_tokens = int(usage.get("cachedContentTokenCount", 0) or 0)
+            candidates_tokens = int(usage.get("candidatesTokenCount", 0) or 0)
+            hit_rate = (cached_tokens / prompt_tokens * 100.0) if prompt_tokens > 0 else 0.0
+            logger.info(
+                "[TokenUsage][Nose] model=%s prompt=%d cached=%d (%.1f%%) output=%d",
+                model, prompt_tokens, cached_tokens, hit_rate, candidates_tokens
             )
-            if data and isinstance(data, dict) and "usageMetadata" in data:
-                usage = data.get("usageMetadata") or {}
-                model = self.model
-                prompt_tokens = int(usage.get("promptTokenCount", 0) or 0)
-                cached_tokens = int(usage.get("cachedContentTokenCount", 0) or 0)
-                candidates_tokens = int(usage.get("candidatesTokenCount", 0) or 0)
-                hit_rate = (cached_tokens / prompt_tokens * 100.0) if prompt_tokens > 0 else 0.0
-                logger.info(
-                    "[TokenUsage][Nose] model=%s prompt=%d cached=%d (%.1f%%) output=%d",
-                    model, prompt_tokens, cached_tokens, hit_rate, candidates_tokens
-                )
-        else:
-            url = GEMINI_API_URL.format(model=self.model)
-            if "?key=" in url or "&key=" in url:
-                raise ValueError("Security violation: Gemini API keys must not be passed via URL query parameters; use 'x-goog-api-key' header.")
-            timeout = aiohttp.ClientTimeout(total=self.timeout_seconds)
-            headers = {
-                "Content-Type": "application/json",
-                "x-goog-api-key": key,
-            }
-            user_project = (
-                os.environ.get("GOOGLE_CLOUD_PROJECT")
-                or os.environ.get("GCP_PROJECT")
-                or os.environ.get("VERTEX_PROJECT")
-            )
-            if user_project:
-                headers["x-goog-user-project"] = user_project.strip()
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.post(url, json=payload, headers=headers) as resp:
-                    if resp.status == 200:
-                        data = await resp.json()
-                        usage = data.get("usageMetadata") or {}
-                        model = self.model
-                        prompt_tokens = int(usage.get("promptTokenCount", 0) or 0)
-                        cached_tokens = int(usage.get("cachedContentTokenCount", 0) or 0)
-                        candidates_tokens = int(usage.get("candidatesTokenCount", 0) or 0)
-                        hit_rate = (cached_tokens / prompt_tokens * 100.0) if prompt_tokens > 0 else 0.0
-                        logger.info(
-                            "[TokenUsage][Nose] model=%s prompt=%d cached=%d (%.1f%%) output=%d",
-                            model, prompt_tokens, cached_tokens, hit_rate, candidates_tokens
-                        )
-                    else:
-                        logger.warning(f"NOSE_MODEL API returned HTTP {resp.status}: {await resp.text()}")
-                        data = None
 
         if data and isinstance(data, dict):
             candidates = data.get("candidates") if isinstance(data, dict) else None

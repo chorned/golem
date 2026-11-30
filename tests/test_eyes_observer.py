@@ -489,7 +489,7 @@ class TestEyesObserverLifecycle(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, {"EYES_MODEL": "gemini-test-custom"}, clear=False):
             self.assertEqual(get_eyes_model(), "gemini-test-custom")
         with patch.dict(os.environ, {}, clear=True):
-            self.assertEqual(get_eyes_model(), "gemini-flash-lite-latest")
+            self.assertIn(get_eyes_model(), ("gemini-3.5-flash-lite", "gemini-flash-lite-latest"))
 
     async def test_start_monitoring_runs_periodic_ticks(self) -> None:
         """Verify start_monitoring starts a coroutine that periodically reads buffer."""

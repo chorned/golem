@@ -27,6 +27,8 @@ logger = logging.getLogger("AGY.BlueBubbles")
 
 # Tapback associatedMessageType codes: 2000-2005 added, 3000-3005 removed
 TAPBACK_CODES = {*range(2000, 2006), *range(3000, 3006)}
+APPROVE_TAPBACK_CODES = frozenset({2001})  # Like / thumbs-up
+REJECT_TAPBACK_CODES = frozenset({2002})   # Dislike / thumbs-down
 MESSAGE_EVENTS = {"new-message", "message", "updated-message"}
 MAX_IMESSAGE_CHUNK = 3500
 
@@ -816,6 +818,7 @@ class BlueBubblesTransport:
         webhook_path: str = "/bluebubbles-webhook",
         allowed_handles: Optional[Union[str, Set[str]]] = None,
         message_handler: Optional[Callable] = None,
+        tapback_handler: Optional[Callable] = None,
         coalesce_seconds: Optional[float] = None,
     ):
         self.password = password or resolve_bluebubbles_password()
@@ -828,6 +831,7 @@ class BlueBubblesTransport:
         self.webhook_port = int(port_val)
         self.webhook_path = webhook_path if webhook_path.startswith("/") else f"/{webhook_path}"
         self.message_handler = message_handler
+        self.tapback_handler = tapback_handler
 
         # Coalescing / debouncing window for split messages (e.g. share sheet caption + url)
         if coalesce_seconds is not None:
@@ -1470,15 +1474,10 @@ class BlueBubblesTransport:
         if record.get("isFromMe") or record.get("fromMe") or record.get("is_from_me"):
             return web.json_response({"status": "ignored", "reason": "is_from_me"})
 
-        # 5. Ignore tapbacks (love, like, laugh, emphasize, question)
-        assoc_type = record.get("associatedMessageType")
-        if isinstance(assoc_type, int) and assoc_type in TAPBACK_CODES:
-            return web.json_response({"status": "ignored", "reason": "tapback"})
-
         sender = self._resolve_sender(record, payload)
         chat_guid = self._resolve_chat_guid(record, payload, sender)
 
-        # 6. Whitelist verification
+        # 5. Whitelist verification (must run before both tapbacks and messages)
         if self.allowed_handles:
             sender_norm = sender.lower() if sender else ""
             sender_canonical = _normalize_handle(sender)
@@ -1487,6 +1486,71 @@ class BlueBubblesTransport:
                 if not (sender_norm in self.allowed_handles or sender_canonical in self.allowed_handles):
                     logger.warning(f"Unauthorized BlueBubbles sender '{sender}' rejected (allowed: {self.allowed_handles})")
                     return web.json_response({"status": "ignored", "reason": "unauthorized_sender"}, status=403)
+
+        # 6. Tapback handling: thumbs-up/down resolve pending ApprovalGate records; all other tapbacks ignored
+        assoc_type = record.get("associatedMessageType")
+        if isinstance(assoc_type, int) and assoc_type in TAPBACK_CODES:
+            if assoc_type in APPROVE_TAPBACK_CODES or assoc_type in REJECT_TAPBACK_CODES:
+                raw_assoc_guid = str(
+                    record.get("associatedMessageGuid")
+                    or record.get("associated_message_guid")
+                    or payload.get("associatedMessageGuid")
+                    or ""
+                ).strip()
+                target_guid = re.sub(r"^(?:p:\d+/|bp:)", "", raw_assoc_guid, flags=re.IGNORECASE).strip()
+                if target_guid:
+                    decision = "approved" if assoc_type in APPROVE_TAPBACK_CODES else "rejected"
+                    try:
+                        from golem.principals import resolve_principal
+                        actor_principal = resolve_principal(imessage_handle=sender).principal_id
+                    except Exception:
+                        actor_principal = "default"
+
+                    res: Optional[Dict[str, Any]] = None
+                    if self.tapback_handler is not None:
+                        import inspect as _inspect
+                        out = self.tapback_handler(
+                            chat_guid=chat_guid,
+                            target_guid=target_guid,
+                            decision=decision,
+                            sender=sender,
+                            principal_id=actor_principal,
+                            raw_payload=payload,
+                        )
+                        res = await out if _inspect.isawaitable(out) else out
+                    else:
+                        try:
+                            from golem.approvals import get_default_approval_gate
+                            gate = get_default_approval_gate()
+                            if gate.find_by_message_ref(target_guid, channel=chat_guid) is not None:
+                                res = gate.resolve(
+                                    message_ref=target_guid,
+                                    decision=decision,
+                                    actor_principal_id=actor_principal,
+                                    channel=chat_guid,
+                                )
+                        except Exception as tap_exc:
+                            logger.warning(f"ApprovalGate tapback resolution failed: {tap_exc}")
+                            res = None
+
+                    if isinstance(res, dict):
+                        if res.get("ok"):
+                            return web.json_response({
+                                "status": "approval_resolved",
+                                "decision": decision,
+                                "approval_id": res.get("approval_id"),
+                                "target_guid": target_guid,
+                            })
+                        if res.get("reason") == "principal_mismatch":
+                            return web.json_response(
+                                {
+                                    "status": "forbidden",
+                                    "reason": "principal_mismatch",
+                                    "approval_id": res.get("approval_id"),
+                                },
+                                status=403,
+                            )
+            return web.json_response({"status": "ignored", "reason": "tapback"})
 
 
         # 7. Extract message text

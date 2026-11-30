@@ -1827,11 +1827,55 @@ async def handle_file_shared_events(event: Dict[str, Any], client: AsyncWebClien
 
 @app.event("reaction_added")
 async def handle_reaction_added(event: Dict[str, Any], client: AsyncWebClient):
-    """Relay user reactions (👍, ❌) directly to the blocked Herdr agent pane."""
+    """Resolve persisted SQLite approvals or relay user reactions (👍, ❌) to blocked Herdr panes."""
     reaction = event.get("reaction", "")
     item = event.get("item", {})
     channel = item.get("channel", "")
     item_ts = item.get("ts", "")
+    slack_user_id = event.get("user", "")
+
+    approval_decision = None
+    if reaction in ("thumbsup", "+1", "white_check_mark"):
+        approval_decision = "approved"
+    elif reaction in ("thumbsdown", "-1", "x", "octagonal_sign"):
+        approval_decision = "rejected"
+
+    if approval_decision and item_ts:
+        try:
+            from golem.approvals import get_default_approval_gate
+            from golem.principals import resolve_principal
+            actor = resolve_principal(slack_user_id=slack_user_id or None)
+            res = get_default_approval_gate().resolve(
+                message_ref=item_ts,
+                decision=approval_decision,
+                actor_principal_id=actor.principal_id,
+                channel=channel,
+            )
+            if res.get("ok"):
+                if approval_decision == "approved":
+                    await add_reacji(client, channel, item_ts, "white_check_mark")
+                    await client.chat_postMessage(
+                        channel=channel,
+                        thread_ts=item_ts,
+                        text=sanitize_for_slack("*Approved 👍. Executing action...*"),
+                    )
+                else:
+                    await add_reacji(client, channel, item_ts, "x")
+                    await client.chat_postMessage(
+                        channel=channel,
+                        thread_ts=item_ts,
+                        text=sanitize_for_slack("*Rejected ❌. Action aborted.*"),
+                    )
+                return
+            if res.get("reason") == "principal_mismatch":
+                await client.chat_postMessage(
+                    channel=channel,
+                    thread_ts=item_ts,
+                    text=sanitize_for_slack("⚠️ Only the requesting principal may resolve this approval."),
+                )
+                return
+        except Exception as exc:
+            logger.debug(f"ApprovalGate reaction lookup warning: {exc}")
 
     # Look up session by channel or approval_msg_ts
     matched_session = None
@@ -1858,14 +1902,44 @@ async def handle_reaction_added(event: Dict[str, Any], client: AsyncWebClient):
 
 @app.action("approve_action")
 async def handle_button_approve(ack, body, client):
-    """Handle interactive Block Kit Approve button click."""
+    """Handle interactive Block Kit Approve button click (persisted ApprovalGate + session relay)."""
     await ack()
     channel = body.get("channel", {}).get("id")
     msg = body.get("message", {})
     message_ts = msg.get("ts")
     thread_ts = msg.get("thread_ts") or message_ts
     actions = body.get("actions", [])
-    session_key = actions[0].get("value") if actions else f"{channel}:{thread_ts}"
+    action_value = actions[0].get("value") if actions else ""
+    session_key = action_value or f"{channel}:{thread_ts}"
+    slack_user_id = (body.get("user") or {}).get("id")
+
+    try:
+        from golem.approvals import get_default_approval_gate
+        from golem.principals import resolve_principal
+        actor = resolve_principal(slack_user_id=slack_user_id or None)
+        res = get_default_approval_gate().resolve(
+            approval_id=action_value or None,
+            message_ref=message_ts,
+            decision="approved",
+            actor_principal_id=actor.principal_id,
+            channel=channel,
+        )
+        if res.get("ok"):
+            await client.chat_postMessage(
+                channel=channel,
+                thread_ts=thread_ts,
+                text=sanitize_for_slack("*Approved 👍. Continuing execution...*"),
+            )
+            return
+        if res.get("reason") == "principal_mismatch":
+            await client.chat_postMessage(
+                channel=channel,
+                thread_ts=thread_ts,
+                text=sanitize_for_slack("⚠️ Only the requesting principal may approve this action."),
+            )
+            return
+    except Exception as exc:
+        logger.debug(f"ApprovalGate approve button warning: {exc}")
 
     matched_session = sessions.get(session_key)
     if not matched_session:
@@ -1887,14 +1961,44 @@ async def handle_button_approve(ack, body, client):
 
 @app.action("reject_action")
 async def handle_button_reject(ack, body, client):
-    """Handle interactive Block Kit Reject button click."""
+    """Handle interactive Block Kit Reject button click (persisted ApprovalGate + session relay)."""
     await ack()
     channel = body.get("channel", {}).get("id")
     msg = body.get("message", {})
     message_ts = msg.get("ts")
     thread_ts = msg.get("thread_ts") or message_ts
     actions = body.get("actions", [])
-    session_key = actions[0].get("value") if actions else f"{channel}:{thread_ts}"
+    action_value = actions[0].get("value") if actions else ""
+    session_key = action_value or f"{channel}:{thread_ts}"
+    slack_user_id = (body.get("user") or {}).get("id")
+
+    try:
+        from golem.approvals import get_default_approval_gate
+        from golem.principals import resolve_principal
+        actor = resolve_principal(slack_user_id=slack_user_id or None)
+        res = get_default_approval_gate().resolve(
+            approval_id=action_value or None,
+            message_ref=message_ts,
+            decision="rejected",
+            actor_principal_id=actor.principal_id,
+            channel=channel,
+        )
+        if res.get("ok"):
+            await client.chat_postMessage(
+                channel=channel,
+                thread_ts=thread_ts,
+                text=sanitize_for_slack("*Cancelled ❌. Operation aborted.*"),
+            )
+            return
+        if res.get("reason") == "principal_mismatch":
+            await client.chat_postMessage(
+                channel=channel,
+                thread_ts=thread_ts,
+                text=sanitize_for_slack("⚠️ Only the requesting principal may reject this action."),
+            )
+            return
+    except Exception as exc:
+        logger.debug(f"ApprovalGate reject button warning: {exc}")
 
     matched_session = sessions.get(session_key)
     if not matched_session:
@@ -2115,6 +2219,33 @@ async def handle_bluebubbles_inbound_message(
         await process_user_prompt(event, client)
 
 
+async def _handle_bluebubbles_approval_tapback(
+    *,
+    chat_guid: str,
+    target_guid: str,
+    decision: str,
+    sender: str,
+    principal_id: str,
+    raw_payload: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Resolve pending SQLite ApprovalGate actions triggered by inbound iMessage 👍/👎 Tapbacks."""
+    from golem.approvals import get_default_approval_gate
+    gate = get_default_approval_gate()
+    res = gate.resolve(
+        message_ref=target_guid,
+        decision=decision,
+        actor_principal_id=principal_id,
+        channel=chat_guid,
+    )
+    if bb_transport is not None and chat_guid:
+        if res.get("ok"):
+            ack_text = "Approved 👍. Executing action..." if decision == "approved" else "Rejected ❌. Action aborted."
+            await bb_transport.send_message(chat_guid, ack_text)
+        elif res.get("reason") == "principal_mismatch":
+            await bb_transport.send_message(chat_guid, "⚠️ Only the requesting principal may resolve this approval.")
+    return res
+
+
 async def start_bluebubbles_transport():
     global bb_transport
     bb_url = os.getenv("BLUEBUBBLES_URL", "http://127.0.0.1:1234")
@@ -2131,6 +2262,7 @@ async def start_bluebubbles_transport():
         webhook_port=bb_port,
         allowed_handles=bb_allowed,
         message_handler=handle_bluebubbles_inbound_message,
+        tapback_handler=_handle_bluebubbles_approval_tapback,
         coalesce_seconds=bb_coalesce
     )
     try:

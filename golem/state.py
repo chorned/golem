@@ -85,7 +85,8 @@ class TaskLedger:
                     updated_at REAL NOT NULL,
                     exit_code INTEGER,
                     error TEXT,
-                    metadata TEXT
+                    metadata TEXT,
+                    principal_id TEXT NOT NULL DEFAULT 'default'
                 );
                 CREATE INDEX IF NOT EXISTS idx_tasks_session ON tasks(session_id);
                 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
@@ -112,9 +113,36 @@ class TaskLedger:
                     session_id TEXT NOT NULL,
                     active_task_id TEXT,
                     updated_at REAL NOT NULL,
+                    principal_id TEXT NOT NULL DEFAULT 'default',
                     PRIMARY KEY (channel, thread_ts)
                 );
+
+                CREATE TABLE IF NOT EXISTS approvals (
+                    approval_id TEXT PRIMARY KEY,
+                    task_id TEXT,
+                    principal_id TEXT NOT NULL DEFAULT 'default',
+                    channel TEXT NOT NULL,
+                    thread_ts TEXT NOT NULL,
+                    message_ref TEXT,
+                    action_summary TEXT NOT NULL,
+                    payload_json TEXT,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    created_at REAL NOT NULL,
+                    expires_at REAL,
+                    resolved_at REAL,
+                    resolved_by TEXT
+                );
             """)
+            # Idempotent schema migrations for pre-existing databases
+            task_cols = {row[1] for row in conn.execute("PRAGMA table_info(tasks);").fetchall()}
+            if "principal_id" not in task_cols:
+                conn.execute("ALTER TABLE tasks ADD COLUMN principal_id TEXT NOT NULL DEFAULT 'default';")
+            tp_cols = {row[1] for row in conn.execute("PRAGMA table_info(thread_pointers);").fetchall()}
+            if "principal_id" not in tp_cols:
+                conn.execute("ALTER TABLE thread_pointers ADD COLUMN principal_id TEXT NOT NULL DEFAULT 'default';")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_principal ON tasks(principal_id);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_approvals_message_ref ON approvals(message_ref);")
         self._ensure_permissions()
 
     def record_task(
@@ -129,39 +157,50 @@ class TaskLedger:
         worker: str = "agy",
         status: str = "queued",
         metadata: Optional[Dict[str, Any]] = None,
+        principal_id: str = "default",
     ) -> Dict[str, Any]:
         """Insert or replace a task record in the ledger."""
         now = time.time()
+        norm_principal = (principal_id or "default").strip() or "default"
         meta_json = json.dumps(metadata or {})
         with self._get_connection() as conn:
             conn.execute(
                 """
                 INSERT INTO tasks (
                     task_id, session_id, channel, thread_ts, command,
-                    terminal_id, node, worker, status, created_at, updated_at, metadata
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    terminal_id, node, worker, status, created_at, updated_at, metadata, principal_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(task_id) DO UPDATE SET
                     status=excluded.status,
                     terminal_id=coalesce(excluded.terminal_id, tasks.terminal_id),
                     updated_at=excluded.updated_at,
-                    metadata=excluded.metadata;
+                    metadata=excluded.metadata,
+                    principal_id=excluded.principal_id;
                 """,
                 (
                     task_id, session_id, channel, thread_ts, command,
-                    terminal_id, node, worker, status, now, now, meta_json
+                    terminal_id, node, worker, status, now, now, meta_json, norm_principal
                 ),
             )
             # Also update thread pointer
             conn.execute(
                 """
-                INSERT INTO thread_pointers (channel, thread_ts, session_id, active_task_id, updated_at)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO thread_pointers (channel, thread_ts, session_id, active_task_id, updated_at, principal_id)
+                VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(channel, thread_ts) DO UPDATE SET
                     session_id=excluded.session_id,
                     active_task_id=excluded.active_task_id,
-                    updated_at=excluded.updated_at;
+                    updated_at=excluded.updated_at,
+                    principal_id=excluded.principal_id;
                 """,
-                (channel, thread_ts, session_id, task_id if status in ("queued", "running") else None, now),
+                (
+                    channel,
+                    thread_ts,
+                    session_id,
+                    task_id if status in ("queued", "running") else None,
+                    now,
+                    norm_principal,
+                ),
             )
         return self.get_task(task_id) or {}
 
@@ -220,9 +259,10 @@ class TaskLedger:
         status: Optional[str] = None,
         session_id: Optional[str] = None,
         channel: Optional[str] = None,
+        principal_id: Optional[str] = None,
         limit: int = 50,
     ) -> List[Dict[str, Any]]:
-        """Query tasks with optional status, session, and channel filtering."""
+        """Query tasks with optional status, session, channel, and principal filtering."""
         query = "SELECT * FROM tasks WHERE 1=1"
         params: List[Any] = []
         if status:
@@ -234,6 +274,9 @@ class TaskLedger:
         if channel:
             query += " AND channel = ?"
             params.append(channel)
+        if principal_id:
+            query += " AND principal_id = ?"
+            params.append(principal_id)
         query += " ORDER BY updated_at DESC LIMIT ?"
         params.append(limit)
 
@@ -323,20 +366,23 @@ class TaskLedger:
         thread_ts: str,
         session_id: str,
         active_task_id: Optional[str] = None,
+        principal_id: str = "default",
     ) -> None:
         """Register or update active session and task pointer for a Slack/iMessage thread."""
         now = time.time()
+        norm_principal = (principal_id or "default").strip() or "default"
         with self._get_connection() as conn:
             conn.execute(
                 """
-                INSERT INTO thread_pointers (channel, thread_ts, session_id, active_task_id, updated_at)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO thread_pointers (channel, thread_ts, session_id, active_task_id, updated_at, principal_id)
+                VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(channel, thread_ts) DO UPDATE SET
                     session_id=excluded.session_id,
                     active_task_id=excluded.active_task_id,
-                    updated_at=excluded.updated_at;
+                    updated_at=excluded.updated_at,
+                    principal_id=excluded.principal_id;
                 """,
-                (channel, thread_ts, session_id, active_task_id, now),
+                (channel, thread_ts, session_id, active_task_id, now, norm_principal),
             )
 
     def get_thread_pointer(self, channel: str, thread_ts: str) -> Optional[Dict[str, Any]]:
@@ -442,6 +488,163 @@ class TaskLedger:
                 lines.append(f"• *Recovered / Abandoned:* `{abandoned}` stale task(s) cleaned up.")
 
         return "\n".join(lines)
+
+
+    @staticmethod
+    def normalize_message_ref(message_ref: Optional[str]) -> str:
+        """Canonicalize Slack ts or BlueBubbles associatedMessageGuid (strip p:0/ or bp: prefix)."""
+        raw = (message_ref or "").strip()
+        if not raw:
+            return ""
+        import re as _re
+        raw = _re.sub(r"^(?:p:\d+/|bp:)", "", raw, flags=_re.IGNORECASE)
+        return raw.strip()
+
+    @staticmethod
+    def _decode_approval_row(row: Any) -> Optional[Dict[str, Any]]:
+        if row is None:
+            return None
+        d = dict(row)
+        raw_payload = d.get("payload_json")
+        if raw_payload:
+            try:
+                d["payload"] = json.loads(raw_payload)
+            except Exception:
+                d["payload"] = {}
+        else:
+            d["payload"] = {}
+        return d
+
+    def create_approval(
+        self,
+        approval_id: str,
+        channel: str,
+        thread_ts: str,
+        action_summary: str,
+        *,
+        task_id: Optional[str] = None,
+        principal_id: str = "default",
+        message_ref: Optional[str] = None,
+        payload: Optional[Dict[str, Any]] = None,
+        expires_at: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Persist a new pending approval request in SQLite WAL."""
+        now = time.time()
+        norm_principal = (principal_id or "default").strip() or "default"
+        payload_str = json.dumps(payload or {})
+        with self._get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO approvals (
+                    approval_id, task_id, principal_id, channel, thread_ts,
+                    message_ref, action_summary, payload_json, status,
+                    created_at, expires_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+                ON CONFLICT(approval_id) DO UPDATE SET
+                    message_ref=coalesce(excluded.message_ref, approvals.message_ref),
+                    action_summary=excluded.action_summary,
+                    payload_json=excluded.payload_json,
+                    expires_at=coalesce(excluded.expires_at, approvals.expires_at);
+                """,
+                (
+                    approval_id,
+                    task_id,
+                    norm_principal,
+                    channel,
+                    thread_ts,
+                    message_ref,
+                    action_summary,
+                    payload_str,
+                    now,
+                    expires_at,
+                ),
+            )
+        return self.get_approval(approval_id) or {}
+
+    def get_approval(self, approval_id: str) -> Optional[Dict[str, Any]]:
+        """Retrieve an approval record by approval_id."""
+        with self._get_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM approvals WHERE approval_id = ?;",
+                (approval_id,),
+            ).fetchone()
+            return self._decode_approval_row(row)
+
+    def get_approval_by_message_ref(
+        self,
+        message_ref: str,
+        channel: Optional[str] = None,
+        pending_only: bool = True,
+    ) -> Optional[Dict[str, Any]]:
+        """Look up an approval by Slack ts or BlueBubbles message GUID (handles p:0/ & bp: prefixes)."""
+        raw_ref = (message_ref or "").strip()
+        if not raw_ref:
+            return None
+        canon_ref = self.normalize_message_ref(raw_ref)
+        with self._get_connection() as conn:
+            query = "SELECT * FROM approvals WHERE 1=1"
+            params: List[Any] = []
+            if pending_only:
+                query += " AND status = 'pending'"
+            if channel:
+                query += " AND channel = ?"
+                params.append(channel)
+            query += " ORDER BY created_at DESC;"
+            rows = conn.execute(query, params).fetchall()
+            for r in rows:
+                stored_ref = (r["message_ref"] or "").strip()
+                if not stored_ref:
+                    continue
+                if stored_ref == raw_ref or self.normalize_message_ref(stored_ref) == canon_ref:
+                    return self._decode_approval_row(r)
+        return None
+
+    def list_pending_approvals(
+        self,
+        principal_id: Optional[str] = None,
+        limit: int = 50,
+    ) -> List[Dict[str, Any]]:
+        """List all pending approval records."""
+        query = "SELECT * FROM approvals WHERE status = 'pending'"
+        params: List[Any] = []
+        if principal_id:
+            query += " AND principal_id = ?"
+            params.append(principal_id)
+        query += " ORDER BY created_at ASC LIMIT ?;"
+        params.append(limit)
+        with self._get_connection() as conn:
+            rows = conn.execute(query, params).fetchall()
+            return [d for r in rows if (d := self._decode_approval_row(r)) is not None]
+
+    def update_approval_message_ref(self, approval_id: str, message_ref: str) -> bool:
+        """Bind a Slack message_ts or BlueBubbles message GUID to an existing approval row."""
+        with self._get_connection() as conn:
+            cur = conn.execute(
+                "UPDATE approvals SET message_ref = ? WHERE approval_id = ?;",
+                (message_ref, approval_id),
+            )
+            return cur.rowcount > 0
+
+    def resolve_approval(
+        self,
+        approval_id: str,
+        status: str,
+        resolved_by: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Atomically transition a pending approval to 'approved', 'rejected', or 'expired'."""
+        now = time.time()
+        with self._get_connection() as conn:
+            conn.execute(
+                """
+                UPDATE approvals
+                SET status = ?,
+                    resolved_at = ?,
+                    resolved_by = ?
+                WHERE approval_id = ? AND status = 'pending';
+                """,
+                (status, now, resolved_by, approval_id),
+            )
+        return self.get_approval(approval_id)
 
 
 _DEFAULT_TASK_LEDGER: Optional[TaskLedger] = None

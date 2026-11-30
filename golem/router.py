@@ -179,6 +179,8 @@ class SessionRouter:
         thread_ts: str,
         target_cwd: Optional[str] = None,
         is_imessage: bool = False,
+        principal_id: Optional[str] = None,
+        principal_name: Optional[str] = None,
     ) -> Tuple[SessionHandle, bool]:
         """
         Retrieve active session or instantiate a new warm SessionHandle.
@@ -190,6 +192,10 @@ class SessionRouter:
             existing = self.sessions.get(key)
             if existing and existing.state not in (SessionState.CLOSED, SessionState.FAILED):
                 existing.touch()
+                if principal_id and principal_id != "default":
+                    existing.principal_id = principal_id
+                    if principal_name:
+                        existing.principal_name = principal_name
                 return existing, False
 
             if existing and existing.state in (SessionState.CLOSED, SessionState.FAILED):
@@ -310,6 +316,8 @@ class SessionRouter:
                 runner_pane_id=runner_pane_id,
                 router=self,
                 bus=self.bus,
+                principal_id=principal_id or "default",
+                principal_name=principal_name or "",
             )
             saved_last_artifact = recorded.get("last_artifact")
             if saved_last_artifact and isinstance(saved_last_artifact, dict):
@@ -335,9 +343,18 @@ class SessionRouter:
         thread_ts: str,
         cwd: Optional[str] = None,
         is_imessage: bool = False,
+        principal_id: Optional[str] = None,
+        principal_name: Optional[str] = None,
     ) -> SessionHandle:
         """Convenience alias returning SessionHandle directly."""
-        session, _ = await self.get_or_create(channel, thread_ts, target_cwd=cwd, is_imessage=is_imessage)
+        session, _ = await self.get_or_create(
+            channel,
+            thread_ts,
+            target_cwd=cwd,
+            is_imessage=is_imessage,
+            principal_id=principal_id,
+            principal_name=principal_name,
+        )
         return session
 
     async def teardown_session(self, session_id: str, reason: str = "explicit") -> bool:

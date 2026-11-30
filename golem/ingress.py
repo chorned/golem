@@ -404,6 +404,80 @@ def compact_tool_output(tool_name: str, result: Any) -> Any:
     elif tool_name in ("plan_task_with_subtasks", "check_linear_task_status"):
         if isinstance(result, dict):
             compacted = {}
+            if "issue" in result and isinstance(result["issue"], dict):
+                iss = result["issue"]
+                raw_desc = str(iss.get("description") or "")
+                if len(raw_desc) > 4000:
+                    raw_desc = raw_desc[:4000] + "\n... [description truncated for context hygiene]"
+
+                raw_subtasks = iss.get("subtasks") if isinstance(iss.get("subtasks"), list) else (
+                    iss.get("children") if isinstance(iss.get("children"), list) else []
+                )
+                compact_issue_subtasks = []
+                for st in raw_subtasks[:30]:
+                    if isinstance(st, dict):
+                        st_state = st.get("state")
+                        compact_issue_subtasks.append({
+                            "id": st.get("id"),
+                            "identifier": st.get("identifier") or st.get("key") or st.get("id"),
+                            "title": st.get("title"),
+                            "state": st_state.get("name") if isinstance(st_state, dict) else st_state,
+                            "url": st.get("url"),
+                        })
+                    else:
+                        compact_issue_subtasks.append(st)
+
+                raw_comments = iss.get("comments") if isinstance(iss.get("comments"), list) else []
+                compact_comments = []
+                for cm in raw_comments[-10:]:
+                    if isinstance(cm, dict):
+                        body = str(cm.get("body") or "")
+                        if len(body) > 800:
+                            body = body[:800] + "... [comment truncated]"
+                        compact_comments.append({
+                            "author": cm.get("author") or "",
+                            "createdAt": cm.get("createdAt") or cm.get("created_at") or "",
+                            "body": body,
+                        })
+                    else:
+                        compact_comments.append(cm)
+
+                raw_state = iss.get("state")
+                compact_state = (
+                    {"name": raw_state.get("name"), "type": raw_state.get("type")}
+                    if isinstance(raw_state, dict)
+                    else raw_state
+                )
+                raw_parent = iss.get("parent")
+                compact_parent = (
+                    {
+                        "id": raw_parent.get("id"),
+                        "identifier": raw_parent.get("identifier"),
+                        "title": raw_parent.get("title"),
+                    }
+                    if isinstance(raw_parent, dict)
+                    else raw_parent
+                )
+                raw_labels = iss.get("labels") if isinstance(iss.get("labels"), list) else []
+                compact_issue: Dict[str, Any] = {
+                    "id": iss.get("id"),
+                    "identifier": iss.get("identifier") or iss.get("key") or iss.get("id"),
+                    "title": iss.get("title"),
+                    "description": raw_desc,
+                    "state": compact_state,
+                    "url": iss.get("url"),
+                    "priority": iss.get("priority"),
+                    "createdAt": iss.get("createdAt"),
+                    "updatedAt": iss.get("updatedAt"),
+                    "team": iss.get("team"),
+                    "project": iss.get("project"),
+                    "assignee": iss.get("assignee"),
+                    "labels": raw_labels[:20],
+                    "parent": compact_parent,
+                    "subtasks": compact_issue_subtasks,
+                    "comments": compact_comments,
+                }
+                compacted["issue"] = compact_issue
             if "parent" in result and isinstance(result["parent"], dict):
                 p = result["parent"]
                 compacted["parent"] = {
@@ -429,17 +503,26 @@ def compact_tool_output(tool_name: str, result: Any) -> Any:
                 compact_tasks = []
                 for t in result["tasks"]:
                     if isinstance(t, dict):
-                        compact_tasks.append({
+                        t_entry: Dict[str, Any] = {
                             "identifier": t.get("parent_key") or t.get("identifier") or t.get("key"),
                             "title": t.get("title"),
                             "state": t.get("state"),
                             "url": t.get("url"),
                             "subtasks": t.get("subtasks"),
-                        })
+                        }
+                        for opt_key in ("project", "team", "assignee", "labels", "parent"):
+                            if t.get(opt_key):
+                                t_entry[opt_key] = t[opt_key]
+                        if t.get("description"):
+                            t_desc = str(t["description"])
+                            if len(t_desc) > 300:
+                                t_desc = t_desc[:300] + "..."
+                            t_entry["description"] = t_desc
+                        compact_tasks.append(t_entry)
                     else:
                         compact_tasks.append(t)
                 compacted["tasks"] = compact_tasks
-            for keep_key in ("status", "success", "error", "message", "is_error", "timed_out", "cancelled"):
+            for keep_key in ("status", "mode", "query", "success", "error", "message", "is_error", "timed_out", "cancelled"):
                 if keep_key in result:
                     compacted[keep_key] = result[keep_key]
             return compacted if compacted else result
@@ -490,11 +573,10 @@ def is_high_complexity_turn(prompt: str = "") -> bool:
 def route_mouth_turn_model(prompt: str = "", explicit_model: Optional[str] = None) -> str:
     """
     Route Mouth turn model strictly to configured MOUTH_MODEL / workhorse.
-    Hardcoded keyword/complexity model escalation to gemini-4-argon has been completely eliminated.
-    Explicit model overrides (e.g. custom gateway models in tests) are respected unless pointing to Argon.
+    Honors any explicit model override without hardcoded vendor filters.
     """
-    if explicit_model and "argon" not in explicit_model.lower():
-        return explicit_model
+    if explicit_model and explicit_model.strip():
+        return explicit_model.strip()
     return get_mouth_model() or get_workhorse_model()
 
 
@@ -760,157 +842,20 @@ async def call_openai_compatible_api(
     api_key: Optional[str] = None,
     base_url: Optional[str] = None,
     timeout_seconds: float = 30.0,
+    reasoning_effort: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Execute REST API POST call to OpenAI-compatible chat completions endpoint."""
-    key = api_key or os.environ.get("MOUTH_API_KEY") or os.environ.get("OPENAI_API_KEY") or get_gemini_api_key()
-    url_base = base_url or os.environ.get("MOUTH_BASE_URL") or os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1"
-    endpoint = f"{url_base.rstrip('/')}/chat/completions"
-    model_name = model or os.environ.get("MOUTH_MODEL") or "gpt-4o-mini"
+    """Execute REST API POST call to OpenAI-compatible chat completions endpoint via golem.llm_client."""
+    from golem.llm_client import OpenAICompatibleAdapter
 
-    # 1. Translate messages
-    messages: List[Dict[str, Any]] = []
-    sys_inst = payload.get("systemInstruction", {})
-    if isinstance(sys_inst, dict):
-        sys_parts = sys_inst.get("parts") if isinstance(sys_inst.get("parts"), list) else []
-        sys_text = "".join([str(p.get("text") or "") for p in sys_parts if isinstance(p, dict) and "text" in p and p.get("text")]).strip()
-        if sys_text:
-            messages.append({"role": "system", "content": sys_text})
-
-    for c in (payload.get("contents") if isinstance(payload.get("contents"), list) else []):
-        if not isinstance(c, dict):
-            continue
-        gemini_role = c.get("role", "user")
-        role = "assistant" if gemini_role == "model" else "user"
-        parts = c.get("parts") if isinstance(c.get("parts"), list) else []
-        for p in parts:
-            if not isinstance(p, dict):
-                continue
-            if "functionCall" in p:
-                fn = p["functionCall"]
-                messages.append({
-                    "role": "assistant",
-                    "content": None,
-                    "tool_calls": [{
-                        "id": f"call_{fn.get('name', 'fn')}",
-                        "type": "function",
-                        "function": {
-                            "name": fn.get("name", ""),
-                            "arguments": json.dumps(fn.get("args", {})),
-                        }
-                    }]
-                })
-            elif "functionResponse" in p:
-                fn_resp = p["functionResponse"]
-                messages.append({
-                    "role": "tool",
-                    "tool_call_id": f"call_{fn_resp.get('name', 'fn')}",
-                    "content": json.dumps(fn_resp.get("response", {})),
-                })
-            elif "text" in p and p["text"]:
-                messages.append({"role": role, "content": p["text"]})
-
-    # 2. Translate tools
-    tools: List[Dict[str, Any]] = []
-    raw_tools = payload.get("tools", [])
-    if isinstance(raw_tools, list):
-        for t in raw_tools:
-            if isinstance(t, dict) and "functionDeclarations" in t:
-                for decl in t["functionDeclarations"]:
-                    if isinstance(decl, dict):
-                        tools.append({
-                            "type": "function",
-                            "function": {
-                                "name": decl.get("name", ""),
-                                "description": decl.get("description", ""),
-                                "parameters": decl.get("parameters", {}),
-                            }
-                        })
-
-    openai_payload: Dict[str, Any] = {
-        "model": model_name,
-        "messages": messages,
-    }
-    if tools:
-        openai_payload["tools"] = tools
-
-    tool_cfg = payload.get("toolConfig", {}).get("functionCallingConfig", {})
-    mode = str(tool_cfg.get("mode", "")).upper()
-    if mode == "NONE":
-        openai_payload["tool_choice"] = "none"
-    elif mode == "AUTO" and tools:
-        openai_payload["tool_choice"] = "auto"
-
-    gen_cfg = payload.get("generationConfig", {})
-    if "temperature" in gen_cfg:
-        openai_payload["temperature"] = gen_cfg["temperature"]
-    if "maxOutputTokens" in gen_cfg:
-        openai_payload["max_tokens"] = gen_cfg["maxOutputTokens"]
-
-    headers = {"Content-Type": "application/json"}
-    if key:
-        headers["Authorization"] = f"Bearer {key}"
-
-    timeout = aiohttp.ClientTimeout(total=timeout_seconds)
-    try:
-        async with aiohttp.ClientSession(timeout=timeout) as http_session:
-            async with http_session.post(endpoint, json=openai_payload, headers=headers) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    choices = data.get("choices", [])
-                    if not choices:
-                        return {"candidates": []}
-                    first_choice = choices[0]
-                    msg = first_choice.get("message", {})
-                    tool_calls = msg.get("tool_calls", [])
-                    if tool_calls:
-                        tc = tool_calls[0]
-                        fn_obj = tc.get("function", {})
-                        fn_name = fn_obj.get("name", "")
-                        raw_args = fn_obj.get("arguments", "{}")
-                        try:
-                            fn_args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
-                        except Exception:
-                            fn_args = {"raw": raw_args}
-                        return {
-                            "candidates": [{
-                                "content": {
-                                    "role": "model",
-                                    "parts": [{"functionCall": {"name": fn_name, "args": fn_args}}],
-                                },
-                                "finishReason": first_choice.get("finish_reason", "tool_calls"),
-                            }]
-                        }
-                    content_text = msg.get("content") or ""
-                    return {
-                        "candidates": [{
-                            "content": {
-                                "role": "model",
-                                "parts": [{"text": content_text}],
-                            },
-                            "finishReason": first_choice.get("finish_reason", "stop"),
-                        }]
-                    }
-                else:
-                    err_text = await resp.text()
-                    logger.warning(f"OpenAI-compatible API returned status {resp.status}: {err_text}")
-                    return {
-                        "_error": True,
-                        "status": resp.status,
-                        "code": resp.status,
-                        "error_type": f"HTTP_{resp.status}",
-                        "raw_error": err_text,
-                        "message": err_text,
-                    }
-    except Exception as e:
-        logger.warning(f"OpenAI-compatible API call failed: {e}")
-        return {
-            "_error": True,
-            "status": 500,
-            "code": 500,
-            "error_type": type(e).__name__,
-            "raw_error": str(e),
-            "message": str(e),
-        }
+    return await OpenAICompatibleAdapter().generate(
+        payload=payload,
+        model=model,
+        api_key=api_key,
+        base_url=base_url,
+        organ="mouth",
+        reasoning_effort=reasoning_effort,
+        timeout_seconds=timeout_seconds,
+    )
 
 
 async def call_gemini_api(
@@ -982,22 +927,28 @@ def salvage_buffer_from_transcript(
                 chunks.append("Last thought: " + "".join(thoughts)[-500:].strip())
 
     if session is not None:
-        salvaged = getattr(session, "_salvaged_buffer", "") or ""
-        if salvaged and salvaged.strip() and salvaged.strip() not in chunks:
+        salvaged = getattr(session, "_salvaged_buffer", "")
+        if isinstance(salvaged, str) and salvaged.strip() and salvaged.strip() not in chunks:
             chunks.append(salvaged.strip())
         active_exec = getattr(session, "active_execution", None)
         if active_exec is not None:
-            exec_stdout = getattr(active_exec, "stdout", "") or ""
-            if exec_stdout and exec_stdout.strip() and exec_stdout.strip() not in chunks:
+            exec_stdout = getattr(active_exec, "stdout", "")
+            if isinstance(exec_stdout, str) and exec_stdout.strip() and exec_stdout.strip() not in chunks:
                 chunks.append(exec_stdout.strip()[-4000:])
             if not task_id:
-                task_id = getattr(active_exec, "task_id", None)
+                cand_tid = getattr(active_exec, "task_id", None)
+                if isinstance(cand_tid, str) and cand_tid.strip():
+                    task_id = cand_tid
         if not task_id and isinstance(getattr(session, "_active_backstage_hand", None), dict):
-            task_id = session._active_backstage_hand.get("task_id")
+            cand_tid = session._active_backstage_hand.get("task_id")
+            if isinstance(cand_tid, str) and cand_tid.strip():
+                task_id = cand_tid
         if not task_id:
-            task_id = getattr(session, "session_id", None)
+            cand_tid = getattr(session, "session_id", None)
+            if isinstance(cand_tid, str) and cand_tid.strip():
+                task_id = cand_tid
 
-    if task_id:
+    if isinstance(task_id, str) and task_id.strip():
         log_path = Path(f"/tmp/herdr_tasks/{task_id}.log")
         if log_path.is_file():
             try:
@@ -1007,10 +958,10 @@ def salvage_buffer_from_transcript(
             except Exception:
                 pass
 
-    if fallback_buffer and fallback_buffer.strip() and fallback_buffer.strip() not in chunks:
+    if isinstance(fallback_buffer, str) and fallback_buffer.strip() and fallback_buffer.strip() not in chunks:
         chunks.append(fallback_buffer.strip())
 
-    combined = "\n".join(c for c in chunks if c).strip()
+    combined = "\n".join(c for c in chunks if isinstance(c, str) and c).strip()
     if not combined:
         combined = "(no output emitted before interruption)"
     if combined.startswith(SALVAGE_WARNING_PREFIX.strip()):
@@ -2284,6 +2235,12 @@ class IngressGateway:
                 or DEFAULT_SLACK_CHANNEL
             )
 
+            try:
+                from golem.principals import resolve_principal
+                email_principal = resolve_principal(email=sender)
+            except Exception:
+                email_principal = None
+
             email_ctx = {
                 "email_id": email_id,
                 "from": sender,
@@ -2295,6 +2252,8 @@ class IngressGateway:
                 "briefing": briefing_text,
                 "suggested_action": suggested_action,
                 "inspected_urls": inspected_urls,
+                "principal_id": email_principal.principal_id if email_principal else "default",
+                "principal_name": email_principal.display_name if email_principal else "",
             }
 
             # Send message to Carl
@@ -2344,6 +2303,9 @@ class IngressGateway:
                     session.email_context = email_ctx
                     session.last_response = briefing_text
                     session.last_prompt = f"Incoming email received from {sender}: {subject}"
+                    if email_principal is not None:
+                        session.principal_id = email_principal.principal_id
+                        session.principal_name = email_principal.display_name
                     session.touch()
 
                     if hasattr(self.router, "record_session"):
@@ -2843,6 +2805,22 @@ class IngressGateway:
         thread_ts = event.get("thread_ts") or (channel if is_imessage else ts)
         target_cwd = event.get("cwd") or event.get("target_cwd")
 
+        principal_ctx = None
+        principal_token = None
+        try:
+            from golem.principals import resolve_principal
+            principal_ctx = resolve_principal(
+                slack_user_id=None if is_imessage else (str(event.get("user") or "").strip() or None),
+                imessage_handle=(
+                    (str(event.get("user") or event.get("sender") or "").strip() or None)
+                    if is_imessage
+                    else None
+                ),
+                explicit_principal_id=str(event.get("principal_id") or "").strip() or None,
+            )
+        except Exception as exc:
+            logger.debug(f"Principal resolution fallback to default: {exc}")
+
         _orig_add_reaction = globals()["add_reaction"]
         _orig_remove_reaction = globals()["remove_reaction"]
         _orig_swap_reaction = globals()["swap_reaction"]
@@ -2886,6 +2864,9 @@ class IngressGateway:
                 await set_assistant_status(client, channel, thread_ts, "Thinking...")
 
         try:
+            if principal_ctx is not None:
+                from golem.principals import set_current_principal
+                principal_token = set_current_principal(principal_ctx)
             # 4. Command Interception
             cmd_token = clean_text.split()[0].lower() if clean_text.split() else ""
 
@@ -3346,12 +3327,39 @@ class IngressGateway:
                 return
 
             # 5. Warm Session Routing
-            session, is_new_session = await self.router.get_or_create(
-                channel=channel,
-                thread_ts=thread_ts,
-                target_cwd=target_cwd,
-                is_imessage=is_imessage,
-            )
+            p_id = principal_ctx.principal_id if principal_ctx is not None else "default"
+            p_name = principal_ctx.display_name if principal_ctx is not None else ""
+            try:
+                session, is_new_session = await self.router.get_or_create(
+                    channel=channel,
+                    thread_ts=thread_ts,
+                    target_cwd=target_cwd,
+                    is_imessage=is_imessage,
+                    principal_id=p_id,
+                    principal_name=p_name,
+                )
+            except TypeError:
+                session, is_new_session = await self.router.get_or_create(
+                    channel=channel,
+                    thread_ts=thread_ts,
+                    target_cwd=target_cwd,
+                    is_imessage=is_imessage,
+                )
+            if not _is_mock_object(session):
+                session.principal_id = p_id
+                if p_name:
+                    session.principal_name = p_name
+                if os.environ.get("GOLEM_DISABLE_LEDGER") != "1" and not _is_mock_object(client) and not _is_mock_object(self.router):
+                    try:
+                        from golem.state import get_default_task_ledger
+                        get_default_task_ledger().set_thread_pointer(
+                            channel=channel,
+                            thread_ts=thread_ts,
+                            session_id=session.session_id,
+                            principal_id=p_id,
+                        )
+                    except Exception:
+                        pass
 
             if cmd_token in ("/status", "!status", "/eyes", "!eyes"):
                 tool_result = await self._execute_check_eyes(session=session)
@@ -3459,6 +3467,10 @@ class IngressGateway:
                 elif speaker_name:
                     speaker_tag = f"[iMessage Speaker: {speaker_name}]"
                     prompt_to_send = f"{speaker_tag}\n\n{prompt_to_send}" if prompt_to_send else speaker_tag
+
+            if principal_ctx is not None and not principal_ctx.is_default:
+                principal_tag = f"[Active Principal: {principal_ctx.display_name} ({principal_ctx.principal_id})]"
+                prompt_to_send = f"{principal_tag}\n\n{prompt_to_send}" if prompt_to_send else principal_tag
 
             if thread_context:
                 prompt_to_send = f"{thread_context}\n\n{prompt_to_send}"
@@ -3852,6 +3864,12 @@ class IngressGateway:
                 pass
             raise
         finally:
+            if principal_token is not None:
+                try:
+                    from golem.principals import reset_current_principal
+                    reset_current_principal(principal_token)
+                except Exception:
+                    pass
             if thread_ts:
                 await set_assistant_status(client, channel, thread_ts, "")
 
@@ -4786,6 +4804,48 @@ class IngressGateway:
             notes_block = "\n".join(f"- {n}" for n in prior_notes)
             task_desc = f"[Operator Steering Context]\n{notes_block}\n\n{task_desc}"
 
+        active_principal_id = getattr(session, "principal_id", None) or "default"
+        try:
+            from golem.principals import get_current_principal, resolve_chrome_profile_dir
+            if active_principal_id == "default":
+                active_principal_id = get_current_principal().principal_id
+            adapter = getattr(session, "adapter", None)
+            if adapter is not None and hasattr(adapter, "env"):
+                if adapter.env is None:
+                    adapter.env = {}
+                if isinstance(adapter.env, dict):
+                    adapter.env["GOLEM_PRINCIPAL_ID"] = active_principal_id
+                    chrome_dir = resolve_chrome_profile_dir(active_principal_id)
+                    if chrome_dir:
+                        adapter.env["GOLEM_CHROME_PROFILE_DIR"] = chrome_dir
+        except Exception as exc:
+            logger.debug(f"Principal env propagation warning: {exc}")
+
+        ledger_task_id = f"hand_{getattr(session, 'session_id', 'session')}_{int(time.time() * 1000)}"
+        ledger_recorded = False
+        if (
+            os.environ.get("GOLEM_DISABLE_LEDGER") != "1"
+            and not _is_mock_object(session)
+            and not _is_mock_object(client)
+            and not getattr(session, "is_mock", False)
+        ):
+            try:
+                from golem.state import get_default_task_ledger
+                get_default_task_ledger().record_task(
+                    task_id=ledger_task_id,
+                    session_id=getattr(session, "session_id", None) or f"{channel or ''}:{thread_ts or ''}",
+                    channel=channel or "",
+                    thread_ts=thread_ts or "",
+                    command=effective_task[:500],
+                    node=effective_node,
+                    worker=effective_worker,
+                    status="running",
+                    principal_id=active_principal_id,
+                )
+                ledger_recorded = True
+            except Exception:
+                ledger_recorded = False
+
         stream_gen = self._stream_backstage_events(session, task_desc)
         event_queue: asyncio.Queue[Any] = asyncio.Queue()
         sentinel = object()
@@ -5302,6 +5362,17 @@ class IngressGateway:
                     logger.debug(f"WebUI hand settlement warning: {exc}")
 
             # Asynchronous Post-Flight Settlement Reflection
+            if ledger_recorded:
+                try:
+                    from golem.state import get_default_task_ledger
+                    t_status_l = getattr(accumulator, "turn_status", "SUCCESS")
+                    get_default_task_ledger().update_task_status(
+                        task_id=ledger_task_id,
+                        status="completed" if t_status_l == "SUCCESS" else "failed",
+                        exit_code=0 if t_status_l == "SUCCESS" else 1,
+                    )
+                except Exception:
+                    pass
             try:
                 from golem.memory.reflection import record_task_settlement_async
                 t_id = getattr(session, "session_id", f"hand_{int(time.time())}")
@@ -5895,6 +5966,113 @@ class IngressGateway:
             session.pending_memory_proposal = proposal
         return proposal
 
+    async def _execute_check_linear_task_status(
+        self,
+        query: Optional[str] = None,
+        include_runtime_telemetry: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Unified handler for the Mouth `check_linear_task_status` tool.
+        Routes `query`:
+          - Exact Linear issue identifier (`^[A-Za-z]+-\\d+$`) or UUID -> `bridge.get_issue(query)`
+          - Non-empty free-text keyword string -> `bridge.search_issues(query, limit=10)`
+          - Empty / None -> `bridge.get_project_task_tree(limit=10)`
+        """
+        bridge = self._get_linear_bridge()
+        clean_query = str(query or "").strip()
+
+        if clean_query:
+            is_issue_identifier = bool(re.match(r"^[A-Za-z]+-\d+$", clean_query))
+            is_uuid = bool(
+                re.match(
+                    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+                    clean_query,
+                )
+            )
+            if is_issue_identifier or is_uuid:
+                issue = await bridge.get_issue(clean_query)
+                if isinstance(issue, dict) and issue.get("ok") is False:
+                    err_code = issue.get("error") or "NOT_FOUND"
+                    return {
+                        "status": err_code,
+                        "mode": "issue",
+                        "query": clean_query,
+                        "error": err_code,
+                        "message": issue.get("message") or f"Linear issue '{clean_query}' was not found.",
+                    }
+                res: Dict[str, Any] = {
+                    "status": "SUCCESS",
+                    "mode": "issue",
+                    "query": clean_query,
+                    "issue": issue,
+                }
+                if include_runtime_telemetry and isinstance(issue, dict):
+                    res["runtime_telemetry"] = self._build_ticket_runtime_telemetry(issue)
+                return res
+
+            matches = await bridge.search_issues(clean_query, limit=10)
+            formatted_matches: List[Dict[str, Any]] = []
+            for item in (matches or []):
+                if not isinstance(item, dict):
+                    continue
+                raw_state = item.get("state")
+                state_name = (
+                    raw_state.get("name", "Unknown")
+                    if isinstance(raw_state, dict)
+                    else (str(raw_state) if raw_state else "Unknown")
+                )
+                entry: Dict[str, Any] = {
+                    "identifier": item.get("identifier", ""),
+                    "title": item.get("title", ""),
+                    "state": state_name,
+                    "url": item.get("url", ""),
+                }
+                if isinstance(item.get("project"), dict) and item["project"].get("name"):
+                    entry["project"] = item["project"]["name"]
+                elif isinstance(item.get("project"), str) and item["project"]:
+                    entry["project"] = item["project"]
+                if isinstance(item.get("team"), dict) and item["team"].get("key"):
+                    entry["team"] = item["team"]["key"]
+                elif isinstance(item.get("team"), str) and item["team"]:
+                    entry["team"] = item["team"]
+                if isinstance(item.get("assignee"), dict) and item["assignee"].get("name"):
+                    entry["assignee"] = item["assignee"]["name"]
+                elif isinstance(item.get("assignee"), str) and item["assignee"]:
+                    entry["assignee"] = item["assignee"]
+                if item.get("labels"):
+                    entry["labels"] = item["labels"]
+                if item.get("parent"):
+                    entry["parent"] = item["parent"]
+                if item.get("description"):
+                    entry["description"] = item["description"]
+                if include_runtime_telemetry:
+                    entry["runtime_telemetry"] = self._build_ticket_runtime_telemetry(item)
+                formatted_matches.append(entry)
+            return {
+                "status": "SUCCESS",
+                "mode": "search",
+                "query": clean_query,
+                "tasks": formatted_matches,
+            }
+
+        trees = await bridge.get_project_task_tree(limit=10)
+        formatted: List[Dict[str, Any]] = []
+        for parent in trees:
+            subtasks_status = [
+                f"[{c.get('identifier', '')}] {c.get('title', '')} -> {c.get('state', {}).get('name', 'Unknown')}"
+                for c in parent.get("children", {}).get("nodes", [])
+            ]
+            entry = {
+                "parent_key": parent.get("identifier", ""),
+                "title": parent.get("title", ""),
+                "state": parent.get("state", {}).get("name", "Unknown"),
+                "subtasks": subtasks_status,
+            }
+            if include_runtime_telemetry:
+                entry["runtime_telemetry"] = self._build_ticket_runtime_telemetry(parent)
+            formatted.append(entry)
+        return {"status": "SUCCESS", "tasks": formatted}
+
     async def _execute_tool_call(
         self,
         tool_name: str,
@@ -6010,22 +6188,10 @@ class IngressGateway:
                 res_payload["related_issue_key"] = plan.get("parent", {}).get("related_issue_key") or related_issue_key
             return res_payload
         elif tool_name == "check_linear_task_status":
-            from golem.linear_bridge import LinearBridge
-            bridge = self._get_linear_bridge()
-            trees = await bridge.get_project_task_tree(limit=10)
-            formatted = []
-            for parent in trees:
-                subtasks_status = [
-                    f"[{c.get('identifier', '')}] {c.get('title', '')} -> {c.get('state', {}).get('name', 'Unknown')}"
-                    for c in parent.get("children", {}).get("nodes", [])
-                ]
-                formatted.append({
-                    "parent_key": parent.get("identifier", ""),
-                    "title": parent.get("title", ""),
-                    "state": parent.get("state", {}).get("name", "Unknown"),
-                    "subtasks": subtasks_status,
-                })
-            return {"status": "SUCCESS", "tasks": formatted}
+            return await self._execute_check_linear_task_status(
+                query=tool_args.get("query"),
+                include_runtime_telemetry=False,
+            )
         elif tool_name == "approve_linear_task":
             from golem.linear_bridge import LinearBridge
             bridge = self._get_linear_bridge()
@@ -6700,23 +6866,10 @@ class IngressGateway:
                     if plan.get("parent", {}).get("related_issue_key") or related_issue_key:
                         tool_result["related_issue_key"] = plan.get("parent", {}).get("related_issue_key") or related_issue_key
                 elif fn_name == "check_linear_task_status":
-                    from golem.linear_bridge import LinearBridge
-                    bridge = self._get_linear_bridge()
-                    trees = await bridge.get_project_task_tree(limit=10)
-                    formatted = []
-                    for parent in trees:
-                        subtasks_status = [
-                            f"[{c.get('identifier', '')}] {c.get('title', '')} -> {c.get('state', {}).get('name', 'Unknown')}"
-                            for c in parent.get("children", {}).get("nodes", [])
-                        ]
-                        formatted.append({
-                            "parent_key": parent.get("identifier", ""),
-                            "title": parent.get("title", ""),
-                            "state": parent.get("state", {}).get("name", "Unknown"),
-                            "subtasks": subtasks_status,
-                            "runtime_telemetry": self._build_ticket_runtime_telemetry(parent),
-                        })
-                    tool_result = {"status": "SUCCESS", "tasks": formatted}
+                    tool_result = await self._execute_check_linear_task_status(
+                        query=fn_args.get("query"),
+                        include_runtime_telemetry=True,
+                    )
                 elif fn_name == "settle_linear_subtasks":
                     bridge = self._get_linear_bridge()
                     thread_ref = _THREAD_REF.get() or (f"{channel}:{thread_ts}" if channel and thread_ts else "")
@@ -7061,7 +7214,7 @@ class IngressGateway:
 
             if (
                 session is not None
-                and (getattr(session, "_cancelled_mid_turn", False) or getattr(session, "state", None) == SessionState.CLOSED)
+                and (getattr(session, "_cancelled_mid_turn", False) is True or getattr(session, "state", None) == SessionState.CLOSED)
                 and isinstance(tool_result, dict)
             ):
                 cancel_reason = str(getattr(session, "_last_cancel_reason", "") or "").lower()

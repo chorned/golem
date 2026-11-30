@@ -1512,6 +1512,187 @@ async def test_nose_nudge_evaluation_auto_settles_claimed_fixed_via_tool_call():
         assert telemetry.get("parent_settled") is True
 
 
+@pytest.mark.asyncio
+async def test_execute_tool_call_check_linear_task_status_routing():
+    """Verify _execute_tool_call routes identifier/UUID -> get_issue, keyword -> search_issues, empty -> get_project_task_tree."""
+    gateway = IngressGateway()
+    mock_bridge = MagicMock()
+    mock_bridge.get_issue = AsyncMock(
+        return_value={
+            "ok": True,
+            "id": "11111111-2222-3333-4444-555555555555",
+            "identifier": "CHO-520",
+            "title": "Single Issue Lookup",
+            "description": "Detailed body",
+            "url": "https://linear.app/cho/issue/CHO-520",
+            "state": {"name": "In Progress", "type": "started"},
+            "team": {"key": "CHO", "name": "Chief Ops"},
+            "project": {"id": "p-1", "name": "OtherProject"},
+            "labels": ["ops"],
+            "parent": None,
+            "subtasks": [],
+            "comments": [],
+        }
+    )
+    mock_bridge.search_issues = AsyncMock(
+        return_value=[
+            {
+                "id": "id-2",
+                "identifier": "ENG-88",
+                "title": "Podcast search match",
+                "description": "Matches keyword",
+                "url": "https://linear.app/eng/issue/ENG-88",
+                "state": {"name": "Todo", "type": "unstarted"},
+                "team": {"key": "ENG", "name": "Engineering"},
+                "project": {"id": "p-2", "name": "Media"},
+                "assignee": {"name": "Hermes", "email": "hermes.horned@gmail.com"},
+                "labels": ["audio"],
+                "parent": None,
+            }
+        ]
+    )
+    mock_bridge.get_project_task_tree = AsyncMock(
+        return_value=[
+            {
+                "identifier": "CHO-100",
+                "title": "Golem Brain Task",
+                "state": {"name": "In Progress"},
+                "children": {"nodes": []},
+            }
+        ]
+    )
+    gateway.linear_bridge = mock_bridge
+
+    # 1. Identifier -> get_issue
+    res_id = await gateway._execute_tool_call("check_linear_task_status", {"query": "CHO-520"})
+    assert res_id["status"] == "SUCCESS"
+    assert res_id["mode"] == "issue"
+    assert res_id["issue"]["identifier"] == "CHO-520"
+    mock_bridge.get_issue.assert_awaited_once_with("CHO-520")
+
+    # 2. UUID -> get_issue
+    issue_uuid = "11111111-2222-3333-4444-555555555555"
+    mock_bridge.get_issue.reset_mock()
+    res_uuid = await gateway._execute_tool_call("check_linear_task_status", {"query": issue_uuid})
+    assert res_uuid["status"] == "SUCCESS"
+    assert res_uuid["mode"] == "issue"
+    mock_bridge.get_issue.assert_awaited_once_with(issue_uuid)
+
+    # 3. NOT_FOUND from get_issue
+    mock_bridge.get_issue.reset_mock()
+    mock_bridge.get_issue.return_value = {
+        "ok": False,
+        "error": "NOT_FOUND",
+        "message": "Linear issue 'CHO-9999' was not found.",
+        "identifier": "CHO-9999",
+    }
+    res_missing = await gateway._execute_tool_call("check_linear_task_status", {"query": "CHO-9999"})
+    assert res_missing["status"] == "NOT_FOUND"
+    assert res_missing["error"] == "NOT_FOUND"
+    assert "CHO-9999" in res_missing["message"]
+
+    # 4. Free-text keyword -> search_issues
+    res_kw = await gateway._execute_tool_call("check_linear_task_status", {"query": "podcast pipeline"})
+    assert res_kw["status"] == "SUCCESS"
+    assert res_kw["mode"] == "search"
+    assert len(res_kw["tasks"]) == 1
+    assert res_kw["tasks"][0]["identifier"] == "ENG-88"
+    assert res_kw["tasks"][0]["project"] == "Media"
+    mock_bridge.search_issues.assert_awaited_once_with("podcast pipeline", limit=10)
+
+    # 5. Empty query -> get_project_task_tree(limit=10)
+    res_empty = await gateway._execute_tool_call("check_linear_task_status", {})
+    assert res_empty["status"] == "SUCCESS"
+    assert len(res_empty["tasks"]) == 1
+    assert res_empty["tasks"][0]["parent_key"] == "CHO-100"
+    mock_bridge.get_project_task_tree.assert_awaited_once_with(limit=10)
+
+
+@pytest.mark.asyncio
+async def test_run_mouth_turn_check_linear_task_status_routes_identifier_and_keyword():
+    """Verify _run_mouth_turn routes query='CHO-520' -> get_issue and query='podcast' -> search_issues."""
+    gateway = IngressGateway()
+    client = MagicMock()
+    client.post_chat_message = AsyncMock()
+    client.add_reaction = AsyncMock()
+
+    mock_issue = {
+        "ok": True,
+        "id": "uuid-520",
+        "identifier": "CHO-520",
+        "title": "Cross-project issue",
+        "description": "Issue description text",
+        "url": "https://linear.app/cho/issue/CHO-520",
+        "state": {"name": "Todo", "type": "unstarted"},
+        "team": {"key": "CHO", "name": "Chief Ops"},
+        "project": {"id": "p-9", "name": "ExternalProject"},
+        "assignee": {"name": "Carl", "email": "k.horned@gmail.com"},
+        "labels": ["urgent"],
+        "parent": {"id": "p-0", "identifier": "CHO-500", "title": "Epic"},
+        "subtasks": [{"id": "s-1", "identifier": "CHO-521", "title": "Sub 1", "state": {"name": "Done", "type": "completed"}, "url": ""}],
+        "comments": [{"id": "c-1", "author": "Carl", "createdAt": "2026-11-26T00:00:00Z", "body": "Latest comment"}],
+    }
+
+    gemini_turn1_issue = {
+        "candidates": [{"content": {"parts": [{"functionCall": {"name": "check_linear_task_status", "args": {"query": "CHO-520"}}}]}}]
+    }
+    gemini_turn2_issue = {
+        "candidates": [{"content": {"parts": [{"text": "CHO-520 is in Todo under ExternalProject."}]}}]
+    }
+
+    with patch("golem.gateway.ingress.call_gemini_api", new_callable=AsyncMock) as mock_gemini, \
+         patch("golem.linear_bridge.LinearBridge.get_issue", new_callable=AsyncMock) as mock_get_issue, \
+         patch("golem.linear_bridge.LinearBridge.get_project_task_tree", new_callable=AsyncMock) as mock_tree:
+        mock_gemini.side_effect = [gemini_turn1_issue, gemini_turn2_issue]
+        mock_get_issue.return_value = mock_issue
+
+        event = {"channel": "C123", "ts": "200.1", "thread_ts": "200.1", "text": "What is CHO-520?"}
+        await gateway.handle_message(event, client)
+
+        mock_get_issue.assert_awaited_once_with("CHO-520")
+        mock_tree.assert_not_awaited()
+        # Verify the compacted functionResponse sent back to Gemini preserved the issue fields
+        turn2_payload = mock_gemini.call_args_list[1].args[0] if mock_gemini.call_args_list[1].args else mock_gemini.call_args_list[1].kwargs["payload"]
+        fn_resp_parts = [
+            p["functionResponse"]["response"]
+            for msg in turn2_payload["contents"]
+            for p in msg.get("parts", [])
+            if isinstance(p, dict) and "functionResponse" in p
+        ]
+        assert fn_resp_parts, "Expected functionResponse in turn 2 contents"
+        fn_content = fn_resp_parts[-1].get("content", fn_resp_parts[-1])
+        assert fn_content["issue"]["identifier"] == "CHO-520"
+        assert fn_content["issue"]["description"] == "Issue description text"
+        assert fn_content["issue"]["comments"][0]["body"] == "Latest comment"
+
+    # Now verify keyword search routing in _run_mouth_turn
+    gemini_turn1_kw = {
+        "candidates": [{"content": {"parts": [{"functionCall": {"name": "check_linear_task_status", "args": {"query": "podcast"}}}]}}]
+    }
+    gemini_turn2_kw = {
+        "candidates": [{"content": {"parts": [{"text": "Found 1 podcast issue: ENG-88."}]}}]
+    }
+    with patch("golem.gateway.ingress.call_gemini_api", new_callable=AsyncMock) as mock_gemini, \
+         patch("golem.linear_bridge.LinearBridge.search_issues", new_callable=AsyncMock) as mock_search, \
+         patch("golem.linear_bridge.LinearBridge.get_project_task_tree", new_callable=AsyncMock) as mock_tree:
+        mock_gemini.side_effect = [gemini_turn1_kw, gemini_turn2_kw]
+        mock_search.return_value = [
+            {
+                "id": "id-88",
+                "identifier": "ENG-88",
+                "title": "Podcast workflow",
+                "state": {"name": "In Progress", "type": "started"},
+                "url": "https://linear.app/eng/issue/ENG-88",
+            }
+        ]
+        event = {"channel": "C123", "ts": "200.2", "thread_ts": "200.2", "text": "Find podcast tickets"}
+        await gateway.handle_message(event, client)
+
+        mock_search.assert_awaited_once_with("podcast", limit=10)
+        mock_tree.assert_not_awaited()
+
+
+
 
 
 

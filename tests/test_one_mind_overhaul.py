@@ -135,7 +135,10 @@ class TestCallGeminiApiFailover(unittest.IsolatedAsyncioTestCase):
 
     async def test_automatic_failover_to_gemini_38_flash_on_quota_error(self):
         """Verify call_gemini_api catches 429 quota exhaustion and fails over to gemini-3.8-flash."""
-        with patch.dict(os.environ, {"MOUTH_MODEL": "gemini-4-argon"}):
+        with patch("golem.config._get_file_env", return_value={}), patch.dict(
+            os.environ,
+            {"MOUTH_MODEL": "gemini-4-argon", "MOUTH_FALLBACK_MODELS": "", "GOLEM_MOUTH_FALLBACK_MODELS": ""},
+        ):
             fallbacks = get_mouth_fallback_models()
             self.assertIn("gemini-3.8-flash", fallbacks)
 

@@ -97,6 +97,8 @@ class SessionHandle:
         driver: Optional[Any] = None,
         runner_pane_id: Optional[str] = None,
         webui_server: Optional[Any] = None,
+        principal_id: str = "default",
+        principal_name: str = "",
     ) -> None:
         self.session_id: str = session_id
         self.channel: str = channel
@@ -104,6 +106,8 @@ class SessionHandle:
         self.adapter: Any = driver if driver is not None else adapter
         self.target_cwd: str = target_cwd
         self.is_imessage: bool = is_imessage
+        self.principal_id: str = (principal_id or "default").strip() or "default"
+        self.principal_name: str = (principal_name or "").strip()
         self.timeout_seconds: float = timeout_seconds
         self.harness: Optional[Any] = harness
         self.workspace_id: Optional[str] = workspace_id

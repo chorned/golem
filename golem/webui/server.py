@@ -854,6 +854,8 @@ class WebUIServer:
         self.app.router.add_get("/api/wiki/doc", self.handle_wiki_doc)
         self.app.router.add_post("/api/wiki/save", self.handle_wiki_save)
         self.app.router.add_get("/api/wiki/search", self.handle_wiki_search)
+        self.app.router.add_get("/oauth/connect/{token}", self.handle_oauth_connect)
+        self.app.router.add_get("/oauth/callback/{provider}", self.handle_oauth_callback)
 
     def start_hand_simulation(self, count: int = 6) -> None:
         """Start background simulation of N hand agents for testing/demonstration."""
@@ -1124,6 +1126,123 @@ class WebUIServer:
         wiki = GolemWiki()
         results = await asyncio.to_thread(wiki.search, query)
         return web.json_response({"ok": True, "results": results})
+
+    @staticmethod
+    def _render_oauth_html(title: str, headline: str, body_html: str, *, status_code: int = 200) -> web.Response:
+        import html as _html
+        doc = (
+            "<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>"
+            "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+            f"<title>{_html.escape(title)}</title>"
+            "<style>"
+            "body{margin:0;padding:24px;font-family:-apple-system,BlinkMacSystemFont,sans-serif;"
+            "background:#0d1117;color:#e6edf3;display:flex;justify-content:center;align-items:center;min-height:90vh;}"
+            ".card{max-width:420px;width:100%;background:#161b22;border:1px solid #30363d;border-radius:14px;padding:24px;box-shadow:0 8px 24px rgba(0,0,0,.4);}"
+            "h1{font-size:1.25rem;margin:0 0 12px;}p,li{color:#8b949e;line-height:1.5;font-size:.95rem;}"
+            ".pill{display:inline-block;padding:4px 10px;border-radius:999px;background:#1f6feb22;color:#58a6ff;font-size:.8rem;margin-bottom:12px;}"
+            ".btn{display:block;text-align:center;margin-top:20px;padding:14px 16px;border-radius:10px;background:#238636;color:#fff;text-decoration:none;font-weight:600;}"
+            "code{background:#21262d;padding:2px 6px;border-radius:6px;color:#e6edf3;}"
+            "</style></head><body><div class='card'>"
+            f"<h1>{_html.escape(headline)}</h1>{body_html}"
+            "</div></body></html>"
+        )
+        return web.Response(text=doc, status=status_code, content_type="text/html")
+
+    def _resolve_oauth_vault(self) -> Any:
+        custom = getattr(self, "oauth_vault", None)
+        if custom is not None:
+            return custom
+        from golem.vault import get_default_oauth_vault
+        return get_default_oauth_vault()
+
+    async def handle_oauth_connect(self, request: web.Request) -> web.Response:
+        """Render mobile PKCE Connect Card or redirect (?go=1) behind WebUI (:8765)."""
+        import html as _html
+        from golem.vault import VaultError
+
+        token = (request.match_info.get("token") or "").strip()
+        vault = self._resolve_oauth_vault()
+        status_tag, meta = vault.inspect_connect_session(token)
+
+        if status_tag in ("expired", "consumed"):
+            msg = (
+                "This one-time connect link has already been used."
+                if status_tag == "consumed"
+                else "This one-time connect link has expired. Request a fresh link in Slack or iMessage."
+            )
+            return self._render_oauth_html("Connect Link Inactive", "Link no longer active", f"<p>{msg}</p>", status_code=410)
+        if status_tag == "not_found" or meta is None:
+            return self._render_oauth_html(
+                "Connect Link Not Found",
+                "Connect link not found",
+                "<p>This authorization link does not exist or has been removed.</p>",
+                status_code=404,
+            )
+
+        if str(request.query.get("go") or "").strip() == "1":
+            try:
+                authorize_url = vault.build_authorize_redirect(token)
+                return web.Response(status=302, text="", headers={"Location": authorize_url})
+            except VaultError as ve:
+                return self._render_oauth_html(
+                    "Authorization Error",
+                    "Cannot start authorization",
+                    f"<p>{_html.escape(str(ve))}</p>",
+                    status_code=ve.status_code,
+                )
+
+        provider_name = _html.escape(str(meta.get("provider_name") or meta.get("provider_id") or "OAuth"))
+        principal_id = _html.escape(str(meta.get("principal_id") or "default"))
+        scopes = meta.get("scopes") or []
+        scope_items = "".join(f"<li><code>{_html.escape(str(s))}</code></li>" for s in scopes[:8])
+        scopes_block = f"<p>Requested scopes:</p><ul>{scope_items}</ul>" if scope_items else ""
+        go_href = f"/oauth/connect/{_html.escape(token)}?go=1"
+        body = (
+            f"<div class='pill'>Principal: {principal_id}</div>"
+            f"<p>Authorize Golem to access your <strong>{provider_name}</strong> account securely using PKCE. "
+            "Tokens stay encrypted inside Golem's vault and never enter chat prompts.</p>"
+            f"{scopes_block}"
+            f"<a class='btn' href='{go_href}'>Continue to {provider_name}</a>"
+        )
+        return self._render_oauth_html(f"Connect {provider_name}", f"Connect {provider_name}", body, status_code=200)
+
+    async def handle_oauth_callback(self, request: web.Request) -> web.Response:
+        """Complete PKCE OAuth authorization code exchange and consume single-use connect state."""
+        import html as _html
+        from golem.vault import VaultError
+
+        provider_id = (request.match_info.get("provider") or "").strip().lower()
+        err = (request.query.get("error") or "").strip()
+        if err:
+            desc = (request.query.get("error_description") or err).strip()
+            return self._render_oauth_html(
+                "Authorization Denied",
+                "Authorization cancelled",
+                f"<p>{_html.escape(desc)}</p>",
+                status_code=400,
+            )
+
+        state = (request.query.get("state") or "").strip()
+        code = (request.query.get("code") or "").strip()
+        vault = self._resolve_oauth_vault()
+        try:
+            res = await vault.complete_callback(provider_id, state=state, code=code)
+        except VaultError as ve:
+            return self._render_oauth_html(
+                "OAuth Callback Failed",
+                "Connection could not be completed",
+                f"<p>{_html.escape(str(ve))}</p>",
+                status_code=ve.status_code,
+            )
+
+        pname = _html.escape(str(res.get("provider_name") or provider_id))
+        pid = _html.escape(str(res.get("principal_id") or "default"))
+        return self._render_oauth_html(
+            f"{pname} Connected",
+            f"Connected to {pname}",
+            f"<div class='pill'>Principal: {pid}</div><p>Credentials encrypted and saved. You can close this tab now.</p>",
+            status_code=200,
+        )
 
     async def handle_colossus_bg(self, request: web.Request) -> web.Response:
         """Serve local colossus backdrop image for air-gapped / offline retro aesthetic."""
@@ -2258,7 +2377,7 @@ def get_system_status() -> Dict[str, Any]:
         nose_model = ""
 
     nose_data: Dict[str, Any] = {
-        "model": nose_model or "gemini-flash-lite-latest",
+        "model": nose_model or "gemini-3.5-flash-lite",
         "smells_off": False,
         "quiescent": True,
         "seconds_ago": 0.0,
@@ -2407,7 +2526,7 @@ def get_system_status() -> Dict[str, Any]:
         eyes_model = ""
 
     eyes_data: Dict[str, Any] = {
-        "model": eyes_model or "gemini-flash-lite-latest",
+        "model": eyes_model or "gemini-3.5-flash-lite",
         "state": "IDLE",
         "active_command": "",
         "command": "",

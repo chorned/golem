@@ -1052,6 +1052,387 @@ class LinearBridge:
         tree_nodes.sort(key=_tree_sort_key)
         return tree_nodes[:limit]
 
+    @staticmethod
+    def _normalize_issue_summary(node: Dict[str, Any]) -> Dict[str, Any]:
+        """Normalize a raw Linear GraphQL issue node into a clean summary dictionary."""
+        state_obj = node.get("state") or {}
+        team_obj = node.get("team")
+        project_obj = node.get("project")
+        assignee_obj = node.get("assignee")
+        parent_obj = node.get("parent")
+        labels_nodes = (node.get("labels") or {}).get("nodes") or []
+
+        return {
+            "id": node.get("id") or "",
+            "identifier": node.get("identifier") or "",
+            "title": node.get("title") or "",
+            "description": node.get("description") or "",
+            "url": node.get("url") or "",
+            "createdAt": node.get("createdAt") or "",
+            "updatedAt": node.get("updatedAt") or "",
+            "priority": node.get("priority"),
+            "state": {
+                "name": state_obj.get("name") or "Unknown",
+                "type": state_obj.get("type") or "",
+            },
+            "team": (
+                {
+                    "key": team_obj.get("key") or "",
+                    "name": team_obj.get("name") or "",
+                }
+                if isinstance(team_obj, dict) and (team_obj.get("key") or team_obj.get("name"))
+                else None
+            ),
+            "project": (
+                {
+                    "id": project_obj.get("id") or "",
+                    "name": project_obj.get("name") or "",
+                }
+                if isinstance(project_obj, dict) and (project_obj.get("id") or project_obj.get("name"))
+                else None
+            ),
+            "assignee": (
+                {
+                    "name": assignee_obj.get("name") or assignee_obj.get("displayName") or "",
+                    "email": assignee_obj.get("email") or "",
+                }
+                if isinstance(assignee_obj, dict)
+                else None
+            ),
+            "labels": [
+                lbl.get("name")
+                for lbl in labels_nodes
+                if isinstance(lbl, dict) and lbl.get("name")
+            ],
+            "parent": (
+                {
+                    "id": parent_obj.get("id") or "",
+                    "identifier": parent_obj.get("identifier") or "",
+                    "title": parent_obj.get("title") or "",
+                }
+                if isinstance(parent_obj, dict)
+                else None
+            ),
+        }
+
+    async def get_issue(
+        self,
+        key_or_id: str,
+        max_comments: int = 10,
+    ) -> Dict[str, Any]:
+        """
+        Fetch any single Linear issue by human-readable identifier (e.g. 'CHO-520')
+        or UUID via GraphQL, regardless of project or completion state.
+
+        Returns a structured dictionary with ``ok: True`` and full issue details
+        (including state, team, project, assignee, labels, parent, subtasks/children,
+        and recent comments up to ``max_comments``), or ``{"ok": False, "error": "NOT_FOUND", ...}``
+        when the issue does not exist. Genuine HTTP, network, auth, or other GraphQL errors
+        are raised loudly as ``LinearBridgeError`` / transport exceptions.
+        """
+        clean = (key_or_id or "").strip()
+        if not clean:
+            return {
+                "ok": False,
+                "error": "NOT_FOUND",
+                "message": "Issue identifier or UUID is required.",
+                "identifier": "",
+            }
+
+        is_uuid = bool(
+            re.match(
+                r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+                clean,
+            )
+        )
+        lookup_id = clean if is_uuid else clean.upper()
+        effective_comment_limit = max(1, int(max_comments)) if max_comments and int(max_comments) > 0 else 1
+
+        query = """
+        query GetIssueDetails($id: String!, $commentLimit: Int!) {
+            issue(id: $id) {
+                id
+                identifier
+                title
+                description
+                url
+                createdAt
+                updatedAt
+                priority
+                state {
+                    id
+                    name
+                    type
+                }
+                team {
+                    id
+                    key
+                    name
+                }
+                project {
+                    id
+                    name
+                }
+                assignee {
+                    id
+                    name
+                    displayName
+                    email
+                }
+                labels {
+                    nodes {
+                        id
+                        name
+                        color
+                    }
+                }
+                parent {
+                    id
+                    identifier
+                    title
+                }
+                children {
+                    nodes {
+                        id
+                        identifier
+                        title
+                        url
+                        state {
+                            id
+                            name
+                            type
+                        }
+                    }
+                }
+                comments(last: $commentLimit) {
+                    nodes {
+                        id
+                        body
+                        createdAt
+                        user {
+                            name
+                            displayName
+                        }
+                    }
+                }
+            }
+        }
+        """
+
+        try:
+            data = await self.execute_query(
+                query,
+                {"id": lookup_id, "commentLimit": effective_comment_limit},
+            )
+        except LinearBridgeError as exc:
+            err_msg = str(exc)
+            err_lower = err_msg.lower()
+            is_gql_not_found = (
+                "linear graphql error:" in err_lower
+                and ("entity not found" in err_lower or "issue not found" in err_lower)
+                and not any(tok in err_lower for tok in ("authentication", "unauthorized", "forbidden"))
+            )
+            if is_gql_not_found:
+                return {
+                    "ok": False,
+                    "error": "NOT_FOUND",
+                    "message": f"Linear issue '{lookup_id}' was not found.",
+                    "identifier": lookup_id,
+                }
+            raise
+
+        issue = data.get("issue") if isinstance(data, dict) else None
+        if not isinstance(issue, dict) or not (issue.get("id") or issue.get("identifier")):
+            return {
+                "ok": False,
+                "error": "NOT_FOUND",
+                "message": f"Linear issue '{lookup_id}' was not found.",
+                "identifier": lookup_id,
+            }
+
+        normalized = self._normalize_issue_summary(issue)
+        if not normalized["identifier"]:
+            normalized["identifier"] = lookup_id
+
+        raw_children = (issue.get("children") or {}).get("nodes") or []
+        subtasks: List[Dict[str, Any]] = []
+        for child in raw_children:
+            if not isinstance(child, dict):
+                continue
+            c_state = child.get("state") or {}
+            subtasks.append({
+                "id": child.get("id") or "",
+                "identifier": child.get("identifier") or "",
+                "title": child.get("title") or "",
+                "url": child.get("url") or "",
+                "state": {
+                    "name": c_state.get("name") or "Unknown",
+                    "type": c_state.get("type") or "",
+                },
+            })
+
+        raw_comments = (issue.get("comments") or {}).get("nodes") or []
+        comments: List[Dict[str, Any]] = []
+        if max_comments and int(max_comments) > 0:
+            for comment in raw_comments[-int(max_comments):]:
+                if not isinstance(comment, dict):
+                    continue
+                user_obj = comment.get("user") or {}
+                comments.append({
+                    "id": comment.get("id") or "",
+                    "body": comment.get("body") or "",
+                    "createdAt": comment.get("createdAt") or "",
+                    "author": user_obj.get("name") or user_obj.get("displayName") or "",
+                })
+
+        normalized["ok"] = True
+        normalized["subtasks"] = subtasks
+        normalized["children"] = subtasks
+        normalized["comments"] = comments
+        return normalized
+
+    async def search_issues(
+        self,
+        query: str,
+        limit: int = 10,
+    ) -> List[Dict[str, Any]]:
+        """
+        Search Linear issues across the workspace using a free-text query.
+
+        Uses Linear's ``searchIssues`` full-text GraphQL query with a schema-compatibility
+        fallback to ``issues(filter: ...)`` if ``searchIssues`` is unavailable.
+        Returns a list of normalized issue summary dictionaries (up to ``limit``).
+        Raises ``LinearBridgeError`` / transport exceptions on API or network failures.
+        """
+        term = (query or "").strip()
+        if not term:
+            return []
+
+        effective_limit = max(1, min(int(limit), 50))
+
+        search_gql = """
+        query SearchIssues($term: String!, $first: Int!) {
+            searchIssues(term: $term, first: $first) {
+                nodes {
+                    id
+                    identifier
+                    title
+                    description
+                    url
+                    createdAt
+                    updatedAt
+                    priority
+                    state {
+                        name
+                        type
+                    }
+                    team {
+                        key
+                        name
+                    }
+                    project {
+                        id
+                        name
+                    }
+                    assignee {
+                        name
+                        displayName
+                        email
+                    }
+                    labels {
+                        nodes {
+                            name
+                        }
+                    }
+                    parent {
+                        id
+                        identifier
+                        title
+                    }
+                }
+            }
+        }
+        """
+
+        fallback_gql = """
+        query SearchIssuesFilter($filter: IssueFilter, $first: Int!) {
+            issues(filter: $filter, first: $first, orderBy: updatedAt) {
+                nodes {
+                    id
+                    identifier
+                    title
+                    description
+                    url
+                    createdAt
+                    updatedAt
+                    priority
+                    state {
+                        name
+                        type
+                    }
+                    team {
+                        key
+                        name
+                    }
+                    project {
+                        id
+                        name
+                    }
+                    assignee {
+                        name
+                        displayName
+                        email
+                    }
+                    labels {
+                        nodes {
+                            name
+                        }
+                    }
+                    parent {
+                        id
+                        identifier
+                        title
+                    }
+                }
+            }
+        }
+        """
+
+        nodes: List[Dict[str, Any]] = []
+        try:
+            data = await self.execute_query(
+                search_gql,
+                {"term": term, "first": effective_limit},
+            )
+            nodes = ((data.get("searchIssues") or {}).get("nodes") or []) if isinstance(data, dict) else []
+        except LinearBridgeError as exc:
+            err_lower = str(exc).lower()
+            is_schema_unsupported = (
+                "linear graphql error:" in err_lower
+                and "searchissues" in err_lower
+                and ("cannot query field" in err_lower or "unknown" in err_lower)
+            )
+            if not is_schema_unsupported:
+                raise
+            logger.debug(f"searchIssues unavailable in schema, falling back to filtered issues query: {exc}")
+            filter_vars = {
+                "or": [
+                    {"title": {"containsIgnoreCase": term}},
+                    {"description": {"containsIgnoreCase": term}},
+                ]
+            }
+            data = await self.execute_query(
+                fallback_gql,
+                {"filter": filter_vars, "first": effective_limit},
+            )
+            nodes = ((data.get("issues") or {}).get("nodes") or []) if isinstance(data, dict) else []
+
+        return [
+            self._normalize_issue_summary(node)
+            for node in nodes[:effective_limit]
+            if isinstance(node, dict)
+        ]
+
     async def get_viewer(self) -> Dict[str, Any]:
         """Fetch authenticated viewer metadata (id, name, displayName, email)."""
         if self._viewer_cache:
