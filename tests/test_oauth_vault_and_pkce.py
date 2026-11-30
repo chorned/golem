@@ -318,6 +318,11 @@ class TestOAuthVaultAndPKCE(unittest.TestCase):
             self.assertIn("[REDACTED_OAUTH_TOKEN]", str(ctx.exception))
 
     def test_google_workspace_and_spotify_vault_integration_and_legacy_fallback(self):
+        gw_script = ROOT_DIR / "skills/google-workspace/scripts/google_api.py"
+        sp_script = ROOT_DIR / "skills/spotify-playlist/scripts/spotify_playlist.py"
+        if not gw_script.is_file() or not sp_script.is_file():
+            self.skipTest("Local gitignored skills/ scripts not present in this checkout")
+
         with tempfile.TemporaryDirectory() as tmpdir:
             vault_db = Path(tmpdir) / "vault.db"
             os.environ["GOLEM_VAULT_DB_PATH"] = str(vault_db)

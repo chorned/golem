@@ -16,7 +16,7 @@ Golem requires **Python 3.11** or newer (fully tested on Python 3.11, 3.12, 3.13
 
 1. **Clone the Repository:**
    ```bash
-   git clone https://github.com/kunchenguid/firstmate.git golem
+   git clone https://github.com/chorned/golem.git
    cd golem
    ```
 
