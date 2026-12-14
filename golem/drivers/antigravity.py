@@ -37,6 +37,19 @@ from .base import BaseAgentDriver
 logger = logging.getLogger("Golem.Agent.Drivers.Antigravity")
 
 
+from golem.acp_client import (
+    DEFAULT_EXHAUSTED_TTL_SECONDS,
+    MAX_EXHAUSTED_TTL_SECONDS,
+    QUOTA_ERROR_PATTERN,
+    _EXHAUSTED_MODELS,
+    clear_exhausted_models,
+    is_model_exhausted,
+    is_quota_error,
+    mark_model_exhausted,
+    parse_quota_reset_seconds,
+)
+
+
 def _resolve_default_agy_bin() -> str:
     env_bin = os.environ.get("GOLEM_AGY_BIN")
     if env_bin and os.path.exists(env_bin):
@@ -63,70 +76,6 @@ def _resolve_default_agy_bin() -> str:
 
 
 DEFAULT_AGY_BIN = _resolve_default_agy_bin()
-
-# Matches AGY / upstream quota-exhaustion failures (subscription quota, 429, RESOURCE_EXHAUSTED, etc.).
-QUOTA_ERROR_PATTERN = re.compile(
-    r"quota|resource[_ ]exhausted|rate[ -]?limit|too many requests|\b429\b|"
-    r"resets? in|capacity (?:is )?exhausted|out of (?:credits|usage)",
-    re.IGNORECASE,
-)
-
-
-def is_quota_error(text: Optional[str]) -> bool:
-    """Return True if the error text looks like a model quota / rate-limit exhaustion."""
-    return bool(text) and bool(QUOTA_ERROR_PATTERN.search(str(text)))
-
-
-# Process-wide registry of models known to be quota-exhausted: model -> epoch seconds when usable again.
-# New drivers (e.g. a replacement session after a FAILED turn) consult it so they start on a healthy
-# model instead of re-spawning on the exhausted default and paying for a fallback on every turn.
-_EXHAUSTED_MODELS: Dict[str, float] = {}
-DEFAULT_EXHAUSTED_TTL_SECONDS: float = 900.0
-MAX_EXHAUSTED_TTL_SECONDS: float = 48 * 3600.0
-
-_RESET_IN_PATTERN = re.compile(
-    r"resets?\s+in\s*~?\s*(?:(\d+)\s*d)?\s*(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?\s*(?:(\d+)\s*s)?",
-    re.IGNORECASE,
-)
-
-
-def parse_quota_reset_seconds(text: Optional[str]) -> Optional[float]:
-    """Extract a 'Resets in 30h51m12s' style countdown from a quota error. None if absent."""
-    if not text:
-        return None
-    m = _RESET_IN_PATTERN.search(str(text))
-    if not m:
-        return None
-    d, h, mi, s = (int(g) if g else 0 for g in m.groups())
-    total = d * 86400 + h * 3600 + mi * 60 + s
-    return float(total) if total > 0 else None
-
-
-def mark_model_exhausted(model: Optional[str], reason: Optional[str] = None) -> None:
-    """Record that `model` is out of quota until the reset time parsed from `reason` (or a short default)."""
-    if not model:
-        return
-    ttl = parse_quota_reset_seconds(reason) or DEFAULT_EXHAUSTED_TTL_SECONDS
-    ttl = min(ttl, MAX_EXHAUSTED_TTL_SECONDS)
-    _EXHAUSTED_MODELS[model] = time.time() + ttl
-
-
-def is_model_exhausted(model: Optional[str]) -> bool:
-    """True if `model` is currently marked quota-exhausted. Expired entries are dropped."""
-    if not model:
-        return False
-    until = _EXHAUSTED_MODELS.get(model)
-    if until is None:
-        return False
-    if time.time() >= until:
-        _EXHAUSTED_MODELS.pop(model, None)
-        return False
-    return True
-
-
-def clear_exhausted_models() -> None:
-    """Forget all recorded exhaustion (used by tests and manual resets)."""
-    _EXHAUSTED_MODELS.clear()
 
 
 class AntigravityDriver(BaseAgentDriver):

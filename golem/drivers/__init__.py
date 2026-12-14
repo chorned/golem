@@ -12,6 +12,7 @@ from typing import Dict, Type, Optional, List, Any
 
 from golem.drivers.base import BaseAgentDriver
 from golem.drivers.antigravity import AntigravityDriver, DEFAULT_AGY_BIN
+from golem.drivers.acp import AcpAgentDriver
 from golem.drivers.claude_code import ClaudeCodeDriver
 from golem.drivers.opencode import OpenCodeDriver
 from golem.config import get_active_engine, get_engine_model
@@ -19,6 +20,7 @@ from golem.config import get_active_engine, get_engine_model
 DRIVER_REGISTRY: Dict[str, Type[BaseAgentDriver]] = {
     "antigravity": AntigravityDriver,
     "agy": AntigravityDriver,
+    "acp": AcpAgentDriver,
     "claude_code": ClaudeCodeDriver,
     "claude": ClaudeCodeDriver,
     "opencode": OpenCodeDriver,
@@ -75,6 +77,7 @@ def create_driver(
 __all__ = [
     "BaseAgentDriver",
     "AntigravityDriver",
+    "AcpAgentDriver",
     "ClaudeCodeDriver",
     "OpenCodeDriver",
     "DEFAULT_AGY_BIN",

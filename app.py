@@ -2368,6 +2368,30 @@ async def main(args: Optional[argparse.Namespace] = None):
     # Start 4-hour inactivity session router reaper
     session_router.start_reaper()
 
+    # Rehydrate crash-safe SQLite ApprovalGate pending requests
+    try:
+        from golem.approvals import get_default_approval_gate
+        rehydrated = get_default_approval_gate().rehydrate_pending()
+        if rehydrated:
+            logger.info("Rehydrated %d pending ApprovalGate request(s) from SQLite ledger.", len(rehydrated))
+    except Exception as exc:
+        logger.debug("ApprovalGate startup rehydration skipped: %s", exc)
+
+    # Pre-warm shared ACP subprocess asynchronously when any organ uses ACP
+    try:
+        from golem.acp_client import get_shared_acp_client
+        from golem.config import get_active_engine
+        from golem.llm_client import _resolve_organ_backend
+
+        acp_enabled = (
+            get_active_engine() == "acp"
+            or any(_resolve_organ_backend(org) == "acp" for org in ("mouth", "eyes", "nose"))
+        )
+        if acp_enabled:
+            get_shared_acp_client().warm_up_background(cwd=DEFAULT_TARGET_REPO)
+    except Exception as exc:
+        logger.debug("Background ACP warm-up skipped: %s", exc)
+
     # Start The Nose 24/7 Evergreen Health Sentinel coroutine
     sentinel_task = nose_sentinel.start()
     logger.info("The Nose 24/7 Fleet Health Sentinel active.")
@@ -2469,6 +2493,17 @@ async def main(args: Optional[argparse.Namespace] = None):
             await handler.close_async()
         except Exception as e:
             logger.debug(f"Error closing socket mode handler: {e}")
+
+        try:
+            await ingress_gateway.shutdown_mouth_mcp_server()
+        except Exception as e:
+            logger.debug(f"Error stopping Mouth MCP server: {e}")
+
+        try:
+            from golem.acp_client import shutdown_shared_acp_client
+            await shutdown_shared_acp_client()
+        except Exception as e:
+            logger.debug(f"Error shutting down shared ACP client: {e}")
 
         await stop_bluebubbles_transport()
 

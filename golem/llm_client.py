@@ -27,6 +27,7 @@ from golem.config import (
     get_mouth_fallback_models,
     get_mouth_model,
     get_nose_model,
+    get_organ_fallback_models,
     get_reasoning_effort,
     get_workhorse_model,
 )
@@ -195,20 +196,52 @@ def _resolve_organ_model(organ: str, explicit_model: Optional[str] = None) -> st
 
 
 def _resolve_organ_backend(organ: str) -> str:
-    """Resolve backend identifier for a specific organ (defaults to 'gemini')."""
-    org_upper = (organ or "mouth").strip().upper()
-    candidates = [
-        f"GOLEM_{org_upper}_BACKEND",
-        f"{org_upper}_BACKEND",
-        "GOLEM_MOUTH_BACKEND",
-        "MOUTH_BACKEND",
-        "GOLEM_LLM_BACKEND",
-        "LLM_BACKEND",
-    ]
+    """
+    Resolve backend identifier for a specific organ (defaults to 'gemini').
+    Checks os.environ first, then g_config._get_file_env().
+    Eyes and Nose do not inherit MOUTH_BACKEND so Mouth can cut over to 'acp'
+    independently while LLM_BACKEND='acp' switches all sensory organs at once.
+    """
+    org_clean = (organ or "mouth").strip().lower()
+    org_upper = org_clean.upper()
+    if org_clean == "mouth":
+        candidates = [
+            "GOLEM_MOUTH_BACKEND",
+            "MOUTH_BACKEND",
+            "GOLEM_LLM_BACKEND",
+            "LLM_BACKEND",
+        ]
+    elif org_clean in ("eyes", "nose"):
+        candidates = [
+            f"GOLEM_{org_upper}_BACKEND",
+            f"{org_upper}_BACKEND",
+            "GOLEM_LLM_BACKEND",
+            "LLM_BACKEND",
+        ]
+    else:
+        candidates = [
+            f"GOLEM_{org_upper}_BACKEND",
+            f"{org_upper}_BACKEND",
+            "GOLEM_LLM_BACKEND",
+            "LLM_BACKEND",
+            "GOLEM_MOUTH_BACKEND",
+            "MOUTH_BACKEND",
+        ]
+
     for var in candidates:
         val = (os.environ.get(var) or "").strip().lower()
         if val:
             return val
+
+    try:
+        from golem.config import _get_file_env
+        file_env = _get_file_env()
+        for var in candidates:
+            val = (file_env.get(var) or "").strip().lower()
+            if val:
+                return val
+    except Exception:
+        pass
     return "gemini"
 
 
@@ -587,16 +620,352 @@ class OpenAICompatibleAdapter:
             }
 
 
+_EPHEMERAL_ACP_DENY_RULES = [
+    "command(*)",
+    "run_command(*)",
+    "bash(*)",
+    "write_file(*)",
+    "edit_file(*)",
+    "delete_file(*)",
+    "read_file(*)",
+]
+_EPHEMERAL_ACP_EXCLUDE_TOOLS = [
+    "run_command",
+    "command",
+    "bash",
+    "write_file",
+    "edit_file",
+    "delete_file",
+    "read_file",
+]
+_PREPARED_EPHEMERAL_WS: set[str] = set()
+
+
+def get_acp_ephemeral_workspace_dir() -> str:
+    """Resolve zero-tool ephemeral ACP workspace directory for Eyes, Nose, and single-shot helpers."""
+    raw = (os.environ.get("GOLEM_ACP_EPHEMERAL_WORKSPACE_DIR") or "").strip()
+    return raw or os.path.expanduser("~/.golem/acp-ephemeral-workspace")
+
+
+def _ensure_ephemeral_acp_workspace(workspace_dir: Optional[str] = None) -> str:
+    """Create locked-down zero-tool ACP settings in the ephemeral workspace if missing."""
+    from pathlib import Path
+
+    ws = Path(workspace_dir or get_acp_ephemeral_workspace_dir()).expanduser()
+    ws_key = str(ws)
+    settings_rel_paths = (".gemini/settings.json", ".gemini/antigravity-cli/settings.json")
+    if ws_key in _PREPARED_EPHEMERAL_WS and all((ws / r).is_file() for r in settings_rel_paths):
+        return ws_key
+
+    ws.mkdir(parents=True, exist_ok=True)
+    settings_payload = {
+        "permissions": {
+            "allow": [],
+            "deny": list(_EPHEMERAL_ACP_DENY_RULES),
+        },
+        "tools": {
+            "exclude": list(_EPHEMERAL_ACP_EXCLUDE_TOOLS),
+        },
+    }
+    encoded = json.dumps(settings_payload, indent=2) + "\n"
+    for rel in settings_rel_paths:
+        p = ws / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        if not p.is_file():
+            p.write_text(encoded, encoding="utf-8")
+    _PREPARED_EPHEMERAL_WS.add(ws_key)
+    return ws_key
+
+
+def _extract_parts_text(parts: Any) -> str:
+    if not isinstance(parts, list):
+        return ""
+    chunks: List[str] = []
+    for p in parts:
+        if not isinstance(p, dict):
+            continue
+        if "text" in p and p.get("text"):
+            chunks.append(str(p["text"]))
+        elif "functionCall" in p and isinstance(p["functionCall"], dict):
+            fc = p["functionCall"]
+            chunks.append(f"[FunctionCall {fc.get('name', '')}: {json.dumps(fc.get('args', {}), default=str)}]")
+        elif "functionResponse" in p and isinstance(p["functionResponse"], dict):
+            fr = p["functionResponse"]
+            chunks.append(f"[FunctionResponse {fr.get('name', '')}: {json.dumps(fr.get('response', {}), default=str)}]")
+    return "\n".join(chunks).strip()
+
+
+def _translate_payload_for_acp(payload: Dict[str, Any]) -> Tuple[str, bool]:
+    """Convert a Gemini REST generateContent payload into an ephemeral ACP prompt string."""
+    sections: List[str] = []
+
+    sys_inst = payload.get("systemInstruction")
+    if isinstance(sys_inst, dict):
+        sys_txt = _extract_parts_text(sys_inst.get("parts"))
+        if sys_txt:
+            sections.append(f"[System Instruction]\n{sys_txt}")
+
+    contents = payload.get("contents")
+    if isinstance(contents, list):
+        turn_lines: List[str] = []
+        for entry in contents:
+            if not isinstance(entry, dict):
+                continue
+            role = str(entry.get("role") or "user").strip().lower()
+            label = "Assistant" if role == "model" else "User"
+            txt = _extract_parts_text(entry.get("parts"))
+            if txt:
+                if len(contents) == 1 and label == "User":
+                    turn_lines.append(txt)
+                else:
+                    turn_lines.append(f"[{label}]\n{txt}")
+        if turn_lines:
+            sections.append("\n\n".join(turn_lines))
+
+    raw_tools = payload.get("tools") or []
+    tool_cfg = (payload.get("toolConfig") or {}).get("functionCallingConfig") or {}
+    tool_mode = str(tool_cfg.get("mode") or "AUTO").upper()
+    has_tools = False
+    if raw_tools and tool_mode != "NONE":
+        decls: List[Dict[str, Any]] = []
+        for item in raw_tools:
+            if isinstance(item, dict) and "functionDeclarations" in item:
+                decls.extend(d for d in (item.get("functionDeclarations") or []) if isinstance(d, dict))
+            elif isinstance(item, dict) and item.get("name"):
+                decls.append(item)
+        if decls:
+            has_tools = True
+            tool_desc = json.dumps(decls, indent=2, default=str)
+            sections.append(
+                "[Available Function Declarations (Single-Shot JSON Selection)]\n"
+                "If a function should be invoked instead of replying with prose, respond ONLY with JSON "
+                'of the exact shape {"functionCall": {"name": "<name>", "args": {<args>}}}.\n'
+                f"{tool_desc}"
+            )
+
+    gen_cfg = payload.get("generationConfig") or {}
+    if isinstance(gen_cfg, dict) and gen_cfg.get("responseMimeType") == "application/json":
+        sections.append("[Response Format]\nReturn strictly valid raw JSON only, with no surrounding markdown.")
+
+    return "\n\n".join(s for s in sections if s).strip(), has_tools
+
+
+def _parse_acp_response_parts(text: str, has_tools: bool) -> List[Dict[str, Any]]:
+    clean = (text or "").strip()
+    if has_tools and clean:
+        candidate = clean
+        if candidate.startswith("```"):
+            candidate = re.sub(r"^```(?:json)?\s*", "", candidate)
+            candidate = re.sub(r"\s*```$", "", candidate)
+        try:
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict) and isinstance(parsed.get("functionCall"), dict):
+                fc = parsed["functionCall"]
+                return [{"functionCall": {"name": str(fc.get("name") or ""), "args": dict(fc.get("args") or {})}}]
+        except Exception:
+            pass
+    return [{"text": clean}]
+
+
+class AcpAdapter:
+    """
+    Ephemereal zero-tool ACP adapter via shared AcpClient for Eyes, Nose,
+    and single-shot Mouth synthesis helpers (email briefings, Linear ticket nudges).
+    Shares the process-wide `_EXHAUSTED_MODELS` registry with Hands & Mouth.
+    """
+
+    def __init__(
+        self,
+        acp_client: Optional[Any] = None,
+        acp_cmd: Optional[Any] = None,
+        workspace_dir: Optional[str] = None,
+    ) -> None:
+        self._acp_client = acp_client
+        self.acp_cmd = acp_cmd
+        self.workspace_dir = workspace_dir
+
+    async def generate(
+        self,
+        payload: Dict[str, Any],
+        *,
+        model: Optional[str] = None,
+        organ: str = "mouth",
+        timeout_seconds: float = 60.0,
+        enable_fallbacks: bool = True,
+        fallback_models: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        from golem.acp_client import (
+            AcpError,
+            AcpQuotaError,
+            AcpRpcError,
+            get_shared_acp_client,
+            is_model_exhausted,
+            is_quota_error,
+            mark_model_exhausted,
+            select_healthy_model,
+        )
+
+        primary = (model or _resolve_organ_model(organ) or "").strip()
+        fb_raw = (
+            list(fallback_models)
+            if fallback_models is not None
+            else (get_organ_fallback_models(organ) if enable_fallbacks else [])
+        )
+        ordered: List[str] = []
+        for cand in [primary, *(fb_raw if enable_fallbacks else [])]:
+            c = (cand or "").strip()
+            if c and c not in ordered:
+                ordered.append(c)
+
+        if enable_fallbacks and ordered:
+            healthy_first, healthy_rest = select_healthy_model(ordered[0], ordered[1:])
+            candidates = [m for m in [healthy_first, *healthy_rest] if m]
+        else:
+            candidates = ordered or [primary]
+
+        if not candidates or all(not c for c in candidates):
+            return {
+                "_error": True,
+                "status": 400,
+                "code": 400,
+                "error_type": "MissingModel",
+                "raw_error": f"No ACP model configured for organ '{organ}'",
+                "message": f"No ACP model configured for organ '{organ}'",
+            }
+
+        client = self._acp_client or get_shared_acp_client()
+        cwd = _ensure_ephemeral_acp_workspace(self.workspace_dir)
+        prompt_text, has_tools = _translate_payload_for_acp(payload if isinstance(payload, dict) else {})
+
+        async def _deny_all(_params: Dict[str, Any]) -> str:
+            return "reject_once"
+
+        last_err: Optional[Dict[str, Any]] = None
+        for idx, cand_model in enumerate(candidates):
+            if enable_fallbacks and is_model_exhausted(cand_model) and idx < len(candidates) - 1:
+                continue
+
+            sid: Optional[str] = None
+            try:
+                sid = await client.new_session(
+                    cwd=cwd,
+                    mcp_servers=[],
+                    model=cand_model or None,
+                    permission_handler=_deny_all,
+                    dedicated=False,
+                    engine="acp",
+                    cmd_override=self.acp_cmd,
+                    strip_linear_key=True,
+                )
+                result = await client.prompt_once(sid, prompt_text, timeout=timeout_seconds)
+                text = str(result.get("text") or "").strip()
+                if not text:
+                    last_err = {
+                        "_error": True,
+                        "status": 502,
+                        "code": 502,
+                        "error_type": "EmptyAcpResponse",
+                        "raw_error": f"ACP returned empty response on model '{cand_model}'",
+                        "message": f"ACP returned empty response on model '{cand_model}'",
+                    }
+                    continue
+
+                usage = result.get("usage") if isinstance(result.get("usage"), dict) else {}
+                parts = _parse_acp_response_parts(text, has_tools=has_tools)
+                return {
+                    "candidates": [
+                        {
+                            "content": {"role": "model", "parts": parts},
+                            "finishReason": "STOP",
+                        }
+                    ],
+                    "usageMetadata": {
+                        "promptTokenCount": int(usage.get("inputTokens", 0) or 0),
+                        "candidatesTokenCount": int(usage.get("outputTokens", 0) or 0),
+                        "cachedContentTokenCount": int(usage.get("cachedReadTokens", 0) or 0),
+                    },
+                    "modelVersion": cand_model,
+                }
+            except AcpQuotaError as exc:
+                msg = str(exc)
+                mark_model_exhausted(cand_model, msg)
+                logger.warning("ACP quota exhausted on '%s' for organ '%s': %s", cand_model, organ, msg)
+                last_err = {
+                    "_error": True,
+                    "status": 429,
+                    "code": 429,
+                    "error_type": "AcpQuotaError",
+                    "raw_error": msg,
+                    "message": msg,
+                }
+                if not enable_fallbacks:
+                    return last_err
+                continue
+            except AcpRpcError as exc:
+                msg = str(exc)
+                is_q = is_quota_error(msg)
+                if is_q:
+                    mark_model_exhausted(cand_model, msg)
+                status_code = 429 if is_q else 502
+                last_err = {
+                    "_error": True,
+                    "status": status_code,
+                    "code": status_code,
+                    "error_type": "AcpQuotaError" if is_q else "AcpRpcError",
+                    "raw_error": msg,
+                    "message": msg,
+                }
+                if is_q and enable_fallbacks and idx < len(candidates) - 1:
+                    logger.warning("ACP quota failover (%s -> %s): %s", cand_model, candidates[idx + 1], msg)
+                    continue
+                return last_err
+            except (AcpError, Exception) as exc:
+                msg = str(exc) or type(exc).__name__
+                is_q = is_quota_error(msg)
+                if is_q:
+                    mark_model_exhausted(cand_model, msg)
+                status_code = 429 if is_q else 500
+                last_err = {
+                    "_error": True,
+                    "status": status_code,
+                    "code": status_code,
+                    "error_type": type(exc).__name__,
+                    "raw_error": msg,
+                    "message": msg,
+                }
+                if is_q and enable_fallbacks and idx < len(candidates) - 1:
+                    logger.warning("ACP quota failover (%s -> %s): %s", cand_model, candidates[idx + 1], msg)
+                    continue
+                return last_err
+            finally:
+                if sid is not None:
+                    try:
+                        await client.close_session(sid)
+                    except Exception:
+                        pass
+
+        return last_err or {
+            "_error": True,
+            "status": 503,
+            "code": 503,
+            "error_type": "AcpExhausted",
+            "raw_error": f"All ACP candidate models failed for organ '{organ}'",
+            "message": f"All ACP candidate models failed for organ '{organ}'",
+        }
+
+
 class LLMClient:
-    """Unified sensory LLM router dispatching cleanly to GeminiAdapter or OpenAICompatibleAdapter."""
+    """Unified sensory LLM router dispatching cleanly to GeminiAdapter, OpenAICompatibleAdapter, or AcpAdapter."""
 
     def __init__(
         self,
         gemini_adapter: Optional[GeminiAdapter] = None,
         openai_adapter: Optional[OpenAICompatibleAdapter] = None,
+        acp_adapter: Optional[AcpAdapter] = None,
     ) -> None:
         self.gemini_adapter = gemini_adapter or GeminiAdapter()
         self.openai_adapter = openai_adapter or OpenAICompatibleAdapter()
+        self.acp_adapter = acp_adapter or AcpAdapter()
 
     async def generate(
         self,
@@ -617,6 +986,16 @@ class LLMClient:
         backend = _resolve_organ_backend(organ)
         effective_effort = reasoning_effort if reasoning_effort is not None else (get_reasoning_effort(organ) or None)
         resolved_model = _resolve_organ_model(organ, model)
+
+        if backend == "acp" and not (isinstance(base_url, str) and base_url.strip()):
+            return await self.acp_adapter.generate(
+                payload=payload,
+                model=resolved_model,
+                organ=organ,
+                timeout_seconds=timeout_seconds,
+                enable_fallbacks=enable_fallbacks,
+                fallback_models=fallback_models,
+            )
 
         if resolved_base_url or backend in _OPENAI_COMPATIBLE_BACKENDS:
             return await self.openai_adapter.generate(

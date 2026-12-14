@@ -67,15 +67,40 @@ Explain the 4 organs briefly to the operator:
 
 Ask the operator for their model choices and endpoint preferences:
 - **API Key & Endpoint:**
-  - `LLM_API_KEY`: The API key for your chosen provider.
-  - `LLM_BASE_URL` *(optional)*: Any OpenAI-compatible `/v1/` endpoint (e.g., OpenRouter, OpenAI, Ollama, LiteLLM, vLLM). Leave blank to use native Google Gemini.
+  - `LLM_API_KEY`: The API key for your chosen provider (not required when running zero-PAYG `acp` backend via `agy acp`).
+  - `LLM_BASE_URL` *(optional)*: Any OpenAI-compatible `/v1/` endpoint (e.g., OpenRouter, OpenAI, Ollama, LiteLLM, vLLM). Leave blank to use native Google Gemini or `acp`.
+  - `LLM_BACKEND` / `MOUTH_BACKEND` / `EYES_BACKEND` / `NOSE_BACKEND` *(default: `gemini`)*: Set to `acp` to route Mouth, Eyes, Nose, and single-shot helpers over a shared warm `agy acp` client using AGY Credits / AI Ultra quota.
+  - `GOLEM_ENGINE` / `GOLEM_HANDS_DRIVER` *(default: `antigravity`)*: Set to `acp` for Backstage Hands with `ApprovalGate` permission gating and cross-pool quota failover (`*_FALLBACK_MODELS`, e.g., `claude-sonnet-5-5-high,claude-opus-4-6`).
 - **Model Assignments:**
   - `MOUTH_MODEL`: Conversational liaison model (e.g., `gemini-4-hydrogen`, `gpt-4o`, `claude-sonnet-5-5`, or local `ollama/qwen2.5`).
   - `MOUTH_REASONING_EFFORT` *(optional)*: Generic reasoning depth (`none | low | medium | high | xhigh`) translated per provider adapter.
-  - `EYES_MODEL` & `NOSE_MODEL`: Lightweight, cost-efficient observer models (e.g., `gemini-3.5-flash-lite`, `gpt-4o-mini`, or local small models).
+  - `EYES_MODEL` & `NOSE_MODEL`: Lightweight, cost-efficient observer models (e.g., `gemini-3.5-flash-lite`, `gemini-4-hydrogen` under ACP, `gpt-4o-mini`, or local small models).
   - `GOLEM_DEFAULT_HAND_WORKER`: Backstage execution worker (`agy` by default; `claude_code`, `codex`, or `opencode` supported).
   - `HANDS_MODEL`: Execution model used by the backstage runner (e.g., `gemini-4-neon` or `gemini-4-hydrogen-high`).
+  - `HANDS_FALLBACK_MODELS` / `MOUTH_FALLBACK_MODELS` / `EYES_FALLBACK_MODELS` / `NOSE_FALLBACK_MODELS` / `ACP_FALLBACK_MODELS`: Ordered comma-separated cross-pool failover chains (e.g., `claude-sonnet-5-5-high,claude-opus-4-6`).
   - `ESCALATION_MODEL` *(optional)*: Heavy coding/architecture escalation model (e.g., `gemini-4-neon`, `gemini-4-carbon`, or `claude-opus`).
+
+### Optional: Zero-PAYG Agent Client Protocol (`agy acp`) Preset
+To run Mouth, Eyes, Nose, and Hands via local `agy acp` (AGY Credits / AI Ultra quota with shared cross-pool fallback and SQLite `ApprovalGate` permissions), set:
+
+```bash
+GOLEM_ENGINE=acp
+GOLEM_HANDS_DRIVER=acp
+LLM_BACKEND=acp
+MOUTH_BACKEND=acp
+EYES_BACKEND=acp
+NOSE_BACKEND=acp
+MOUTH_MODEL=gemini-4-hydrogen
+EYES_MODEL=gemini-4-hydrogen
+NOSE_MODEL=gemini-4-hydrogen
+HANDS_MODEL=gemini-4-neon
+MOUTH_FALLBACK_MODELS=claude-sonnet-5-5-high,claude-opus-4-6
+EYES_FALLBACK_MODELS=claude-sonnet-5-5-high
+NOSE_FALLBACK_MODELS=claude-sonnet-5-5-high
+HANDS_FALLBACK_MODELS=claude-sonnet-5-5-high,claude-opus-4-6
+ACP_FALLBACK_MODELS=claude-sonnet-5-5-high,claude-opus-4-6
+```
+Rollback at any time takes 1 line per layer (`GOLEM_ENGINE=antigravity`, `LLM_BACKEND=gemini`, `MOUTH_BACKEND=gemini`) plus a daemon restart.
 
 ### 4. Slack / BlueBubbles Credentials
 Ask the operator how they wish to communicate with Golem:

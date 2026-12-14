@@ -1463,6 +1463,8 @@ class IngressGateway:
             except Exception:
                 self.bus = None
         self.sensory_bus = self.bus
+        self._mouth_mcp_server: Optional[Any] = None
+        self._last_slack_client: Optional[Any] = None
 
         if self.bus is not None and hasattr(self.bus, "subscribe"):
             self.bus.subscribe(self._handle_health_anomaly_alert, alert_types=["health_anomaly"])
@@ -1475,6 +1477,10 @@ class IngressGateway:
             self.bus.subscribe(
                 self._handle_linear_quota_exceeded_alert,
                 alert_types=["linear_quota_exceeded", "linear_quota_warning"],
+            )
+            self.bus.subscribe(
+                self._handle_acp_hand_completion_alert,
+                alert_types=["completion"],
             )
 
         # Ensure router shares the same event bus if not explicitly configured
@@ -3585,9 +3591,14 @@ class IngressGateway:
                 ):
                     is_mock = True
 
+            if client is not None:
+                self._last_slack_client = client
+
+            from golem.llm_client import _resolve_organ_backend
+            is_acp_mouth = (_resolve_organ_backend("mouth") == "acp")
             has_gemini_key = bool(get_gemini_api_key())
             gemini_mocked = _is_mock_object(getattr(self, "_call_gemini_api", None)) or _is_mock_object(call_gemini_api)
-            use_mouth = force_mouth or gemini_mocked or (not is_test_env and not is_mock and has_gemini_key)
+            use_mouth = force_mouth or is_acp_mouth or gemini_mocked or (not is_test_env and not is_mock and has_gemini_key)
 
             # Out-of-band triage if session is actively executing in Pane 2 (or busy)
             if not (session.is_busy or session.is_executing) and session.runner_pane and is_out_of_band_message(clean_text):
@@ -4362,6 +4373,7 @@ class IngressGateway:
         to respond to mid-stream user check-ins.
         """
         # Multi-hand batch routing (dispatch_subtasks)
+        suppress_auto_yield_ack = bool(kwargs.pop("suppress_auto_yield_ack", False))
         if subtasks:
             mode = (execution_mode or kwargs.get("mode") or "parallel").lower()
             now_ts = time.time()
@@ -4385,7 +4397,7 @@ class IngressGateway:
                         "last_error": None,
                     }
             ack_task: Optional[asyncio.Task] = None
-            if client and channel:
+            if client and channel and not suppress_auto_yield_ack:
                 async def _delayed_subtasks_ack() -> None:
                     try:
                         await asyncio.sleep(max(0.05, yield_timeout))
@@ -4725,7 +4737,7 @@ class IngressGateway:
             task_desc = f"{task_desc}{linear_guardrail}"
 
         # On-demand delegation to specialized workers (OpenCode, Hermes)
-        if effective_worker not in ("agy", "antigravity"):
+        if effective_worker not in ("agy", "antigravity", "acp"):
             herdr_cl = getattr(session, "harness", None) and getattr(session.harness, "herdr_client", None)
             delegator = WorkerDelegator(
                 herdr_client=herdr_cl,
@@ -5088,7 +5100,7 @@ class IngressGateway:
                                 f"⚙️ *On it:* Dispatched backstage task to `{node_label}` via `{effective_worker}`. "
                                 "Execution is running silently; I'll brief you as soon as it settles."
                             )
-                        if client and channel:
+                        if client and channel and not suppress_auto_yield_ack:
                             existing_interim_ts = kwargs.get("existing_interim_ts") or (
                                 getattr(session, "_turn_interim_ts", None) if session is not None else None
                             )
@@ -6190,7 +6202,14 @@ class IngressGateway:
         elif tool_name == "check_linear_task_status":
             return await self._execute_check_linear_task_status(
                 query=tool_args.get("query"),
-                include_runtime_telemetry=False,
+                include_runtime_telemetry=bool(tool_args.get("include_runtime_telemetry", False)),
+            )
+        elif tool_name == "settle_linear_subtasks":
+            return await self._execute_settle_linear_subtasks(
+                tool_args=tool_args,
+                session=session,
+                channel=channel,
+                thread_ts=thread_ts,
             )
         elif tool_name == "approve_linear_task":
             from golem.linear_bridge import LinearBridge
@@ -6334,6 +6353,489 @@ class IngressGateway:
         finally:
             _THREAD_REF.reset(token)
 
+    async def _execute_settle_linear_subtasks(
+        self,
+        tool_args: Dict[str, Any],
+        session: Optional[SessionHandle] = None,
+        channel: Optional[str] = None,
+        thread_ts: Optional[str] = None,
+        pending_subtasks: Optional[List[str]] = None,
+        settled_in_turn_subtasks: Optional[Set[str]] = None,
+    ) -> Dict[str, Any]:
+        """Execute `settle_linear_subtasks` uniformly across REST and MCP Mouth backends."""
+        bridge = self._get_linear_bridge()
+        thread_ref = _THREAD_REF.get() or (f"{channel}:{thread_ts}" if channel and thread_ts else "")
+        raw_keys = tool_args.get("issue_keys") or []
+        issue_keys = [str(k).strip() for k in raw_keys if str(k).strip()]
+        if not issue_keys:
+            if pending_subtasks:
+                issue_keys = list(pending_subtasks)
+            else:
+                issue_keys = _get_initial_pending_subtasks(session, thread_ref)
+        summary_str = str(tool_args.get("completion_summary") or "Completed and verified by Golem.")
+        coord = getattr(session, "runner_pane", None) or "hermes"
+        receipt = (
+            f"### Subtask Settled (`{coord}`)\n"
+            f"- **Exit Code:** `0`\n"
+            f"- **Summary:** {summary_str}\n"
+        )
+        settled_keys: List[str] = []
+        parent_settled_any = False
+        for s_id in issue_keys:
+            res = await bridge.settle_subtask_and_evaluate_parent(
+                subtask_id=s_id,
+                settlement_receipt=receipt,
+                subtask_issue_id=s_id,
+                exit_code=0,
+                output_tail=summary_str,
+                pane_coordinate=coord,
+            )
+            settled_keys.append(s_id)
+            if settled_in_turn_subtasks is not None:
+                settled_in_turn_subtasks.add(s_id)
+            if pending_subtasks is not None and s_id in pending_subtasks:
+                pending_subtasks.remove(s_id)
+            if isinstance(res, dict) and res.get("parent_settled"):
+                parent_settled_any = True
+        if session is not None and pending_subtasks is not None and (
+            "pending_subtasks" in getattr(session, "__dict__", {}) or not hasattr(session, "_mock_name")
+        ):
+            session.pending_subtasks = list(pending_subtasks)
+        mark_keys = list(settled_in_turn_subtasks) if settled_in_turn_subtasks is not None else settled_keys
+        _mark_plan_subtasks_settled(
+            session,
+            thread_ref,
+            mark_keys,
+            parent_settled=parent_settled_any,
+        )
+        return {
+            "status": "SUCCESS",
+            "settled_keys": settled_keys,
+            "parent_settled": parent_settled_any,
+        }
+
+    async def _ensure_mouth_mcp_server(self) -> Any:
+        """Start or return the shared in-process LoopbackMouthMCPServer."""
+        from golem.mouth_mcp import LoopbackMouthMCPServer
+
+        srv = getattr(self, "_mouth_mcp_server", None)
+        if srv is not None and getattr(srv, "is_running", False):
+            return srv
+        srv = LoopbackMouthMCPServer(gateway=self)
+        await srv.start()
+        self._mouth_mcp_server = srv
+        return srv
+
+    async def shutdown_mouth_mcp_server(self) -> None:
+        """Stop the in-process LoopbackMouthMCPServer cleanly."""
+        srv = getattr(self, "_mouth_mcp_server", None)
+        if srv is not None:
+            self._mouth_mcp_server = None
+            await srv.stop()
+
+    async def _handle_acp_hand_completion_alert(self, alert: Any, client: Optional[Any] = None) -> None:
+        """Wake the Mouth ACP thread session when a >3.0s background Hand settles."""
+        if not alert or getattr(alert, "alert_type", None) != "completion":
+            return
+        data = getattr(alert, "data", None)
+        if not isinstance(data, dict) or not data.get("acp_hand_completion"):
+            return
+
+        channel = str(getattr(alert, "channel", None) or data.get("channel") or "").strip()
+        thread_ts = str(getattr(alert, "thread_ts", None) or data.get("thread_ts") or "").strip()
+        sess_id = str(getattr(alert, "session_id", None) or (f"{channel}:{thread_ts}" if channel and thread_ts else "")).strip()
+
+        session: Optional[SessionHandle] = None
+        if getattr(self, "router", None) is not None:
+            sessions_map = getattr(self.router, "sessions", {}) or {}
+            session = sessions_map.get(sess_id)
+            if session is None and channel and thread_ts:
+                key = self.router.build_session_key(channel, thread_ts)
+                session = sessions_map.get(key)
+
+        if session is None:
+            logger.debug("ACP Hand completion alert dropped: session '%s' not found.", sess_id)
+            return
+        if getattr(session, "_cancelled_mid_turn", False) or getattr(session, "state", None) == SessionState.CLOSED:
+            logger.info("ACP Hand completion alert ignored: session '%s' was cancelled/closed.", session.session_id)
+            return
+
+        effective_client = client or data.get("client") or getattr(self, "_last_slack_client", None)
+        effective_channel = channel or str(getattr(session, "channel", "") or "")
+        effective_thread_ts = thread_ts or str(getattr(session, "thread_ts", "") or "")
+        trigger_ts = str(data.get("trigger_ts") or "")
+        is_imessage = bool(data.get("is_imessage", getattr(session, "is_imessage", False)))
+
+        tool_name = str(data.get("tool_name") or "dispatch_task")
+        res_dict = data.get("result") if isinstance(data.get("result"), dict) else {"result": data.get("result")}
+        steering_notes = [str(n) for n in (data.get("steering_notes") or []) if n]
+
+        res_preview = json.dumps(res_dict, indent=2, default=str)
+        if len(res_preview) > 4000:
+            res_preview = res_preview[:3950] + "\n... [truncated]"
+
+        wake_lines = [
+            "[Backstage Hand Completed]",
+            f"Dispatched Tool: {tool_name}",
+            f"Target Node: {res_dict.get('target_node', 'hermes')}",
+            f"Status: {res_dict.get('status', 'SUCCESS')}",
+            f"Result:\n{res_preview}",
+        ]
+        if steering_notes:
+            wake_lines.append(
+                "Mid-turn Operator Steering Context:\n"
+                + "\n".join(f"- {note}" for note in steering_notes)
+            )
+        wake_lines.append(
+            "Deliver the final Slack mrkdwn Executive Briefing for Carl incorporating any mid-turn context. "
+            "Include [SEND_FILE: <path>] for any generated deliverable files to upload."
+        )
+        wake_prompt = "\n\n".join(wake_lines)
+
+        thread_ref = f"{effective_channel}:{effective_thread_ts}" if effective_channel and effective_thread_ts else session.session_id
+        tok = _THREAD_REF.set(thread_ref)
+        try:
+            await self._run_mouth_turn_acp(
+                session=session,
+                prompt=wake_prompt,
+                client=effective_client,
+                channel=effective_channel,
+                thread_ts=effective_thread_ts,
+                ts=trigger_ts,
+                is_imessage=is_imessage,
+                is_completion_wakeup=True,
+                completion_data={"tool_name": tool_name, "result": res_dict},
+            )
+        finally:
+            _THREAD_REF.reset(tok)
+
+    async def _run_mouth_turn_acp(
+        self,
+        session: SessionHandle,
+        prompt: str,
+        client: Any,
+        channel: str,
+        thread_ts: str,
+        ts: str,
+        is_imessage: bool,
+        *,
+        is_completion_wakeup: bool = False,
+        completion_data: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """
+        Execute a Front-of-House Mouth turn over Agent Client Protocol (`agy acp`)
+        using the locked-down `~/.golem/mouth-workspace/` and in-process LoopbackMouthMCPServer.
+        Unlocks the thread `sessionId` immediately after 3.0s yields while remaining mid-turn responsive.
+        """
+        from golem.acp_client import (
+            AcpError,
+            AcpQuotaError,
+            get_shared_acp_client,
+            is_quota_error,
+            mark_model_exhausted,
+            select_healthy_model,
+        )
+        from golem.config import get_organ_fallback_models
+        from golem.mouth_acp import MouthTurnContext, ensure_mouth_workspace, make_mouth_permission_handler
+        from golem.principals import get_current_principal
+
+        if client is not None:
+            self._last_slack_client = client
+
+        _orig_swap_reaction = globals()["swap_reaction"]
+
+        async def swap_reaction(c: Any, ch: str, t: str, old_name: Optional[str], new_name: str) -> None:
+            if not is_imessage and t and c is not None:
+                await _orig_swap_reaction(c, ch, t, old_name, new_name)
+
+        turn_lock = getattr(session, "_mouth_acp_turn_lock", None)
+        if turn_lock is None:
+            turn_lock = asyncio.Lock()
+            session._mouth_acp_turn_lock = turn_lock
+
+        raw_configured_model = getattr(self, "mouth_model", None) or get_mouth_model() or get_workhorse_model()
+        primary_model = route_mouth_turn_model(prompt, explicit_model=raw_configured_model)
+        fallback_list = get_organ_fallback_models("mouth")
+        ordered_models: List[str] = []
+        for m in [primary_model, *fallback_list]:
+            ms = (m or "").strip()
+            if ms and ms not in ordered_models:
+                ordered_models.append(ms)
+        if ordered_models:
+            healthy_first, healthy_rest = select_healthy_model(ordered_models[0], ordered_models[1:])
+            model_candidates = [m for m in [healthy_first, *healthy_rest] if m]
+        else:
+            model_candidates = [""]
+
+        thread_ref = _THREAD_REF.get() or (f"{channel}:{thread_ts}" if channel and thread_ts else session.session_id)
+        principal_id = str(getattr(session, "principal_id", "") or get_current_principal().principal_id or "default")
+        turn_id = f"acp_turn_{uuid.uuid4().hex[:10]}"
+
+        async with turn_lock:
+            mouth_ws = ensure_mouth_workspace()
+            mcp_srv = await self._ensure_mouth_mcp_server()
+            acp_client = get_shared_acp_client()
+
+            turn_ctx = MouthTurnContext(
+                turn_id=turn_id,
+                session_id=session.session_id,
+                session=session,
+                client=client,
+                channel=channel,
+                thread_ts=thread_ts,
+                ts=ts,
+                is_imessage=is_imessage,
+                principal_id=principal_id,
+                thread_ref=thread_ref,
+                is_completion_wakeup=is_completion_wakeup,
+            )
+            if is_completion_wakeup and isinstance(completion_data, dict):
+                turn_ctx.last_tool_name = str(completion_data.get("tool_name") or "")
+                turn_ctx.last_tool_result = dict(completion_data.get("result") or {})
+
+            mcp_srv.register_turn_context(turn_ctx)
+            perm_handler = make_mouth_permission_handler(
+                lambda: turn_ctx,
+                log_callback=lambda msg: self._broadcast_mouth_log(msg, model=model_candidates[0]),
+            )
+            mcp_spec = mcp_srv.build_mcp_server_spec(
+                session_id=session.session_id,
+                thread_ref=thread_ref,
+                principal_id=principal_id,
+                turn_id=turn_id,
+            )
+
+            active_model = model_candidates[0]
+            prompt_res: Optional[Dict[str, Any]] = None
+            last_error: Optional[Exception] = None
+            session._mouth_acp_active = True
+            try:
+                mouth_sid = getattr(session, "mouth_acp_session_id", None)
+                self._broadcast_mouth_log(
+                    f"[TURN START] ACP Mouth thread={thread_ref} · model={active_model}",
+                    model=active_model,
+                )
+
+                for idx, cand_model in enumerate(model_candidates):
+                    active_model = cand_model
+                    try:
+                        if not mouth_sid:
+                            mouth_sid = await acp_client.new_session(
+                                cwd=str(mouth_ws),
+                                mcp_servers=[mcp_spec],
+                                model=cand_model or None,
+                                permission_handler=perm_handler,
+                                dedicated=False,
+                                engine="acp",
+                                strip_linear_key=True,
+                            )
+                            session.mouth_acp_session_id = mouth_sid
+                            if getattr(self, "router", None) is not None and hasattr(self.router, "record_session"):
+                                try:
+                                    conv_id = getattr(getattr(session, "adapter", None), "conversation_id", None) or session.session_id
+                                    self.router.record_session(
+                                        session_key=session.session_id,
+                                        conversation_id=conv_id,
+                                        target_cwd=session.target_cwd,
+                                        channel=channel,
+                                        thread_ts=thread_ts,
+                                        mouth_acp_session_id=mouth_sid,
+                                    )
+                                except Exception:
+                                    pass
+                        else:
+                            if cand_model:
+                                await acp_client.resume_session(
+                                    session_id=mouth_sid,
+                                    cwd=str(mouth_ws),
+                                    mcp_servers=[mcp_spec],
+                                    model=cand_model,
+                                    permission_handler=perm_handler,
+                                    dedicated=False,
+                                    engine="acp",
+                                    strip_linear_key=True,
+                                )
+
+                        prompt_res = await acp_client.prompt_once(
+                            mouth_sid,
+                            prompt,
+                            timeout=float(os.environ.get("GOLEM_MOUTH_ACP_TIMEOUT", "120.0")),
+                        )
+                        last_error = None
+                        break
+                    except AcpQuotaError as exc:
+                        last_error = exc
+                        mark_model_exhausted(cand_model, str(exc))
+                        if idx < len(model_candidates) - 1:
+                            next_m = model_candidates[idx + 1]
+                            self._broadcast_mouth_log(
+                                f"[FAILOVER] Quota hit on {cand_model} -> failing over to {next_m}",
+                                model=next_m,
+                            )
+                            continue
+                        break
+                    except AcpError as exc:
+                        last_error = exc
+                        err_str = str(exc)
+                        if is_quota_error(err_str):
+                            mark_model_exhausted(cand_model, err_str)
+                            if idx < len(model_candidates) - 1:
+                                next_m = model_candidates[idx + 1]
+                                self._broadcast_mouth_log(
+                                    f"[FAILOVER] Quota error on {cand_model} -> failing over to {next_m}",
+                                    model=next_m,
+                                )
+                                continue
+                        break
+                    except Exception as exc:
+                        last_error = exc
+                        break
+            finally:
+                session._mouth_acp_active = False
+                mcp_srv.unregister_turn_context(turn_ctx)
+
+            if not is_completion_wakeup and (
+                getattr(session, "_cancelled_mid_turn", False)
+                or (isinstance(prompt_res, dict) and prompt_res.get("stop_reason") == "cancelled")
+            ):
+                logger.info("ACP Mouth turn cancelled cleanly for session '%s'.", session.session_id)
+                return
+
+            reply_text = str((prompt_res or {}).get("text") or "").strip() if last_error is None else ""
+            if not reply_text:
+                error_ref = generate_error_reference("ERR")
+                err_type = type(last_error).__name__ if last_error is not None else "EmptyAcpResponse"
+                raw_err = str(last_error) if last_error is not None else "ACP session returned empty response text"
+                logger.error(f"[{error_ref}] ACP Mouth turn failed ({err_type}, model={active_model}): {raw_err}")
+                fail_briefing = (
+                    f"⚠️ *Mouth ACP Execution Failed* ({err_type}):\n"
+                    f"• *Error Reference:* `{error_ref}`\n"
+                    f"• *Model:* `{active_model}`\n"
+                    f"```{raw_err[:1500]}```"
+                )
+                await self._post_response(client, channel, thread_ts, fail_briefing, is_imessage)
+                await self._broadcast_mouth_briefing(fail_briefing, active_model)
+                await swap_reaction(client, channel, ts, "gear", "boom")
+                return
+
+            if turn_ctx.yielded_background_hand:
+                clean_yield, _ = extract_and_strip_file_directives(reply_text)
+                self._broadcast_mouth_log(f"[YIELD 3.0s] {clean_yield}", model=active_model)
+                posted = await self._post_response(client, channel, thread_ts, clean_yield, is_imessage)
+                msg_ts = None
+                if posted:
+                    raw_data = getattr(posted, "data", None)
+                    data_dict = raw_data if isinstance(raw_data, dict) else {}
+                    msg_ts = (
+                        posted.get("ts")
+                        if isinstance(posted, dict)
+                        else getattr(posted, "ts", data_dict.get("ts", None))
+                    )
+                if msg_ts:
+                    session._turn_interim_ts = str(msg_ts)
+                    session._turn_interim_seq = self._get_channel_outbound_seq(channel)
+                return
+
+        if not is_completion_wakeup:
+            session._cancelled_mid_turn = False
+
+        clean_reply, file_targets = extract_and_strip_file_directives(reply_text)
+        last_fn = turn_ctx.last_tool_name
+        last_res = turn_ctx.last_tool_result
+
+        if last_fn == "propose_memory_update" and last_res.get("card") and "Memory Distillation Proposal" not in clean_reply:
+            clean_reply = str(last_res["card"])
+
+        # Reconcile pending planned subtasks when a dispatched Hand completes cleanly
+        if is_completion_wakeup and last_fn in ("dispatch_task", "dispatch_subtasks"):
+            c_status = str(last_res.get("status") or "SUCCESS").upper()
+            if c_status not in ("ERROR", "FAILED", "CANCELLED") and not last_res.get("has_awaiting_input"):
+                to_settle = _get_initial_pending_subtasks(session, thread_ref)
+                if to_settle:
+                    _mark_plan_subtasks_settled(session, thread_ref, to_settle)
+
+        # Deliver reply with bubble coalescing on completion wake-up
+        if is_completion_wakeup:
+            effective_interim_ts = getattr(session, "_turn_interim_ts", None)
+            effective_seq = getattr(session, "_turn_interim_seq", None)
+            session._turn_interim_ts = None
+            session._turn_interim_seq = None
+
+            cur_seq = self._get_channel_outbound_seq(channel)
+            has_intervening = bool(
+                effective_interim_ts
+                and effective_seq is not None
+                and cur_seq > effective_seq
+            )
+            if effective_interim_ts and has_intervening:
+                await self._post_response(
+                    client,
+                    channel,
+                    thread_ts,
+                    "✅ *Completed:* Backstage execution settled — see briefing below.",
+                    is_imessage,
+                    update_ts=str(effective_interim_ts),
+                )
+                await self._post_response(client, channel, thread_ts, clean_reply, is_imessage, update_ts=None)
+            elif effective_interim_ts:
+                await self._post_response(
+                    client,
+                    channel,
+                    thread_ts,
+                    clean_reply,
+                    is_imessage,
+                    update_ts=str(effective_interim_ts),
+                )
+            else:
+                await self._post_response(client, channel, thread_ts, clean_reply, is_imessage)
+        else:
+            await self._post_response(client, channel, thread_ts, clean_reply, is_imessage)
+
+        session.last_response = clean_reply
+        await self._broadcast_mouth_briefing(clean_reply, active_model)
+        self._broadcast_mouth_log(f"[BRIEFING] {clean_reply}", model=active_model)
+
+        if file_targets and client is not None:
+            fleet_mesh = (
+                getattr(self.router.harness, "mesh", None)
+                if hasattr(self.router, "harness") and self.router.harness
+                else getattr(self.router, "fleet_mesh", None)
+            )
+            await upload_directive_files(
+                client=client,
+                channel=channel,
+                thread_ts=thread_ts,
+                targets=file_targets,
+                active_cwd=session.target_cwd if hasattr(session, "target_cwd") else os.getcwd(),
+                fleet_mesh=fleet_mesh,
+            )
+            for ft in file_targets:
+                if hasattr(session, "record_artifact"):
+                    try:
+                        session.record_artifact(ft)
+                    except Exception:
+                        pass
+
+        # Determine final reacji only for final responses (not mid-turn check-ins while Hand is still running)
+        hand_still_running = isinstance(getattr(session, "_active_backstage_hand", None), dict)
+        if not hand_still_running:
+            target_reaction = "white_check_mark"
+            if last_fn == "propose_memory_update":
+                target_reaction = "brain"
+            elif last_fn == "check_eyes" and str(last_res.get("state") or "").upper() == "BLOCKER":
+                target_reaction = "warning"
+            elif last_fn == "check_nose" and last_res.get("smells_off"):
+                target_reaction = "warning"
+            elif last_fn == "read_project_file" and last_res.get("status") in ("ERROR", "NOT_FOUND"):
+                target_reaction = "x"
+            elif last_fn == "share_artifact" and (last_res.get("ok") is False or last_res.get("status") == "ERROR"):
+                target_reaction = "x"
+            elif last_fn in ("dispatch_task", "dispatch_subtasks") and (
+                last_res.get("is_error") or str(last_res.get("status") or "").upper() in ("ERROR", "FAILED")
+            ):
+                target_reaction = "x"
+            await swap_reaction(client, channel, ts, "gear", target_reaction)
+
     async def _run_mouth_turn(
         self,
         session: SessionHandle,
@@ -6353,6 +6855,20 @@ class IngressGateway:
           5. Feed execution results back via functionResponse for synthesized executive briefing.
           6. Deliver clean briefing to Slack, upload directive files, and swap reactions.
         """
+        from golem.llm_client import _resolve_organ_backend
+
+        if _resolve_organ_backend("mouth") == "acp":
+            await self._run_mouth_turn_acp(
+                session=session,
+                prompt=prompt,
+                client=client,
+                channel=channel,
+                thread_ts=thread_ts,
+                ts=ts,
+                is_imessage=is_imessage,
+            )
+            return
+
         api_key = get_gemini_api_key()
         raw_configured_model = getattr(self, "mouth_model", None) or get_mouth_model()
         model = route_mouth_turn_model(prompt, explicit_model=raw_configured_model)
@@ -6871,51 +7387,14 @@ class IngressGateway:
                         include_runtime_telemetry=True,
                     )
                 elif fn_name == "settle_linear_subtasks":
-                    bridge = self._get_linear_bridge()
-                    thread_ref = _THREAD_REF.get() or (f"{channel}:{thread_ts}" if channel and thread_ts else "")
-                    raw_keys = fn_args.get("issue_keys") or []
-                    issue_keys = [str(k).strip() for k in raw_keys if str(k).strip()]
-                    if not issue_keys:
-                        issue_keys = list(pending_subtasks) or _get_initial_pending_subtasks(session, thread_ref)
-                    summary_str = str(fn_args.get("completion_summary") or "Completed and verified by Golem.")
-                    coord = getattr(session, "runner_pane", None) or "hermes"
-                    receipt = (
-                        f"### Subtask Settled (`{coord}`)\n"
-                        f"- **Exit Code:** `0`\n"
-                        f"- **Summary:** {summary_str}\n"
+                    tool_result = await self._execute_settle_linear_subtasks(
+                        tool_args=fn_args,
+                        session=session,
+                        channel=channel,
+                        thread_ts=thread_ts,
+                        pending_subtasks=pending_subtasks,
+                        settled_in_turn_subtasks=settled_in_turn_subtasks,
                     )
-                    settled_keys: List[str] = []
-                    parent_settled_any = False
-                    for s_id in issue_keys:
-                        res = await bridge.settle_subtask_and_evaluate_parent(
-                            subtask_id=s_id,
-                            settlement_receipt=receipt,
-                            subtask_issue_id=s_id,
-                            exit_code=0,
-                            output_tail=summary_str,
-                            pane_coordinate=coord,
-                        )
-                        settled_keys.append(s_id)
-                        settled_in_turn_subtasks.add(s_id)
-                        if s_id in pending_subtasks:
-                            pending_subtasks.remove(s_id)
-                        if isinstance(res, dict) and res.get("parent_settled"):
-                            parent_settled_any = True
-                    if session is not None and (
-                        "pending_subtasks" in getattr(session, "__dict__", {}) or not hasattr(session, "_mock_name")
-                    ):
-                        session.pending_subtasks = list(pending_subtasks)
-                    _mark_plan_subtasks_settled(
-                        session,
-                        thread_ref,
-                        list(settled_in_turn_subtasks),
-                        parent_settled=parent_settled_any,
-                    )
-                    tool_result = {
-                        "status": "SUCCESS",
-                        "settled_keys": settled_keys,
-                        "parent_settled": parent_settled_any,
-                    }
                 elif fn_name == "approve_linear_task":
                     from golem.linear_bridge import LinearBridge
                     bridge = self._get_linear_bridge()

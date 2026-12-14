@@ -178,7 +178,7 @@ def get_default_hand_worker() -> str:
             val = eng
 
     normalized = (val or "").strip().lower()
-    if not normalized or normalized == "antigravity":
+    if not normalized or normalized in ("antigravity", "acp"):
         return "agy"
     return normalized
 
@@ -187,19 +187,22 @@ def get_active_engine() -> str:
     """
     Return active execution engine name.
     Resolves in precedence order:
-      1. GOLEM_DEFAULT_HAND_WORKER (env or .env file)
-      2. GOLEM_ENGINE (env or .env file)
+      1. GOLEM_HANDS_DRIVER (env or .env file)
+      2. GOLEM_DEFAULT_HAND_WORKER (env or .env file)
+      3. GOLEM_ENGINE (env or .env file)
     Defaults to 'antigravity' (standardizes 'agy' to 'antigravity').
     """
     val = (
-        (os.environ.get("GOLEM_DEFAULT_HAND_WORKER") or "").strip()
+        (os.environ.get("GOLEM_HANDS_DRIVER") or "").strip()
+        or (os.environ.get("GOLEM_DEFAULT_HAND_WORKER") or "").strip()
         or (os.environ.get("GOLEM_ENGINE") or "").strip()
         or (os.environ.get("FIRST_MATE_ENGINE") or "").strip()
     )
     if not val:
         file_env = _get_file_env()
         val = (
-            (file_env.get("GOLEM_DEFAULT_HAND_WORKER") or "").strip()
+            (file_env.get("GOLEM_HANDS_DRIVER") or "").strip()
+            or (file_env.get("GOLEM_DEFAULT_HAND_WORKER") or "").strip()
             or (file_env.get("GOLEM_ENGINE") or "").strip()
             or (file_env.get("FIRST_MATE_ENGINE") or "").strip()
         )
@@ -222,6 +225,7 @@ def get_engine_model(engine: Optional[str] = None) -> str:
     var_candidates: Dict[str, list[str]] = {
         "antigravity": ["GOLEM_ANTIGRAVITY_MODEL", "ANTIGRAVITY_MODEL", "GOLEM_HANDS_MODEL", "HANDS_MODEL"],
         "agy": ["GOLEM_ANTIGRAVITY_MODEL", "ANTIGRAVITY_MODEL", "GOLEM_HANDS_MODEL", "HANDS_MODEL"],
+        "acp": ["GOLEM_ACP_HANDS_MODEL", "ACP_HANDS_MODEL", "GOLEM_HANDS_MODEL", "HANDS_MODEL", "GOLEM_ANTIGRAVITY_MODEL", "ANTIGRAVITY_MODEL"],
         "claude_code": ["GOLEM_CLAUDE_CODE_MODEL", "CLAUDE_CODE_MODEL"],
         "claude": ["GOLEM_CLAUDE_CODE_MODEL", "CLAUDE_CODE_MODEL"],
         "opencode": ["GOLEM_OPENCODE_MODEL", "OPENCODE_MODEL"],
@@ -255,6 +259,14 @@ def get_engine_fallback_models(engine: Optional[str] = None) -> list[str]:
     var_candidates: Dict[str, list[str]] = {
         "antigravity": ["GOLEM_ANTIGRAVITY_FALLBACK_MODELS", "ANTIGRAVITY_FALLBACK_MODELS", "GOLEM_HANDS_FALLBACK_MODELS", "HANDS_FALLBACK_MODELS"],
         "agy": ["GOLEM_ANTIGRAVITY_FALLBACK_MODELS", "ANTIGRAVITY_FALLBACK_MODELS", "GOLEM_HANDS_FALLBACK_MODELS", "HANDS_FALLBACK_MODELS"],
+        "acp": [
+            "GOLEM_ACP_FALLBACK_MODELS",
+            "ACP_FALLBACK_MODELS",
+            "GOLEM_HANDS_FALLBACK_MODELS",
+            "HANDS_FALLBACK_MODELS",
+            "GOLEM_ANTIGRAVITY_FALLBACK_MODELS",
+            "ANTIGRAVITY_FALLBACK_MODELS",
+        ],
     }
     candidates = var_candidates.get(target)
     if not candidates:
@@ -429,6 +441,42 @@ def get_mouth_fallback_models() -> list[str]:
         return ["gemini-3.5-flash-lite"]
 
     return ["gemini-flash-lite-latest"]
+
+
+def get_organ_fallback_models(organ: str = "mouth") -> list[str]:
+    """
+    Resolve ordered, comma-separated cross-pool quota-fallback model list for a sensory organ.
+    Checks GOLEM_{ORGAN}_FALLBACK_MODELS -> {ORGAN}_FALLBACK_MODELS -> GOLEM_ACP_FALLBACK_MODELS -> ACP_FALLBACK_MODELS.
+    For 'mouth', falls back to get_mouth_fallback_models().
+    """
+    org_clean = (organ or "mouth").strip().lower()
+    org_upper = org_clean.upper()
+    candidates = [
+        f"GOLEM_{org_upper}_FALLBACK_MODELS",
+        f"{org_upper}_FALLBACK_MODELS",
+        "GOLEM_ACP_FALLBACK_MODELS",
+        "ACP_FALLBACK_MODELS",
+    ]
+    raw = ""
+    for var in candidates:
+        val = (os.environ.get(var) or "").strip()
+        if val:
+            raw = val
+            break
+    if not raw:
+        file_env = _get_file_env()
+        for var in candidates:
+            val = (file_env.get(var) or "").strip()
+            if val:
+                raw = val
+                break
+    if raw:
+        models = [m.strip() for m in raw.split(",") if m.strip()]
+        if models:
+            return models
+    if org_clean == "mouth":
+        return get_mouth_fallback_models()
+    return []
 
 
 def get_eyes_model() -> str:

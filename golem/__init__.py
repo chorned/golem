@@ -67,6 +67,7 @@ from . import events
 from . import prompts
 from . import calibration
 from . import drivers
+from . import acp_client
 
 from . import harness
 from . import runner
@@ -106,7 +107,7 @@ from .nose import NoseSentinel
 from .normalizer import sanitize_for_slack, transpile_markdown_to_mrkdwn
 from .chunker import split_message_boundary_aware
 from .delegation import WorkerDelegator
-from .drivers import BaseAgentDriver, AntigravityDriver
+from .drivers import BaseAgentDriver, AntigravityDriver, AcpAgentDriver
 from .protocol import (
     AgentEvent,
     AgentEventType,
@@ -144,6 +145,7 @@ __all__ = [
     "prompts",
     "calibration",
     "drivers",
+    "acp_client",
     "harness",
     "runner",
     "delegation",
@@ -181,6 +183,7 @@ __all__ = [
     "WorkerDelegator",
     "BaseAgentDriver",
     "AntigravityDriver",
+    "AcpAgentDriver",
 ]
 
 # Consolidated root modules (exposed both as golem.<mod> and top-level <mod>)

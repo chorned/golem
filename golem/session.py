@@ -136,6 +136,10 @@ class SessionHandle:
         self.lock: asyncio.Lock = asyncio.Lock()
         self._hand_stream_lock: asyncio.Lock = asyncio.Lock()
         self._active_backstage_hand: Optional[Dict[str, Any]] = None
+        self.mouth_acp_session_id: Optional[str] = None
+        self._mouth_acp_turn_lock: asyncio.Lock = asyncio.Lock()
+        self._mouth_acp_active: bool = False
+        self.pending_steering_notes: List[str] = []
         self._harness_torn_down: bool = False
         self._cancelled_mid_turn: bool = False
         self._last_cancel_reason: str = ""
@@ -612,18 +616,40 @@ class SessionHandle:
         except Exception as e:
             logger.debug(f"Sending C-c to runner pane {pane} encountered error: {e}")
 
+        # 2b. Cancel active Mouth ACP prompt & Hand adapter turn if running over ACP
+        if self.mouth_acp_session_id and getattr(self, "_mouth_acp_active", False):
+            try:
+                from golem.acp_client import get_shared_acp_client
+                await asyncio.wait_for(
+                    get_shared_acp_client().cancel_session(self.mouth_acp_session_id),
+                    timeout=3.0,
+                )
+            except Exception as exc:
+                logger.debug("Error cancelling Mouth ACP session '%s': %s", self.mouth_acp_session_id, exc)
+
+        if self.adapter is not None and hasattr(self.adapter, "cancel_turn"):
+            try:
+                res = self.adapter.cancel_turn()
+                if inspect.isawaitable(res):
+                    await asyncio.wait_for(res, timeout=3.0)
+            except Exception as exc:
+                logger.debug("Error cancelling adapter turn for '%s': %s", self.session_id, exc)
+
         # 3. Cancel active backstage worker consumer task or owner task if active
-        hand_worker_task = (
-            self._active_backstage_hand.get("worker_task")
-            if isinstance(self._active_backstage_hand, dict)
-            else None
-        )
+        hand_meta = self._active_backstage_hand if isinstance(self._active_backstage_hand, dict) else {}
+        hand_worker_task = hand_meta.get("worker_task")
+        acp_bg_task = hand_meta.get("acp_bg_task")
+        cur_task = asyncio.current_task()
         if hand_worker_task is not None and hasattr(hand_worker_task, "done") and not hand_worker_task.done():
-            hand_worker_task.cancel()
-        elif self._owner_task and not self._owner_task.done():
-            cur_task = asyncio.current_task()
+            if hand_worker_task is not cur_task:
+                hand_worker_task.cancel()
+        if acp_bg_task is not None and acp_bg_task is not hand_worker_task and hasattr(acp_bg_task, "done") and not acp_bg_task.done():
+            if acp_bg_task is not cur_task:
+                acp_bg_task.cancel()
+        if hand_worker_task is None and acp_bg_task is None and self._owner_task and not self._owner_task.done():
             if self._owner_task is not cur_task:
                 self._owner_task.cancel()
+        self._active_backstage_hand = None
 
         # 4. Reset active_execution and state
         self.active_execution = None

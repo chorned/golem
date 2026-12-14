@@ -1153,6 +1153,12 @@ class ZeroRegexEvaluator:
         return True
 
     def _is_mock_env(self) -> bool:
+        try:
+            from golem.llm_client import _resolve_organ_backend
+            if _resolve_organ_backend("nose") == "acp":
+                return False
+        except Exception:
+            pass
         if os.environ.get("FIRSTMATE_TEST_MODE") == "1" or os.environ.get("GOLEM_TEST_MODE") == "1":
             return True
         if get_llm_base_url("nose"):
@@ -1187,9 +1193,13 @@ class ZeroRegexEvaluator:
         deltas: List[Any],
     ) -> AnomalyVerdict:
         """Invoke unified sensory LLM client using NOSE_MODEL with strict JSON schema."""
+        from golem.llm_client import _resolve_organ_backend, generate_content
+
+        backend = _resolve_organ_backend("nose")
+        is_acp = backend == "acp"
         base_url = get_llm_base_url("nose")
         key = self.api_key or get_gemini_api_key()
-        if not key and not base_url:
+        if not key and not base_url and not is_acp:
             return self._evaluate_offline_fallback(error_logs, deltas)
 
         sys_instruction = (
@@ -1240,7 +1250,6 @@ class ZeroRegexEvaluator:
             },
         }
 
-        from golem.llm_client import generate_content
         data = await generate_content(
             organ="nose",
             payload=payload,
@@ -1248,10 +1257,21 @@ class ZeroRegexEvaluator:
             api_key=key or None,
             base_url=base_url or None,
             timeout_seconds=self.timeout_seconds,
-            enable_fallbacks=False,
+            enable_fallbacks=is_acp,
         )
         if isinstance(data, dict) and data.get("_error"):
             logger.warning("NOSE_MODEL API returned HTTP %s: %s", data.get("status"), data.get("message"))
+            if is_acp:
+                err_msg = str(data.get("message") or data.get("raw_error") or "ACP error")
+                logger.error("[Nose][ACP Fail-Loud] model=%s status=%s error=%s", self.model, data.get("status"), err_msg)
+                return AnomalyVerdict(
+                    smells_off=True,
+                    severity="high",
+                    category="other",
+                    summary=f"ACP health evaluation failed: {err_msg}",
+                    affected_nodes=["hermes"],
+                    recommended_action="Inspect agy acp CLI health and cross-pool quota status.",
+                )
             data = None
         elif data and isinstance(data, dict) and "usageMetadata" in data:
             usage = data.get("usageMetadata") or {}

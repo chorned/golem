@@ -713,13 +713,16 @@ async def generate_mouth_response(
             pass
 
     # 2. Dynamic Mouth LLM call via unified provider-agnostic client
+    from golem.llm_client import _resolve_organ_backend
+
     base_url = get_llm_base_url("mouth")
-    backend = (os.environ.get("MOUTH_BACKEND") or os.environ.get("GOLEM_MOUTH_BACKEND") or "gemini").lower().strip()
+    backend = _resolve_organ_backend("mouth")
+    is_acp = backend == "acp"
     uses_openai_compat = bool(base_url) or backend in (
         "openai", "openai-compatible", "openrouter", "groq", "ollama", "deepseek", "vllm", "litellm"
     )
     key = api_key or get_gemini_api_key()
-    if not key and not uses_openai_compat:
+    if not key and not uses_openai_compat and not is_acp:
         return "⚠️ *Mouth Generation Error:* GEMINI_API_KEY is not configured. Cannot generate dynamic response."
 
     try:
@@ -734,7 +737,7 @@ async def generate_mouth_response(
             or type(aiohttp.ClientSession).__name__ in ("MagicMock", "AsyncMock", "Mock")
         )
         is_test_env = os.environ.get("FIRSTMATE_TEST_MODE") == "1" or os.environ.get("GOLEM_TEST_MODE") == "1"
-        if is_test_env and not is_mock_post:
+        if is_test_env and not is_mock_post and not is_acp:
             pid = status_info.get("pid") or getattr(getattr(session, "active_execution", None), "pid", None) or "active"
             command = status_info.get("command") or getattr(getattr(session, "active_execution", None), "command", "") or ""
             tail = status_info.get("buffer_tail") or status_info.get("output_tail") or ""
@@ -1035,8 +1038,10 @@ async def call_gemini_api(
     )
 
     primary = (model or get_mouth_model() or get_workhorse_model()).strip()
-    is_openai_compat = bool(get_llm_base_url("mouth")) or _resolve_organ_backend("mouth") in _OPENAI_COMPATIBLE_BACKENDS
-    key = api_key if api_key else (None if is_openai_compat else (get_gemini_api_key() or None))
+    resolved_backend = _resolve_organ_backend("mouth")
+    is_openai_compat = bool(get_llm_base_url("mouth")) or resolved_backend in _OPENAI_COMPATIBLE_BACKENDS
+    is_acp = resolved_backend == "acp"
+    key = api_key if api_key else (None if (is_openai_compat or is_acp) else (get_gemini_api_key() or None))
     data = await generate_content(
         organ="mouth",
         payload=payload,
@@ -1561,10 +1566,13 @@ async def synthesize_email_briefing(
             f"_{suggested_action}_"
         )
 
+    from golem.llm_client import _resolve_organ_backend
+
     is_test_env = os.environ.get("FIRSTMATE_TEST_MODE") == "1" or os.environ.get("GOLEM_TEST_MODE") == "1"
+    is_acp = _resolve_organ_backend("mouth") == "acp"
     key = get_gemini_api_key()
 
-    if is_test_env or not key:
+    if not is_acp and (is_test_env or not key):
         return _build_fallback(), suggested_action
 
     # Attempt dynamic LLM synthesis via Gemini Flash
@@ -1800,9 +1808,12 @@ async def synthesize_linear_ticket_nudge(
     if not fallback_text:
         return ""
 
+    from golem.llm_client import _resolve_organ_backend
+
     is_test_env = os.environ.get("FIRSTMATE_TEST_MODE") == "1" or os.environ.get("GOLEM_TEST_MODE") == "1"
+    is_acp = _resolve_organ_backend("mouth") == "acp"
     key = get_gemini_api_key()
-    if is_test_env or not key:
+    if not is_acp and (is_test_env or not key):
         return fallback_text
 
     try:
