@@ -75,8 +75,29 @@ if [ -f "$VENV_PY" ]; then
 fi
 
 # Run pre-flight regression test battery via Python standard library unittest
-# (Zero external dependencies; supports Python 3.8 - 3.14+ natively)
-"$PYTHON_BIN" -m unittest \
+# (Zero external dependencies; supports Python 3.8 - 3.14+ natively).
+# Pin clean default backends/drivers in env so unittest never reads live ACP overrides
+# from the daemon's environment or .env on disk.
+env \
+  -u GOLEM_ACP_CMD \
+  -u GOLEM_ACP_BIN \
+  -u GOLEM_AGY_BIN \
+  -u FIRST_MATE_ENGINE \
+  GOLEM_HANDS_DRIVER=antigravity \
+  GOLEM_ENGINE=antigravity \
+  GOLEM_DEFAULT_HAND_WORKER=agy \
+  FIRSTMATE_DEFAULT_HAND_WORKER=agy \
+  LLM_BACKEND=gemini \
+  GOLEM_LLM_BACKEND=gemini \
+  MOUTH_BACKEND=gemini \
+  GOLEM_MOUTH_BACKEND=gemini \
+  EYES_BACKEND=gemini \
+  GOLEM_EYES_BACKEND=gemini \
+  NOSE_BACKEND=gemini \
+  GOLEM_NOSE_BACKEND=gemini \
+  GOLEM_TEST_MODE=1 \
+  FIRSTMATE_TEST_MODE=1 \
+  "$PYTHON_BIN" -m unittest \
   "$REPO_DIR/tests/test_app.py" \
   "$REPO_DIR/tests/test_herdr_fleet.py" \
   "$REPO_DIR/tests/test_react_loop.py" \

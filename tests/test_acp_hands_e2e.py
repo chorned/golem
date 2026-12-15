@@ -95,6 +95,11 @@ class TestAcpHandsE2E(unittest.IsolatedAsyncioTestCase):
                 self.assertIsInstance(events[-1], FinishEvent)
                 self.assertEqual(events[-1].status, "SUCCESS")
 
+            # Ensure real `agy acp` invocations select models via JSON-RPC and never append `--model` CLI flags
+            with patch.dict(os.environ, {}, clear=False):
+                cli_drv = AcpAgentDriver(cwd=tmpdir, acp_bin="/bin/sh", model="gemini-4-neon")
+                self.assertEqual(cli_drv._resolve_command(), ["/bin/sh", "acp"])
+
             # Verify ClaudeCodeDriver & OpenCodeDriver execute real ACP turns through AcpAgentDriver
             for eng, cls in (("claude_code", ClaudeCodeDriver), ("opencode", OpenCodeDriver)):
                 drv2 = cls(cwd=tmpdir, model="claude-sonnet-5-5-high", acp_cmd=[sys.executable, MOCK_ACP_SERVER])

@@ -189,10 +189,10 @@ class AcpAgentDriver(BaseAgentDriver):
             explicit_cmd=self.acp_cmd,
             explicit_bin=self.acp_bin,
         )
-        # Forward --model if launching mock/agy CLI that accepts it on startup
+        # Forward --model only when launching mock_acp_server.py (`agy acp` takes models via JSON-RPC)
         if self.model and "--model" not in cmd:
             base_name = os.path.basename(cmd[-1] if cmd else "")
-            if base_name == "mock_acp_server.py" or base_name == "acp":
+            if base_name == "mock_acp_server.py":
                 cmd = [*cmd, "--model", self.model]
         return cmd
 

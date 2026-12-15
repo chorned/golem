@@ -210,7 +210,7 @@ def resolve_acp_command(
     if env_cmd:
         return shlex.split(env_cmd)
 
-    env_bin = (explicit_bin or os.environ.get("GOLEM_ACP_BIN") or os.environ.get("GOLEM_AGY_BIN") or os.environ.get("AGY_BIN") or "").strip()
+    env_bin = (explicit_bin or os.environ.get("GOLEM_ACP_BIN") or os.environ.get("GOLEM_AGY_BIN") or "").strip()
     if env_bin:
         if os.path.basename(env_bin).endswith(".py") or "mock_acp_server" in env_bin:
             return [sys.executable, env_bin]
@@ -219,6 +219,10 @@ def resolve_acp_command(
     mock_srv = _mock_acp_server_path()
     if _is_test_mode() and mock_srv.is_file():
         return [sys.executable, str(mock_srv)]
+
+    host_agy_bin = (os.environ.get("AGY_BIN") or "").strip()
+    if host_agy_bin and os.path.exists(host_agy_bin):
+        return [host_agy_bin, "acp"]
 
     which_agy = shutil.which("agy")
     if which_agy and os.path.exists(which_agy):
