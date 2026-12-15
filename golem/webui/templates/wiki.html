@@ -7,20 +7,22 @@
     <!-- Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh. -->
     <style>
         :root {
-            --bg-base: #080c10;
-            --bg-void: #050608;
-            --bg-card: #0d0f16;
-            --bg-sidebar: #090c12;
-            --border-stone: #232834;
-            --border-red: #38080c;
-            --header-red-1: #ff2a2a;
-            --header-red-2: #b80000;
-            --header-red-3: #7a0000;
-            --runic-cyan: #00f0ff;
-            --runic-gold: #ffd700;
-            --runic-green: #00e676;
-            --font-pixel: 'Press Start 2P', 'Courier New', monospace;
-            --font-crt: 'VT323', 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace;
+            --burlap-canvas: #C8AE85;
+            --burlap-shadow: #B5986D;
+            --burlap-highlight: #D6BE96;
+            --felt-forest: #244332;
+            --felt-teal: #0D3B4C;
+            --felt-navy: #162447;
+            --pocket-bg: #171922;
+            --pocket-deep: #10131b;
+            --yarn-cream: #F6EFE2;
+            --border-stone: #2b3244;
+            --runic-cyan: #5BC0DE;
+            --runic-gold: #F3C65F;
+            --runic-green: #52D681;
+            --runic-red: #F25757;
+            --font-pixel: 'Fredoka', 'Space Grotesk', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            --font-crt: 'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace;
             --font-space: 'Space Grotesk', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
         }
 
@@ -31,8 +33,11 @@
         }
 
         body {
-            background-color: var(--bg-void);
-            color: #d1d5db;
+            background-color: var(--burlap-canvas);
+            background-image:
+                repeating-linear-gradient(0deg, rgba(181, 152, 109, 0.42) 0px, rgba(181, 152, 109, 0.42) 2px, transparent 2px, transparent 6px),
+                repeating-linear-gradient(90deg, rgba(214, 190, 150, 0.38) 0px, rgba(214, 190, 150, 0.38) 2px, transparent 2px, transparent 6px);
+            color: var(--yarn-cream);
             font-family: var(--font-space);
             font-size: 14px;
             height: 100vh;
@@ -42,49 +47,42 @@
             overflow: hidden;
         }
 
-        /* Top Header Bar */
+        .stitch-trim {
+            height: 22px;
+            flex-shrink: 0;
+            background-color: var(--felt-forest);
+            background-image: url("data:image/svg+xml,%3Csvg width='36' height='22' viewBox='0 0 36 22' xmlns='http://www.w3.org/2000/svg'%3E%3Cpath d='M4 5 L12 17 M12 5 L4 17' stroke='%23F3C65F' stroke-width='2' stroke-linecap='round'/%3E%3Cpath d='M16 5 L24 17 M24 5 L16 17' stroke='%235BC0DE' stroke-width='2' stroke-linecap='round'/%3E%3Cpath d='M28 5 L36 17 M36 5 L28 17' stroke='%23EB6B56' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E");
+            background-repeat: repeat-x;
+            border-bottom: 2px dashed var(--burlap-highlight);
+            box-shadow: 0 3px 8px rgba(0, 0, 0, 0.4);
+        }
+
         .wiki-header {
-            background: linear-gradient(180deg, #131722 0%, #0d0f16 100%);
-            border-bottom: 1px solid var(--border-stone);
+            background: var(--felt-navy);
+            border-bottom: 2px dashed var(--runic-gold);
             padding: 10px 20px;
             display: flex;
             align-items: center;
             justify-content: space-between;
+            gap: 12px;
+            flex-wrap: wrap;
             flex-shrink: 0;
-            box-shadow: 0 4px 12px rgba(0, 0, 0, 0.6);
+            box-shadow: 0 6px 16px rgba(10, 17, 36, 0.55);
         }
 
         .wiki-brand {
             display: flex;
             align-items: center;
             gap: 12px;
-        }
-
-        .back-link {
-            display: inline-flex;
-            align-items: center;
-            gap: 6px;
-            background: rgba(0, 240, 255, 0.08);
-            border: 1px solid rgba(0, 240, 255, 0.3);
-            border-radius: 4px;
-            padding: 4px 10px;
-            color: var(--runic-cyan);
-            font-family: var(--font-crt);
-            font-size: 13px;
-            text-decoration: none;
-            transition: all 0.2s;
-        }
-        .back-link:hover {
-            background: rgba(0, 240, 255, 0.2);
-            box-shadow: 0 0 8px rgba(0, 240, 255, 0.4);
-            color: #ffffff;
+            flex-wrap: wrap;
         }
 
         .wiki-title {
-            font-family: var(--font-crt);
-            font-size: 18px;
-            color: #ffffff;
-            letter-spacing: 1.5px;
+            font-family: var(--font-pixel);
+            font-size: 16px;
+            font-weight: 700;
+            color: var(--yarn-cream);
+            letter-spacing: 1px;
             display: flex;
             align-items: center;
             gap: 8px;
@@ -92,76 +90,110 @@
 
         .wiki-path-badge {
             font-family: var(--font-crt);
-            font-size: 13px;
+            font-size: 12px;
             color: var(--runic-gold);
-            background: rgba(255, 215, 0, 0.08);
-            border: 1px solid rgba(255, 215, 0, 0.25);
-            padding: 3px 8px;
-            border-radius: 3px;
-            max-width: 320px;
+            background: rgba(23, 25, 34, 0.85);
+            border: 1px dashed rgba(243, 198, 95, 0.6);
+            padding: 3px 10px;
+            border-radius: 8px;
+            max-width: 340px;
             overflow: hidden;
             text-overflow: ellipsis;
             white-space: nowrap;
         }
 
-        .wiki-actions {
+        .wiki-header-right {
             display: flex;
             align-items: center;
             gap: 10px;
+            flex-wrap: wrap;
         }
 
-        .btn {
-            font-family: var(--font-crt);
-            font-size: 14px;
-            padding: 5px 12px;
-            border-radius: 4px;
-            cursor: pointer;
-            border: 1px solid var(--border-stone);
-            background: #141822;
-            color: #d1d5db;
+        .wiki-actions {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+
+        .top-nav-links {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            flex-wrap: wrap;
+        }
+
+        .wiki-nav-link {
             display: inline-flex;
             align-items: center;
             gap: 6px;
-            transition: all 0.2s;
+            background: var(--felt-forest);
+            border: 2px dashed var(--runic-gold);
+            border-radius: 12px;
+            padding: 5px 12px;
+            color: var(--yarn-cream);
+            font-family: var(--font-pixel);
+            font-size: 11px;
+            font-weight: 700;
+            text-decoration: none;
+            letter-spacing: 0.8px;
+            box-shadow: 0 3px 8px rgba(0, 0, 0, 0.35);
+            transition: all 0.18s ease;
+        }
+        .wiki-nav-link:hover {
+            border-color: var(--runic-cyan);
+            background: #1d3628;
+            color: #ffffff;
+            transform: translateY(-1px);
+        }
+
+        .btn {
+            font-family: var(--font-pixel);
+            font-size: 11px;
+            font-weight: 700;
+            padding: 6px 12px;
+            border-radius: 10px;
+            cursor: pointer;
+            border: 2px dashed rgba(246, 239, 226, 0.35);
+            background: var(--pocket-bg);
+            color: var(--yarn-cream);
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            transition: all 0.18s ease;
         }
         .btn:hover {
-            background: #1c2230;
+            border-color: var(--runic-cyan);
             color: #ffffff;
+            transform: translateY(-1px);
         }
 
         .btn-cyan {
             border-color: var(--runic-cyan);
             color: var(--runic-cyan);
-            background: rgba(0, 240, 255, 0.08);
-        }
-        .btn-cyan:hover {
-            background: rgba(0, 240, 255, 0.25);
-            box-shadow: 0 0 10px rgba(0, 240, 255, 0.4);
+            background: rgba(13, 59, 76, 0.8);
         }
 
         .btn-green {
             border-color: var(--runic-green);
             color: var(--runic-green);
-            background: rgba(0, 230, 118, 0.08);
-        }
-        .btn-green:hover {
-            background: rgba(0, 230, 118, 0.25);
-            box-shadow: 0 0 10px rgba(0, 230, 118, 0.4);
+            background: rgba(36, 67, 50, 0.9);
         }
 
-        /* Main Split Workspace */
         .wiki-layout {
             display: flex;
             flex: 1;
-            height: calc(100vh - 54px);
+            min-height: 0;
+            padding: 14px;
+            gap: 14px;
             overflow: hidden;
         }
 
-        /* Left Navigation Sidebar */
         .wiki-sidebar {
             width: 320px;
-            background: var(--bg-sidebar);
-            border-right: 1px solid var(--border-stone);
+            background: var(--pocket-bg);
+            border: 2px solid var(--felt-forest);
+            box-shadow: 0 6px 0 #182e22, 0 12px 24px rgba(20, 12, 5, 0.45);
+            border-radius: 16px;
             display: flex;
             flex-direction: column;
             flex-shrink: 0;
@@ -170,24 +202,22 @@
 
         .wiki-search-box {
             padding: 12px;
-            border-bottom: 1px solid var(--border-stone);
-            background: rgba(0, 0, 0, 0.2);
+            background: var(--felt-forest);
+            border-bottom: 2px dashed var(--burlap-highlight);
         }
         .wiki-search-input {
             width: 100%;
-            background: #0d1017;
+            background: var(--pocket-deep);
             border: 1px solid var(--border-stone);
-            border-radius: 4px;
-            padding: 6px 10px;
-            color: #ffffff;
+            border-radius: 8px;
+            padding: 7px 11px;
+            color: var(--yarn-cream);
             font-family: var(--font-space);
             font-size: 13px;
             outline: none;
-            transition: border-color 0.2s;
         }
         .wiki-search-input:focus {
             border-color: var(--runic-cyan);
-            box-shadow: 0 0 8px rgba(0, 240, 255, 0.2);
         }
 
         .wiki-tree {
@@ -197,19 +227,16 @@
         }
 
         .tree-category {
-            margin-bottom: 18px;
+            margin-bottom: 16px;
         }
         .tree-category-title {
             font-family: var(--font-crt);
-            font-size: 12px;
-            color: #94a3b8;
+            font-size: 11px;
+            color: var(--runic-gold);
             text-transform: uppercase;
-            letter-spacing: 1px;
+            letter-spacing: 0.8px;
             padding: 4px 6px;
-            display: flex;
-            align-items: center;
-            gap: 6px;
-            border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+            border-bottom: 1px dashed rgba(243, 198, 95, 0.25);
             margin-bottom: 6px;
         }
 
@@ -217,9 +244,9 @@
             display: flex;
             align-items: center;
             gap: 8px;
-            padding: 6px 8px;
-            border-radius: 4px;
-            color: #cbd5e1;
+            padding: 7px 9px;
+            border-radius: 8px;
+            color: #d6d3cd;
             font-size: 13px;
             cursor: pointer;
             transition: all 0.15s ease;
@@ -233,96 +260,90 @@
             color: #ffffff;
         }
         .tree-item.active {
-            background: rgba(0, 240, 255, 0.12);
+            background: rgba(91, 192, 222, 0.16);
             color: var(--runic-cyan);
-            font-weight: 500;
-            border-left: 2px solid var(--runic-cyan);
+            font-weight: 600;
+            border-left: 3px solid var(--runic-cyan);
         }
 
-        /* Main Document Viewport */
         .wiki-main {
             flex: 1;
             display: flex;
             flex-direction: column;
-            background: var(--bg-void);
+            background: var(--pocket-bg);
+            border: 2px solid var(--felt-teal);
+            box-shadow: 0 6px 0 #082632, 0 14px 28px rgba(20, 12, 5, 0.48);
+            border-radius: 16px;
             overflow: hidden;
             position: relative;
         }
 
-        /* Reader Content Pane */
         .wiki-reader {
             flex: 1;
             overflow-y: auto;
-            padding: 32px 48px;
+            padding: 32px 44px;
             max-width: 960px;
             margin: 0 auto;
             width: 100%;
-            line-height: 1.6;
+            line-height: 1.65;
         }
 
-        /* Editor Content Pane */
         .wiki-editor-pane {
             display: none;
             flex-direction: column;
             flex: 1;
-            padding: 20px 32px;
+            padding: 20px 28px;
             gap: 12px;
             overflow: hidden;
-            max-width: 1100px;
-            margin: 0 auto;
             width: 100%;
         }
 
         .wiki-textarea {
             flex: 1;
-            background: #090c12;
+            background: var(--pocket-deep);
             border: 1px solid var(--border-stone);
-            border-radius: 6px;
+            border-radius: 10px;
             padding: 16px;
-            color: #f1f5f9;
+            color: var(--yarn-cream);
             font-family: var(--font-crt);
-            font-size: 15px;
-            line-height: 1.5;
+            font-size: 14px;
+            line-height: 1.55;
             resize: none;
             outline: none;
         }
         .wiki-textarea:focus {
             border-color: var(--runic-cyan);
-            box-shadow: 0 0 10px rgba(0, 240, 255, 0.2);
         }
 
         .commit-bar {
             display: flex;
             gap: 10px;
             align-items: center;
+            flex-wrap: wrap;
         }
         .commit-input {
             flex: 1;
-            background: #090c12;
+            min-width: 220px;
+            background: var(--pocket-deep);
             border: 1px solid var(--border-stone);
-            border-radius: 4px;
+            border-radius: 8px;
             padding: 8px 12px;
-            color: #ffffff;
+            color: var(--yarn-cream);
             font-family: var(--font-space);
             font-size: 13px;
             outline: none;
         }
-        .commit-input:focus {
-            border-color: var(--runic-green);
-        }
 
-        /* Markdown Typography */
         .markdown-body h1 {
-            font-size: 26px;
-            color: #ffffff;
-            border-bottom: 1px solid var(--border-stone);
+            font-size: 25px;
+            color: var(--yarn-cream);
+            border-bottom: 2px dashed rgba(243, 198, 95, 0.35);
             padding-bottom: 8px;
             margin-bottom: 18px;
-            letter-spacing: 0.5px;
         }
         .markdown-body h2 {
-            font-size: 20px;
-            color: #e2e8f0;
+            font-size: 19px;
+            color: var(--runic-gold);
             border-bottom: 1px solid rgba(255, 255, 255, 0.08);
             padding-bottom: 6px;
             margin-top: 24px;
@@ -334,35 +355,30 @@
             margin-top: 18px;
             margin-bottom: 10px;
         }
-        .markdown-body p {
+        .markdown-body p, .markdown-body ul, .markdown-body ol {
             margin-bottom: 14px;
-            color: #cbd5e1;
+            color: #e2dfd7;
         }
         .markdown-body ul, .markdown-body ol {
-            margin-bottom: 14px;
             padding-left: 24px;
-            color: #cbd5e1;
-        }
-        .markdown-body li {
-            margin-bottom: 4px;
         }
         .markdown-body pre {
-            background: #0a0d14;
+            background: var(--pocket-deep);
             border: 1px solid var(--border-stone);
-            border-radius: 6px;
+            border-radius: 10px;
             padding: 14px;
             overflow-x: auto;
             margin-bottom: 16px;
             font-family: var(--font-crt);
-            font-size: 14px;
-            color: #f8fafc;
+            font-size: 13px;
+            color: var(--yarn-cream);
         }
         .markdown-body code {
             font-family: var(--font-crt);
-            background: rgba(255, 255, 255, 0.08);
+            background: rgba(243, 198, 95, 0.12);
             padding: 2px 6px;
-            border-radius: 3px;
-            font-size: 13px;
+            border-radius: 4px;
+            font-size: 12.5px;
             color: var(--runic-gold);
         }
         .markdown-body pre code {
@@ -371,54 +387,37 @@
             color: inherit;
         }
         .markdown-body blockquote {
-            border-left: 3px solid var(--runic-cyan);
-            background: rgba(0, 240, 255, 0.04);
+            border-left: 3px dashed var(--runic-cyan);
+            background: rgba(91, 192, 222, 0.08);
             padding: 8px 16px;
             margin-bottom: 14px;
-            color: #94a3b8;
-            font-style: italic;
-        }
-        .markdown-body table {
-            border-collapse: collapse;
-            width: 100%;
-            margin-bottom: 16px;
-        }
-        .markdown-body th, .markdown-body td {
-            border: 1px solid var(--border-stone);
-            padding: 8px 12px;
-            text-align: left;
-        }
-        .markdown-body th {
-            background: #0f141d;
-            color: #ffffff;
-            font-weight: 600;
+            color: #cbd5e1;
+            border-radius: 0 8px 8px 0;
         }
 
-        /* Empty placeholder */
         .empty-state {
             display: flex;
             flex-direction: column;
             align-items: center;
             justify-content: center;
             height: 100%;
-            color: #64748b;
+            color: #94a3b8;
             gap: 12px;
             text-align: center;
         }
 
-        /* Feedback Toast */
         .toast {
             position: fixed;
             bottom: 20px;
             right: 20px;
-            background: rgba(13, 15, 22, 0.95);
-            border: 1px solid var(--runic-cyan);
-            box-shadow: 0 0 16px rgba(0, 240, 255, 0.3);
-            color: #ffffff;
+            background: var(--felt-forest);
+            border: 2px dashed var(--runic-gold);
+            box-shadow: 0 8px 20px rgba(0, 0, 0, 0.5);
+            color: var(--yarn-cream);
             padding: 10px 18px;
-            border-radius: 4px;
+            border-radius: 12px;
             font-family: var(--font-crt);
-            font-size: 14px;
+            font-size: 13px;
             z-index: 99999;
             opacity: 0;
             transform: translateY(10px);
@@ -429,50 +428,66 @@
             opacity: 1;
             transform: translateY(0);
         }
+
+        @media (max-width: 768px) {
+            .wiki-layout {
+                flex-direction: column;
+                padding: 8px;
+            }
+            .wiki-sidebar {
+                width: 100%;
+                max-height: 220px;
+            }
+            .wiki-reader {
+                padding: 18px 16px;
+            }
+        }
     </style>
 </head>
-<body>
+<body class="dark">
+    <div class="stitch-trim"></div>
 
-    <!-- Header Navigation -->
     <header class="wiki-header">
         <div class="wiki-brand">
-            <a href="/" class="back-link">⚡️ TELEMETRY MATRIX</a>
             <div class="wiki-title">
                 <span>📖 GOLEM MEMORY WIKI</span>
             </div>
             <div id="active-path-badge" class="wiki-path-badge" style="display: none;">No document loaded</div>
         </div>
-        <div class="wiki-actions">
-            <button id="edit-toggle-btn" class="btn btn-cyan" onclick="toggleEditMode()">✏️ EDIT</button>
-            <button id="view-toggle-btn" class="btn" onclick="toggleEditMode()" style="display: none;">👁️ VIEW</button>
-            <button id="reload-btn" class="btn" onclick="reloadCurrentDoc()" title="Reload from Git">🔄 REFRESH</button>
+        <div class="wiki-header-right">
+            <div class="wiki-actions">
+                <button id="edit-toggle-btn" class="btn btn-cyan" onclick="toggleEditMode()">✏️ EDIT</button>
+                <button id="view-toggle-btn" class="btn" onclick="toggleEditMode()" style="display: none;">👁️ VIEW</button>
+                <button id="reload-btn" class="btn" onclick="reloadCurrentDoc()" title="Reload from Git">🔄 REFRESH</button>
+            </div>
+            <nav id="top-nav-links" class="top-nav-links">
+                <a href="/" class="wiki-nav-link" title="Return to Golem Activity View Cockpit">
+                    <span>🎛️</span>
+                    <span>COCKPIT</span>
+                </a>
+            </nav>
         </div>
     </header>
 
-    <!-- Split Workspace -->
     <div class="wiki-layout">
-        <!-- Sidebar -->
         <aside class="wiki-sidebar">
             <div class="wiki-search-box">
-                <input type="text" id="doc-filter" class="wiki-search-input" placeholder="Filter documents (e.g. rules, skills)..." oninput="filterDocuments()"/>
+                <input type="text" id="doc-filter" class="wiki-search-input" placeholder="Filter documents (rules, skills, flows)..." oninput="filterDocuments()"/>
             </div>
             <div class="wiki-tree" id="wiki-tree">
-                <div style="color: #64748b; padding: 12px; text-align: center;">Loading wiki tree...</div>
+                <div style="color: #94a3b8; padding: 12px; text-align: center;">Loading wiki tree...</div>
             </div>
         </aside>
 
-        <!-- Main Content -->
         <main class="wiki-main">
-            <!-- Reader Pane -->
             <article class="wiki-reader markdown-body" id="wiki-reader">
                 <div class="empty-state">
                     <span style="font-size: 32px;">📖</span>
-                    <h3>Select an operational document from the sidebar to view</h3>
-                    <p style="font-size: 13px;">All rules, skills, and logbooks are versioned in Git at ~/.golem/wiki</p>
+                    <h3>Select an operational document from the sidebar</h3>
+                    <p style="font-size: 13px;">All rules, skills, flows, and logbooks are versioned in Git at ~/.golem/wiki</p>
                 </div>
             </article>
 
-            <!-- Editor Pane -->
             <div class="wiki-editor-pane" id="wiki-editor-pane">
                 <textarea id="wiki-editor-area" class="wiki-textarea" placeholder="Markdown document content..."></textarea>
                 <div class="commit-bar">
@@ -484,7 +499,6 @@
         </main>
     </div>
 
-    <!-- Toast Notification -->
     <div id="toast" class="toast"></div>
 
     <script>
@@ -492,43 +506,28 @@
         let isEditMode = false;
         let allDocs = [];
 
-        // Simple built-in Markdown Parser (zero external CDN dependency required)
         function renderMarkdown(md) {
             if (!md) return '';
             let html = md
-                // Escape HTML tags to prevent XSS
                 .replace(/&/g, '&amp;')
                 .replace(/</g, '&lt;')
                 .replace(/>/g, '&gt;');
 
-            // Code blocks ```code```
             html = html.replace(/```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```/g, (match, lang, code) => {
                 return `<pre><code class="language-${lang}">${code}</code></pre>`;
             });
-
-            // Blockquotes
             html = html.replace(/^\&gt;\s?(.*)$/gm, '<blockquote>$1</blockquote>');
-
-            // Headers
             html = html.replace(/^### (.*$)/gm, '<h3>$1</h3>');
             html = html.replace(/^## (.*$)/gm, '<h2>$1</h2>');
             html = html.replace(/^# (.*$)/gm, '<h1>$1</h1>');
-
-            // Horizontal Rules
-            html = html.replace(/^---$/gm, '<hr style="border: none; border-top: 1px solid var(--border-stone); margin: 20px 0;"/>');
-
-            // Bold & Italics
+            html = html.replace(/^---$/gm, '<hr style="border: none; border-top: 1px dashed var(--border-stone); margin: 20px 0;"/>');
             html = html.replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>');
             html = html.replace(/\*(.*?)\*/g, '<em>$1</em>');
             html = html.replace(/`([^`]+)`/g, '<code>$1</code>');
-
-            // Unordered Lists
             html = html.replace(/^\s*[-*]\s(.*)$/gm, '<li>$1</li>');
             html = html.replace(/(<li>[\s\S]*?<\/li>)/g, '<ul>$1</ul>');
-            // Clean consecutive ULs
             html = html.replace(/<\/ul>\s*<ul>/g, '');
 
-            // Paragraphs
             html = html.split('\n\n').map(p => {
                 p = p.trim();
                 if (!p) return '';
@@ -564,14 +563,13 @@
                     }
                 }
             } catch (e) {
-                console.error("Error fetching wiki tree:", e);
-                document.getElementById('wiki-tree').innerHTML = '<div style="color: #ef4444; padding: 12px;">Failed to load wiki tree.</div>';
+                document.getElementById('wiki-tree').innerHTML = '<div style="color: #F25757; padding: 12px;">Failed to load wiki tree.</div>';
             }
         }
 
         function escapeHtml(str) {
             if (!str) return '';
-            return str
+            return String(str)
                 .replace(/&/g, '&amp;')
                 .replace(/</g, '&lt;')
                 .replace(/>/g, '&gt;')
@@ -609,7 +607,7 @@
                     let labelHtml = escapeHtml(baseName);
                     if ((isGeneric && parts.length >= 2) || (parts.length > 2 && cat.key === 'runbooks')) {
                         const parent = parts[parts.length - 2];
-                        labelHtml = `<span style="color: var(--runic-cyan); font-weight: 500;">${escapeHtml(parent)}</span> <span style="color: #64748b;">/</span> <span>${escapeHtml(baseName)}</span>`;
+                        labelHtml = `<span style="color: var(--runic-cyan); font-weight: 600;">${escapeHtml(parent)}</span> <span style="color: #64748b;">/</span> <span>${escapeHtml(baseName)}</span>`;
                     }
 
                     item.innerHTML = `<span>${cat.icon}</span> <span title="${escapeHtml(docPath)}" style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${labelHtml}</span>`;
@@ -626,8 +624,7 @@
 
         function filterDocuments() {
             const q = document.getElementById('doc-filter').value.toLowerCase();
-            const items = document.querySelectorAll('.tree-item');
-            items.forEach(el => {
+            document.querySelectorAll('.tree-item').forEach(el => {
                 const p = (el.dataset.path || '').toLowerCase();
                 el.style.display = p.includes(q) ? 'flex' : 'none';
             });
@@ -652,8 +649,7 @@
                 const res = await fetch('/api/wiki/doc?path=' + encodeURIComponent(relPath));
                 const data = await res.json();
                 if (data.ok) {
-                    const reader = document.getElementById('wiki-reader');
-                    reader.innerHTML = renderMarkdown(data.content);
+                    document.getElementById('wiki-reader').innerHTML = renderMarkdown(data.content);
                     document.getElementById('wiki-editor-area').value = data.content;
 
                     const parts = relPath.split('/');
@@ -662,25 +658,17 @@
                     const targetLabel = (isGeneric && parts.length >= 2) ? `${parts[parts.length - 2]}/${baseName}` : baseName;
                     document.getElementById('commit-msg-input').value = `feat(wiki): update ${targetLabel}`;
 
-                    if (isEditMode) {
-                        toggleEditMode(false);
-                    }
+                    if (isEditMode) toggleEditMode(false);
                 } else {
-                    document.getElementById('wiki-reader').innerHTML = `<div class="empty-state"><h3>Error loading document:</h3><p>${data.error}</p></div>`;
+                    document.getElementById('wiki-reader').innerHTML = `<div class="empty-state"><h3>Error loading document:</h3><p>${escapeHtml(data.error)}</p></div>`;
                 }
             } catch (e) {
-                console.error("Error loading document:", e);
                 showToast("Failed to load document.");
             }
         }
 
         function toggleEditMode(force) {
-            if (force !== undefined) {
-                isEditMode = force;
-            } else {
-                isEditMode = !isEditMode;
-            }
-
+            isEditMode = (force !== undefined) ? force : !isEditMode;
             const reader = document.getElementById('wiki-reader');
             const editor = document.getElementById('wiki-editor-pane');
             const editBtn = document.getElementById('edit-toggle-btn');
@@ -705,7 +693,6 @@
                 showToast("No document selected.");
                 return;
             }
-
             const content = document.getElementById('wiki-editor-area').value;
             const commitMsg = document.getElementById('commit-msg-input').value.trim() || `feat(wiki): update ${currentPath}`;
 
@@ -713,11 +700,7 @@
                 const res = await fetch('/api/wiki/save', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        path: currentPath,
-                        content: content,
-                        commit_msg: commitMsg
-                    })
+                    body: JSON.stringify({ path: currentPath, content: content, commit_msg: commitMsg })
                 });
                 const data = await res.json();
                 if (data.ok) {
@@ -728,7 +711,6 @@
                     showToast("❌ Error saving: " + (data.error || 'Unknown error'));
                 }
             } catch (e) {
-                console.error("Error saving document:", e);
                 showToast("❌ Network error saving document.");
             }
         }
@@ -740,7 +722,6 @@
             }
         }
 
-        // Initialize on page load
         window.addEventListener('DOMContentLoaded', () => {
             fetchWikiTree();
         });

@@ -113,6 +113,8 @@ class HandSimulator:
         self._active_panes: List[Dict[str, Any]] = []
         self._step_counters: Dict[str, int] = {}
         self._buffers: Dict[str, List[str]] = {}
+        self._sim_browser_step: int = 0
+        self._sim_browser_last_action: str = "Observing live verification suite"
 
     @property
     def is_running(self) -> bool:
@@ -167,6 +169,7 @@ class HandSimulator:
                 logger.debug(f"HandSimulator spawn frame: {e}")
 
         logger.info(f"HandSimulator started {len(self._active_panes)} simulated hand agents.")
+        self._publish_simulated_browser_frame(0)
         try:
             loop = asyncio.get_running_loop()
             self._task = loop.create_task(self._simulation_loop())
@@ -205,6 +208,9 @@ class HandSimulator:
                         "timestamp": time.time(),
                     })
                     self.server.update_hand_buffer(pane, "".join(buf[-10:]), spec["node"])
+
+                self._sim_browser_step += 1
+                self._publish_simulated_browser_frame(self._sim_browser_step)
         except asyncio.CancelledError:
             pass
         except Exception as e:
@@ -281,8 +287,69 @@ class HandSimulator:
         self._active_panes.clear()
         self._step_counters.clear()
         self._buffers.clear()
+        if hasattr(self.server, "clear_simulated_browser_targets"):
+            try:
+                self.server.clear_simulated_browser_targets()
+            except Exception:
+                pass
         try:
             self.server.broadcast("hands_status", list(self.server.active_hands.values()))
         except Exception:
             pass
         logger.info("HandSimulator stopped; simulated hands settled cleanly.")
+
+    def _handle_sim_browser_action(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        action = str(payload.get("action") or "capture")
+        if action == "click":
+            self._sim_browser_last_action = f"Human click @ ({int(payload.get('x', 0))}, {int(payload.get('y', 0))})"
+        elif action == "type":
+            txt = str(payload.get("text") or "")[:32]
+            self._sim_browser_last_action = f"Human typed '{txt}'"
+        elif action == "navigate":
+            self._sim_browser_last_action = f"Navigated -> {payload.get('url')}"
+        elif action == "reload":
+            self._sim_browser_last_action = "Reloaded viewport"
+        self._sim_browser_step += 1
+        self._publish_simulated_browser_frame(self._sim_browser_step, url_override=payload.get("url") if action == "navigate" else None)
+        return {"ok": True, "action": action, "note": self._sim_browser_last_action}
+
+    def _publish_simulated_browser_frame(self, step: int, url_override: Optional[str] = None) -> None:
+        if not hasattr(self.server, "publish_browser_frame"):
+            return
+        import html as _html
+        now_ts = time.strftime("%H:%M:%S")
+        pane_ref = self._active_panes[0]["pane_id"] if self._active_panes else "w1:p2"
+        url = url_override or "https://status.horned.se/fleet/telemetry"
+        safe_action = _html.escape(self._sim_browser_last_action)
+        safe_url = _html.escape(url)
+        bar_w = 180 + ((step * 67) % 720)
+        svg = (
+            "<svg xmlns='http://www.w3.org/2000/svg' width='1280' height='720' viewBox='0 0 1280 720'>"
+            "<rect width='1280' height='720' fill='#111520'/>"
+            "<rect x='24' y='20' width='1232' height='52' rx='10' fill='#1b2234' stroke='#5BC0DE' stroke-dasharray='6 4' stroke-width='2'/>"
+            f"<text x='48' y='52' fill='#F6EFE2' font-family='monospace' font-size='20'>CDP 1FPS MIRROR // {safe_url}</text>"
+            f"<text x='1060' y='52' fill='#F3C65F' font-family='monospace' font-size='18'>FRAME #{step:03d} [{now_ts}]</text>"
+            "<rect x='24' y='92' width='1232' height='596' rx='14' fill='#171922' stroke='#244332' stroke-width='3'/>"
+            "<text x='56' y='148' fill='#52D681' font-family='monospace' font-size='26' font-weight='bold'>GOLEM BROWSER SANDBOX — LIVE VIEWPORT</text>"
+            f"<text x='56' y='194' fill='#94A3B8' font-family='monospace' font-size='20'>Attached Hand: {pane_ref}  |  Zero-Token SHA-256 Frame Gate Active</text>"
+            "<rect x='56' y='236' width='960' height='26' rx='8' fill='#0d111a' stroke='#334155'/>"
+            f"<rect x='60' y='240' width='{bar_w}' height='18' rx='6' fill='#5BC0DE'/>"
+            f"<text x='56' y='316' fill='#F3C65F' font-family='monospace' font-size='21'>Last Viewport Event: {safe_action}</text>"
+            "<rect x='56' y='362' width='340' height='64' rx='10' fill='#244332' stroke='#52D681' stroke-width='2'/>"
+            "<text x='86' y='402' fill='#F6EFE2' font-family='monospace' font-size='20'>[2FA / OAuth Ready]</text>"
+            "</svg>"
+        )
+        try:
+            self.server.publish_browser_frame(
+                target_id="sim:fleet-browser",
+                image_bytes=svg,
+                mime_type="image/svg+xml",
+                title="Fleet Telemetry & OAuth Sandbox (Simulated CDP)",
+                url=url,
+                pane_id=pane_ref,
+                source="simulator",
+                interactive=True,
+                action_handler=self._handle_sim_browser_action,
+            )
+        except Exception as exc:
+            logger.debug("Simulated browser frame publish skipped: %s", exc)

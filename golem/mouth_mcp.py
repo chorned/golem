@@ -521,6 +521,7 @@ class LoopbackMouthMCPServer:
             tok_s = CURRENT_SESSION.set(session)
             tok_p = CURRENT_PRINCIPAL.set(p_ctx)
             tok_r = _THREAD_REF.set(thread_ref)
+            published_completion = False
             try:
                 raw_res = await self.gateway._execute_tool_call(
                     tool_name=tool_name,
@@ -533,6 +534,12 @@ class LoopbackMouthMCPServer:
                 norm = _normalize_tool_result(raw_res, tool_name, tool_args)
                 compacted = compact_tool_output(tool_name, norm)
             except asyncio.CancelledError:
+                if yielded_flag[0] and client and channel and thread_ts:
+                    try:
+                        from golem.ingress import set_assistant_status
+                        await set_assistant_status(client, channel, thread_ts, "")
+                    except Exception:
+                        pass
                 raise
             except Exception as exc:
                 logger.warning("ACP background Hand '%s' failed: %s", tool_name, exc, exc_info=True)
@@ -607,6 +614,14 @@ class LoopbackMouthMCPServer:
                         },
                     )
                     self.gateway.bus.publish(alert)
+                    published_completion = True
+
+                if not published_completion and client and channel and thread_ts:
+                    try:
+                        from golem.ingress import set_assistant_status
+                        await set_assistant_status(client, channel, thread_ts, "")
+                    except Exception:
+                        pass
 
             return compacted if isinstance(compacted, dict) else {"result": compacted}
 

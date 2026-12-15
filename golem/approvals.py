@@ -48,6 +48,28 @@ class ApprovalRecord:
     resolved_at: Optional[float] = None
     resolved_by: Optional[str] = None
 
+    def to_dict(self) -> Dict[str, Any]:
+        now = time.time()
+        rem: Optional[float] = None
+        if self.status == "pending" and self.expires_at is not None:
+            rem = max(0.0, round(float(self.expires_at) - now, 1))
+        return {
+            "approval_id": self.approval_id,
+            "task_id": self.task_id,
+            "principal_id": self.principal_id,
+            "channel": self.channel,
+            "thread_ts": self.thread_ts,
+            "message_ref": self.message_ref,
+            "action_summary": self.action_summary,
+            "payload": dict(self.payload or {}),
+            "status": self.status,
+            "created_at": self.created_at,
+            "expires_at": self.expires_at,
+            "remaining_seconds": rem,
+            "resolved_at": self.resolved_at,
+            "resolved_by": self.resolved_by,
+        }
+
     @classmethod
     def from_row(cls, row: Dict[str, Any]) -> "ApprovalRecord":
         payload = row.get("payload")
@@ -141,7 +163,39 @@ class ApprovalGate:
             expires_at=expires_at,
         )
         self._get_or_create_waiter(aid)
+        rec = self.get_approval(aid)
+        _notify_webui_approval("approval_requested", rec)
         return aid
+
+    def list_approvals(
+        self,
+        *,
+        status: Optional[str] = "pending",
+        principal_id: Optional[str] = None,
+        limit: int = 50,
+    ) -> List[Dict[str, Any]]:
+        """List approvals from SQLite, sweeping any overdue pending items to expired first."""
+        now = time.time()
+        for pending_row in self.ledger.list_pending_approvals(limit=200):
+            exp = pending_row.get("expires_at")
+            if exp is not None and float(exp) <= now:
+                aid = str(pending_row["approval_id"])
+                expired_row = self.ledger.resolve_approval(aid, "expired", resolved_by="system:expiry")
+                rec = ApprovalRecord.from_row(expired_row or pending_row)
+                self._finish_waiter(
+                    aid,
+                    ApprovalResult(
+                        approval_id=aid,
+                        approved=False,
+                        status="expired",
+                        principal_id=rec.principal_id,
+                        resolved_by="system:expiry",
+                        reason="expired",
+                        record=rec,
+                    ),
+                )
+                _notify_webui_approval("approval_resolved", rec)
+        return self.ledger.list_approvals(status=status, principal_id=principal_id, limit=limit)
 
     def attach_message_ref(self, approval_id: str, message_ref: str) -> bool:
         """Associate an outbound Slack message_ts or BlueBubbles message GUID with an approval."""
@@ -260,6 +314,7 @@ class ApprovalGate:
                     record=rec,
                 ),
             )
+            _notify_webui_approval("approval_resolved", rec)
             return {"ok": False, "reason": "expired", "approval_id": aid, "status": "expired", "record": rec}
 
         updated_row = self.ledger.resolve_approval(aid, norm_decision, resolved_by=actor_pid)
@@ -274,6 +329,7 @@ class ApprovalGate:
             record=rec,
         )
         self._finish_waiter(aid, result)
+        _notify_webui_approval("approval_resolved", rec)
         return {
             "ok": True,
             "reason": norm_decision,
@@ -383,9 +439,34 @@ class ApprovalGate:
                 record=expired_rec,
             )
             self._finish_waiter(approval_id, res)
+            _notify_webui_approval("approval_resolved", expired_rec)
             return res
         finally:
             self._waiters.pop(approval_id, None)
+
+
+def _notify_webui_approval(event_name: str, record: Optional[ApprovalRecord]) -> None:
+    """Non-blocking notification hook broadcasting approval state changes to active WebUI SSE clients."""
+    if record is None:
+        return
+    try:
+        from golem.webui.server import get_active_webui_server
+        srv = get_active_webui_server()
+        if srv is not None:
+            payload = record.to_dict()
+            srv.broadcast(event_name, payload)
+            if event_name == "approval_requested":
+                srv.append_organ_log(
+                    "eyes",
+                    f"[BLOCKER] ApprovalGate requested ({record.approval_id}) for {record.principal_id}: {record.action_summary}",
+                )
+            elif event_name == "approval_resolved":
+                srv.append_organ_log(
+                    "mouth",
+                    f"[APPROVAL] {record.approval_id} -> {record.status.upper()} (by {record.resolved_by or 'operator'}): {record.action_summary}",
+                )
+    except Exception as exc:
+        logger.debug("WebUI approval broadcast skipped: %s", exc)
 
 
 _DEFAULT_APPROVAL_GATE: Optional[ApprovalGate] = None

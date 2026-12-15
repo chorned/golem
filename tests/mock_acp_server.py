@@ -634,6 +634,38 @@ class MockAcpServer:
             return
 
         # 5. Mouth MCP directives & rogue built-in tool test
+        if "[TRY_ROGUE_BUILTIN_ABORT]" in prompt_text:
+            rogue_tc = f"tc_rogue_file_{uuid.uuid4().hex[:6]}"
+            opt = await self._request_permission(
+                sid,
+                rogue_tc,
+                title="File ../first-mate/app.py",
+                kind="read",
+                raw_input={"path": "../first-mate/app.py"},
+            )
+            if "reject" in opt or opt == "cancelled":
+                # Simulate real `agy acp` aborting the turn with empty text after permission rejection
+                await self._send_result(
+                    req_id,
+                    {"stopReason": "end_turn", "usage": {"inputTokens": 24, "outputTokens": 0}},
+                )
+                return
+
+        if "[Mouth Workspace Lockdown Notice]" in prompt_text:
+            # Recovery prompt after built-in tool lockdown rejection: use MCP tool cleanly
+            res_obj = await self._call_mcp_tool(sess, "check_nose", {})
+            reply = f"Recovered via MCP check_nose after lockdown: {json.dumps(res_obj)[:200]}"
+            await self._send_update(
+                sid,
+                {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}},
+            )
+            sess.history.append({"role": "assistant", "text": reply})
+            await self._send_result(
+                req_id,
+                {"stopReason": "end_turn", "usage": {"inputTokens": 45, "outputTokens": 20}},
+            )
+            return
+
         if "[TRY_ROGUE_BUILTIN]" in prompt_text:
             rogue_tc = f"tc_rogue_{uuid.uuid4().hex[:6]}"
             opt = await self._request_permission(

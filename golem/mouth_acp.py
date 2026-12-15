@@ -33,6 +33,13 @@ _MOUTH_DENY_RULES: List[str] = [
     "write_file(*)",
     "edit_file(*)",
     "delete_file(*)",
+    "read_file(*)",
+    "view_file(*)",
+    "grep_search(*)",
+    "find_by_name(*)",
+    "list_dir(*)",
+    "glob(*)",
+    "search_files(*)",
 ]
 
 _MOUTH_ALLOW_RULES: List[str] = [
@@ -48,6 +55,13 @@ _MOUTH_EXCLUDE_TOOLS: List[str] = [
     "write_file",
     "edit_file",
     "delete_file",
+    "read_file",
+    "view_file",
+    "grep_search",
+    "find_by_name",
+    "list_dir",
+    "glob",
+    "search_files",
 ]
 
 _BUILTIN_FORBIDDEN_TOOLS = frozenset({
@@ -65,6 +79,13 @@ _BUILTIN_FORBIDDEN_TOOLS = frozenset({
     "multi_replace_file_content",
     "delete_file",
     "rm",
+    "read_file",
+    "view_file",
+    "grep_search",
+    "find_by_name",
+    "list_dir",
+    "glob",
+    "search_files",
 })
 
 _FALLBACK_MOUTH_MCP_TOOLS = frozenset({
@@ -89,8 +110,8 @@ _ACP_LIAISON_MCP_CONTRACT = """
 You are running as **The Mouth (Front-of-House Liaison)** over Agent Client Protocol (`agy acp`) inside an intentionally locked-down liaison workspace (`~/.golem/mouth-workspace`).
 
 ### Strict Security & Tool Boundaries
-- Built-in CLI shell and file-mutation tools (`run_command`, `command`, `bash`, `write_file`, `edit_file`, `delete_file`) are **DISABLED** in this workspace. Never attempt to call them; Golem enforces this both via project `deny` rules and programmatic `session/request_permission` rejection.
-- Execute **all** operational actions, inspections, wiki consultations, Linear tracking, and Hand dispatches strictly through the `golem-mouth` MCP server tools:
+- Built-in CLI shell, file-mutation, and local file-reading/search tools (`run_command`, `command`, `bash`, `write_file`, `edit_file`, `delete_file`, `read_file`, `view_file`, `grep_search`, `find_by_name`, `list_dir`) are **DISABLED** in this workspace. Never attempt to call built-in file or shell tools (including reading paths like `../first-mate/...` directly); Golem enforces this both via project `deny` rules and programmatic `session/request_permission` rejection.
+- Execute **all** operational actions, repo file inspections, wiki consultations, Linear tracking, and Hand dispatches strictly through the `golem-mouth` MCP server tools:
   - `dispatch_task` / `dispatch_subtasks` — delegate cohesive execution objectives backstage to Hands.
   - `read_project_file` / `consult_memory` — fast non-mutating inspection & wiki runbook loading.
   - `check_eyes` (single-shot per turn) / `check_nose` — structured sensory telemetry inspection.
@@ -103,6 +124,11 @@ You are running as **The Mouth (Front-of-House Liaison)** over Agent Client Prot
 - If Carl replies mid-turn while `[Active Backstage Execution ...]` is running, answer warmly using live sensory context without spawning a duplicate Hand.
 - When the background Hand finishes, `ShoulderTapEventBus` will wake this same ACP session with `[Backstage Hand Completed]`; synthesize the final Slack mrkdwn executive briefing (including `[SEND_FILE: <path>]` for artifacts when needed).
 """.strip()
+
+# Antigravity enforces a 24,000-byte per-file rule truncation cap (docs/rules.md).
+# Keep every generated workspace rule file strictly under 22,000 UTF-8 bytes so
+# neither the ACP MCP contract nor Tier 1 wiki memory is ever silently truncated.
+_MAX_RULE_FILE_BYTES: int = 22_000
 
 # ws_dir_str -> (wiki_root_str, wiki_mtime, wiki_md_count)
 _WORKSPACE_REFRESH_CACHE: Dict[str, Tuple[str, float, int]] = {}
@@ -132,11 +158,136 @@ def _wiki_fingerprint() -> Tuple[str, float, int]:
     return str(root), mtime, count
 
 
+def get_mouth_wiki_fingerprint() -> Tuple[str, float, int]:
+    """Public accessor for the current ~/.golem/wiki/ fingerprint (root, latest_mtime, md_count)."""
+    return _wiki_fingerprint()
+
+
 def _atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
     tmp.write_text(text, encoding="utf-8")
     os.replace(tmp, path)
+
+
+def _atomic_symlink(link_path: Path, target_rel: str) -> None:
+    """Create or replace a relative symlink so Antigravity deduplicates identical rule paths."""
+    link_path.parent.mkdir(parents=True, exist_ok=True)
+    if link_path.is_symlink():
+        try:
+            if os.readlink(link_path) == target_rel:
+                return
+        except OSError:
+            pass
+    tmp = link_path.with_name(f".{link_path.name}.tmp.{os.getpid()}")
+    try:
+        if tmp.exists() or tmp.is_symlink():
+            tmp.unlink()
+        os.symlink(target_rel, tmp)
+        os.replace(tmp, link_path)
+    except OSError:
+        # Fallback on platforms disallowing symlinks
+        target_file = link_path.parent / target_rel
+        if target_file.is_file():
+            _atomic_write_text(link_path, target_file.read_text(encoding="utf-8"))
+
+
+def _split_peripheral_vision_sections(peripheral_vision: str) -> Tuple[str, str]:
+    """
+    Split compiled peripheral vision into:
+      1. Compact Tier 1+2 `<peripheral_vision_index>` block
+      2. Full Tier 1 `context/*` `<wiki_page>` content block
+    """
+    marker = "### FULL CORE CONTEXT & NODE RULES (TIER 1 LOADED IN FULL)"
+    if marker not in peripheral_vision:
+        return peripheral_vision.strip(), ""
+    idx_part, tier1_part = peripheral_vision.split(marker, 1)
+    idx_clean = (
+        idx_part.strip()
+        + "\n\nOPERATIONAL MEMORY NOTE: Tier 1 full core context and node rules (`context/*`) are loaded "
+        "in companion workspace rule files (`GEMINI.md` / `.agents/rules/wiki-tier1-*.md`). "
+        "Tier 2 domain skills and runbooks indexed above must be loaded on demand via `consult_memory(path=...)`.\n"
+        "</peripheral_vision_knowledge>"
+    )
+    tier1_clean = f"<peripheral_vision_tier1_context>\n{marker}\n{tier1_part.strip()}"
+    if not tier1_clean.endswith("</peripheral_vision_knowledge>"):
+        tier1_clean += "\n</peripheral_vision_tier1_context>"
+    return idx_clean, tier1_clean
+
+
+def _chunk_markdown_by_bytes(text: str, max_bytes: int = _MAX_RULE_FILE_BYTES) -> List[str]:
+    """Split markdown text on page/line boundaries so every chunk stays <= max_bytes UTF-8 bytes."""
+    raw = text.strip()
+    if not raw:
+        return []
+    if len(raw.encode("utf-8")) <= max_bytes:
+        return [raw + "\n"]
+
+    # Prefer splitting between <wiki_page ...>...</wiki_page> blocks first, then lines
+    blocks: List[str] = []
+    if "</wiki_page>" in raw:
+        parts = raw.split("</wiki_page>")
+        for i, part in enumerate(parts):
+            piece = part + ("</wiki_page>" if i < len(parts) - 1 else "")
+            if piece.strip():
+                blocks.append(piece.strip())
+    else:
+        blocks = [raw]
+
+    chunks: List[str] = []
+    current = ""
+
+    def _flush() -> None:
+        nonlocal current
+        if current.strip():
+            chunks.append(current.strip() + "\n")
+        current = ""
+
+    for blk in blocks:
+        blk_bytes = len(blk.encode("utf-8"))
+        if blk_bytes > max_bytes:
+            # Oversized single page/block: split cleanly on line boundaries
+            for line in blk.splitlines(keepends=True):
+                line_bytes = len(line.encode("utf-8"))
+                if line_bytes > max_bytes:
+                    # Extreme single line without newlines: slice safely on UTF-8 boundaries
+                    encoded = line.encode("utf-8")
+                    start = 0
+                    while start < len(encoded):
+                        piece = encoded[start : start + max_bytes - 16].decode("utf-8", errors="ignore")
+                        if current and len((current + piece).encode("utf-8")) > max_bytes:
+                            _flush()
+                        current += piece
+                        start += max(1, len(piece.encode("utf-8")))
+                    continue
+                if current and len((current + line).encode("utf-8")) > max_bytes:
+                    _flush()
+                current += line
+            if current and not current.endswith("\n"):
+                current += "\n"
+            continue
+
+        sep = "\n\n" if current else ""
+        candidate = current + sep + blk
+        if current and len(candidate.encode("utf-8")) > max_bytes:
+            _flush()
+            current = blk
+        else:
+            current = candidate
+
+    _flush()
+    return chunks
+
+
+def _prune_stale_wiki_rule_files(rules_dir: Path, keep_names: set[str]) -> None:
+    if not rules_dir.is_dir():
+        return
+    for p in rules_dir.glob("wiki-tier1-*.md"):
+        if p.name not in keep_names:
+            try:
+                p.unlink()
+            except OSError:
+                pass
 
 
 def ensure_mouth_workspace(
@@ -146,8 +297,18 @@ def ensure_mouth_workspace(
 ) -> Path:
     """
     Create or refresh the locked-down Mouth ACP workspace (`AGENTS.md`, `GEMINI.md`,
-    and project-scoped `.gemini/settings.json` + `.gemini/antigravity-cli/settings.json`).
-    Rebuilds instructions whenever `~/.golem/wiki/` mtime or markdown file count changes.
+    optional overflow `.agents/rules/wiki-tier1-*.md`, and project-scoped
+    `.gemini/settings.json` + `.gemini/antigravity-cli/settings.json`).
+
+    Respects Antigravity's 24 KB per-file rule limit (`_MAX_RULE_FILE_BYTES = 22_000`)
+    and resolved-path deduplication:
+    - Places `_ACP_LIAISON_MCP_CONTRACT` immediately after `BASE_CHIEF_OF_STAFF_INSTRUCTION`
+      so it can never be pushed past the truncation cap by large wiki content.
+    - When total instruction + peripheral vision fits in <= 22 KB, writes `AGENTS.md` and
+      symlinks `GEMINI.md -> AGENTS.md` (deduplicated to 1x token cost by Antigravity).
+    - When larger than 22 KB, keeps core prompt + ACP contract + `<peripheral_vision_index>`
+      in `AGENTS.md`, writes Tier 1 `context/*` pages into `GEMINI.md` and overflow
+      `.agents/rules/wiki-tier1-02.md`, ... (each <= 22 KB, zero duplication, zero truncation).
     """
     ws = Path(workspace_dir or get_mouth_workspace_dir()).expanduser()
     ws_key = str(ws)
@@ -166,13 +327,40 @@ def ensure_mouth_workspace(
         return ws
 
     ws.mkdir(parents=True, exist_ok=True)
+    rules_dir = ws / ".agents" / "rules"
 
-    from golem.mouth import build_mouth_system_instruction
+    from golem.memory.peripheral import compile_peripheral_vision
+    from golem.mouth import BASE_CHIEF_OF_STAFF_INSTRUCTION
 
-    base_instruction = build_mouth_system_instruction()
-    full_instruction = f"{base_instruction.strip()}\n\n{_ACP_LIAISON_MCP_CONTRACT}\n"
-    _atomic_write_text(ws / "AGENTS.md", full_instruction)
-    _atomic_write_text(ws / "GEMINI.md", full_instruction)
+    core_instruction = f"{BASE_CHIEF_OF_STAFF_INSTRUCTION.strip()}\n\n{_ACP_LIAISON_MCP_CONTRACT.strip()}\n"
+    peripheral_vision = compile_peripheral_vision().strip()
+    combined = f"{core_instruction}\n{peripheral_vision}\n" if peripheral_vision else core_instruction
+
+    keep_overflow: set[str] = set()
+    if len(combined.encode("utf-8")) <= _MAX_RULE_FILE_BYTES:
+        _atomic_write_text(ws / "AGENTS.md", combined)
+        _atomic_symlink(ws / "GEMINI.md", "AGENTS.md")
+    else:
+        idx_section, tier1_section = _split_peripheral_vision_sections(peripheral_vision)
+        agents_candidate = f"{core_instruction}\n{idx_section}\n" if idx_section else core_instruction
+        overflow_input = tier1_section
+        if len(agents_candidate.encode("utf-8")) <= _MAX_RULE_FILE_BYTES:
+            _atomic_write_text(ws / "AGENTS.md", agents_candidate)
+        else:
+            _atomic_write_text(ws / "AGENTS.md", core_instruction)
+            overflow_input = f"{idx_section}\n\n{tier1_section}".strip()
+
+        chunks = _chunk_markdown_by_bytes(overflow_input, max_bytes=_MAX_RULE_FILE_BYTES)
+        if chunks:
+            _atomic_write_text(ws / "GEMINI.md", chunks[0])
+            for idx_num, extra_chunk in enumerate(chunks[1:], start=2):
+                fname = f"wiki-tier1-{idx_num:02d}.md"
+                keep_overflow.add(fname)
+                _atomic_write_text(rules_dir / fname, extra_chunk)
+        else:
+            _atomic_symlink(ws / "GEMINI.md", "AGENTS.md")
+
+    _prune_stale_wiki_rule_files(rules_dir, keep_overflow)
 
     settings_payload = {
         "permissions": {
@@ -302,7 +490,9 @@ def make_mouth_permission_handler(
 
 __all__ = [
     "LINEAGE",
+    "_MAX_RULE_FILE_BYTES",
     "get_mouth_workspace_dir",
+    "get_mouth_wiki_fingerprint",
     "ensure_mouth_workspace",
     "clear_mouth_workspace_cache",
     "MouthTurnContext",

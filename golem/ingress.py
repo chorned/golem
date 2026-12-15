@@ -2869,6 +2869,7 @@ class IngressGateway:
             if thread_ts:
                 await set_assistant_status(client, channel, thread_ts, "Thinking...")
 
+        session: Optional[SessionHandle] = None
         try:
             if principal_ctx is not None:
                 from golem.principals import set_current_principal
@@ -3123,9 +3124,9 @@ class IngressGateway:
                         "oci-machine": "Cloud Ops",
                     }
 
-                    table_lines = ["*Fleet Component Telemetry Matrix:*", "```"]
-                    table_lines.append(f"{'Node':<16} {'Role':<17} {'AGY Binary':<17} {'Herdr Socket':<14}")
-                    table_lines.append("-" * 67)
+                    def _cap_cell(val: Any, max_len: int = 36) -> str:
+                        s = str(val)
+                        return s if len(s) <= max_len else (s[: max_len - 3] + "...")
 
                     herdr_map = {}
                     if isinstance(herdr_results, list):
@@ -3141,21 +3142,33 @@ class IngressGateway:
                                 agy_map[a.get("node")] = a.get("status", "OK")
 
                     seen_nodes = set()
+                    rows = []
                     for node in nodes_order:
                         seen_nodes.add(node)
                         role = node_roles.get(node, "Worker")
-                        agy_status = str(agy_map.get(node, "OK"))[:16]
-                        h_status = str(herdr_map.get(node, "N/A"))[:13]
-                        table_lines.append(f"{node:<16} {role:<17} {agy_status:<17} {h_status:<14}")
+                        agy_status = _cap_cell(agy_map.get(node, "OK"))
+                        h_status = _cap_cell(herdr_map.get(node, "N/A"))
+                        rows.append((node, role, agy_status, h_status))
 
                     all_nodes = set(list(herdr_map.keys()) + list(agy_map.keys()))
-                    for node in all_nodes - seen_nodes:
+                    for node in sorted(all_nodes - seen_nodes):
                         if not node:
                             continue
                         role = node_roles.get(node, "Worker")
-                        agy_status = str(agy_map.get(node, "OK"))[:16]
-                        h_status = str(herdr_map.get(node, "N/A"))[:13]
-                        table_lines.append(f"{node:<16} {role:<17} {agy_status:<17} {h_status:<14}")
+                        agy_status = _cap_cell(agy_map.get(node, "OK"))
+                        h_status = _cap_cell(herdr_map.get(node, "N/A"))
+                        rows.append((node, role, agy_status, h_status))
+
+                    node_w = max(16, max((len(r[0]) for r in rows), default=4) + 1)
+                    role_w = max(17, max((len(r[1]) for r in rows), default=4) + 1)
+                    agy_w = max(20, max((len(r[2]) for r in rows), default=10) + 1)
+                    herdr_w = max(18, max((len(r[3]) for r in rows), default=12))
+
+                    table_lines = ["*Fleet Component Telemetry Matrix:*", "```"]
+                    table_lines.append(f"{'Node':<{node_w}} {'Role':<{role_w}} {'AGY Binary':<{agy_w}} {'Herdr Socket':<{herdr_w}}")
+                    table_lines.append("-" * (node_w + role_w + agy_w + herdr_w + 3))
+                    for node, role, agy_status, h_status in rows:
+                        table_lines.append(f"{node:<{node_w}} {role:<{role_w}} {agy_status:<{agy_w}} {h_status:<{herdr_w}}")
 
                     table_lines.append("```")
 
@@ -3225,13 +3238,13 @@ class IngressGateway:
                             if fleet_cls:
                                 if hasattr(fleet_cls, "refresh_fleet_herdr"):
                                     try:
-                                        herdr_results = await asyncio.wait_for(fleet_cls.refresh_fleet_herdr(), timeout=8.0)
+                                        herdr_results = await asyncio.wait_for(fleet_cls.refresh_fleet_herdr(), timeout=12.0)
                                     except Exception as he:
                                         logger.warning(f"Herdr fleet refresh error: {he}")
                                 fleet_obj = fleet_cls()
                                 if hasattr(fleet_obj, "update_fleet_agy"):
                                     try:
-                                        agy_results = await asyncio.wait_for(fleet_obj.update_fleet_agy(timeout=6.0), timeout=10.0)
+                                        agy_results = await asyncio.wait_for(fleet_obj.update_fleet_agy(timeout=45.0), timeout=50.0)
                                     except Exception as ae:
                                         logger.warning(f"AGY fleet update error: {ae}")
                         except Exception as fleet_err:
@@ -3881,7 +3894,7 @@ class IngressGateway:
                     reset_current_principal(principal_token)
                 except Exception:
                     pass
-            if thread_ts:
+            if thread_ts and not isinstance(getattr(session, "_active_backstage_hand", None), dict):
                 await set_assistant_status(client, channel, thread_ts, "")
 
     def _get_channel_outbound_seq(self, channel: Optional[str]) -> int:
@@ -3955,6 +3968,8 @@ class IngressGateway:
     ) -> None:
         """Handle out-of-band cancellation without acquiring session lock."""
         await session.cancel_execution()
+        if thread_ts:
+            await set_assistant_status(client, channel, thread_ts, "")
         if ts and not is_imessage:
             await swap_reaction(client, channel, ts, "gear", "x")
         msg = "🛑 *Execution Cancelled:* Stopped active command in runner pane."
@@ -4189,6 +4204,7 @@ class IngressGateway:
                     pid=pid,
                     worker=hand_worker,
                     herdr_pane_id=effective_pane_id,
+                    mirror=False,
                 )
                 if inspect.isawaitable(res):
                     await res
@@ -4574,7 +4590,7 @@ class IngressGateway:
         # CONTRACT ENFORCEMENT GATE
         if precedent_status == "VERIFIED_RUNBOOK":
             from golem.wiki import DEFAULT_WIKI_DIR
-            wiki_root = Path(DEFAULT_WIKI_DIR).resolve()
+            wiki_root = Path(os.environ.get("GOLEM_WIKI_DIR") or DEFAULT_WIKI_DIR).resolve()
             clean_source = (precedent_source or "").strip().lstrip("/")
             wiki_file = (wiki_root / clean_source).resolve() if clean_source else None
             if not wiki_file or not wiki_file.is_file() or not str(wiki_file).startswith(str(wiki_root)):
@@ -4902,6 +4918,7 @@ class IngressGateway:
                     pid=pid,
                     worker=effective_worker,
                     herdr_pane_id=runner_pane_id or pane,
+                    mirror=False,
                 )
                 if inspect.isawaitable(res):
                     await res
@@ -5892,7 +5909,7 @@ class IngressGateway:
                 "error": "A relative wiki path is required for consult_memory.",
             }
 
-        wiki_root = Path(DEFAULT_WIKI_DIR).resolve()
+        wiki_root = Path(os.environ.get("GOLEM_WIKI_DIR") or DEFAULT_WIKI_DIR).resolve()
         target_file = (wiki_root / clean_path).resolve()
         if not target_file.is_file() or not str(target_file).startswith(str(wiki_root)):
             return {
@@ -6453,16 +6470,21 @@ class IngressGateway:
                 key = self.router.build_session_key(channel, thread_ts)
                 session = sessions_map.get(key)
 
-        if session is None:
-            logger.debug("ACP Hand completion alert dropped: session '%s' not found.", sess_id)
-            return
-        if getattr(session, "_cancelled_mid_turn", False) or getattr(session, "state", None) == SessionState.CLOSED:
-            logger.info("ACP Hand completion alert ignored: session '%s' was cancelled/closed.", session.session_id)
-            return
-
         effective_client = client or data.get("client") or getattr(self, "_last_slack_client", None)
         effective_channel = channel or str(getattr(session, "channel", "") or "")
         effective_thread_ts = thread_ts or str(getattr(session, "thread_ts", "") or "")
+
+        if session is None:
+            logger.debug("ACP Hand completion alert dropped: session '%s' not found.", sess_id)
+            if effective_client and effective_channel and effective_thread_ts:
+                await set_assistant_status(effective_client, effective_channel, effective_thread_ts, "")
+            return
+        if getattr(session, "_cancelled_mid_turn", False) or getattr(session, "state", None) == SessionState.CLOSED:
+            logger.info("ACP Hand completion alert ignored: session '%s' was cancelled/closed.", session.session_id)
+            if effective_client and effective_channel and effective_thread_ts:
+                await set_assistant_status(effective_client, effective_channel, effective_thread_ts, "")
+            return
+
         trigger_ts = str(data.get("trigger_ts") or "")
         is_imessage = bool(data.get("is_imessage", getattr(session, "is_imessage", False)))
 
@@ -6508,6 +6530,13 @@ class IngressGateway:
             )
         finally:
             _THREAD_REF.reset(tok)
+            if (
+                effective_client
+                and effective_channel
+                and effective_thread_ts
+                and not isinstance(getattr(session, "_active_backstage_hand", None), dict)
+            ):
+                await set_assistant_status(effective_client, effective_channel, effective_thread_ts, "")
 
     async def _run_mouth_turn_acp(
         self,
@@ -6536,7 +6565,12 @@ class IngressGateway:
             select_healthy_model,
         )
         from golem.config import get_organ_fallback_models
-        from golem.mouth_acp import MouthTurnContext, ensure_mouth_workspace, make_mouth_permission_handler
+        from golem.mouth_acp import (
+            MouthTurnContext,
+            ensure_mouth_workspace,
+            get_mouth_wiki_fingerprint,
+            make_mouth_permission_handler,
+        )
         from golem.principals import get_current_principal
 
         if client is not None:
@@ -6573,6 +6607,7 @@ class IngressGateway:
 
         async with turn_lock:
             mouth_ws = ensure_mouth_workspace()
+            current_wiki_fp = get_mouth_wiki_fingerprint()
             mcp_srv = await self._ensure_mouth_mcp_server()
             acp_client = get_shared_acp_client()
 
@@ -6616,8 +6651,10 @@ class IngressGateway:
                     model=active_model,
                 )
 
+                acp_timeout = float(os.environ.get("GOLEM_MOUTH_ACP_TIMEOUT", "120.0"))
                 for idx, cand_model in enumerate(model_candidates):
                     active_model = cand_model
+                    effective_prompt = prompt
                     try:
                         if not mouth_sid:
                             mouth_sid = await acp_client.new_session(
@@ -6630,6 +6667,7 @@ class IngressGateway:
                                 strip_linear_key=True,
                             )
                             session.mouth_acp_session_id = mouth_sid
+                            session._mouth_wiki_fingerprint = current_wiki_fp
                             if getattr(self, "router", None) is not None and hasattr(self.router, "record_session"):
                                 try:
                                     conv_id = getattr(getattr(session, "adapter", None), "conversation_id", None) or session.session_id
@@ -6644,23 +6682,117 @@ class IngressGateway:
                                 except Exception:
                                     pass
                         else:
-                            if cand_model:
+                            recreated_session = False
+                            try:
                                 await acp_client.resume_session(
                                     session_id=mouth_sid,
                                     cwd=str(mouth_ws),
                                     mcp_servers=[mcp_spec],
-                                    model=cand_model,
+                                    model=cand_model or None,
                                     permission_handler=perm_handler,
                                     dedicated=False,
                                     engine="acp",
                                     strip_linear_key=True,
                                 )
+                            except AcpQuotaError:
+                                raise
+                            except AcpError as resume_exc:
+                                if is_quota_error(str(resume_exc)):
+                                    raise
+                                logger.warning(
+                                    "Mouth ACP resume_session('%s') failed (%s); creating fresh Mouth session.",
+                                    mouth_sid,
+                                    resume_exc,
+                                )
+                                mouth_sid = await acp_client.new_session(
+                                    cwd=str(mouth_ws),
+                                    mcp_servers=[mcp_spec],
+                                    model=cand_model or None,
+                                    permission_handler=perm_handler,
+                                    dedicated=False,
+                                    engine="acp",
+                                    strip_linear_key=True,
+                                )
+                                session.mouth_acp_session_id = mouth_sid
+                                session._mouth_wiki_fingerprint = current_wiki_fp
+                                recreated_session = True
+
+                            if (
+                                not recreated_session
+                                and not is_completion_wakeup
+                                and getattr(session, "_mouth_wiki_fingerprint", None) != current_wiki_fp
+                            ):
+                                # Warm ACP sessions retain the workspace rules loaded at session/new time;
+                                # append the refreshed peripheral vision so newly committed wiki memory is live immediately.
+                                try:
+                                    from golem.memory.peripheral import compile_peripheral_vision
+                                    refreshed_pv = compile_peripheral_vision().strip()
+                                    if refreshed_pv:
+                                        effective_prompt = (
+                                            f"{prompt}\n\n"
+                                            "[Long-Term Wiki Memory Updated — Current Snapshot]\n"
+                                            f"{refreshed_pv}"
+                                        )
+                                except Exception as pv_err:
+                                    logger.debug("Wiki mid-session refresh notice: %s", pv_err)
+                                session._mouth_wiki_fingerprint = current_wiki_fp
 
                         prompt_res = await acp_client.prompt_once(
                             mouth_sid,
-                            prompt,
-                            timeout=float(os.environ.get("GOLEM_MOUTH_ACP_TIMEOUT", "120.0")),
+                            effective_prompt,
+                            timeout=acp_timeout,
                         )
+
+                        # Self-healing single retry when real `agy acp` aborts with empty text
+                        # (e.g., after our permission lockdown rejected a built-in file/shell tool,
+                        # or after a tool-only / transient empty response without user /cancel).
+                        cur_text = str((prompt_res or {}).get("text") or "").strip()
+                        was_user_cancelled = bool(not is_completion_wakeup and getattr(session, "_cancelled_mid_turn", False))
+                        if not cur_text and not was_user_cancelled:
+                            if turn_ctx.rejected_builtin_tools:
+                                rejected_snapshot = list(turn_ctx.rejected_builtin_tools)
+                                turn_ctx.rejected_builtin_tools.clear()
+                                logger.warning(
+                                    "ACP Mouth turn returned empty after security lockdown rejection (%s); "
+                                    "retrying once with MCP-only recovery prompt.",
+                                    ", ".join(rejected_snapshot),
+                                )
+                                recovery_prompt = (
+                                    f"[Mouth Workspace Lockdown Notice] Your built-in tool request ({', '.join(rejected_snapshot)}) "
+                                    "was rejected because built-in file, search, and shell tools are disabled in the locked-down Mouth workspace. "
+                                    "Do NOT invoke any built-in file or shell tools. Fulfill Carl's request right now using ONLY "
+                                    "your `golem-mouth` MCP tools (`read_project_file`, `consult_memory`, `dispatch_task`, "
+                                    "`check_eyes`, `check_nose`) or reply directly in Slack mrkdwn."
+                                )
+                                prompt_res = await acp_client.prompt_once(
+                                    mouth_sid,
+                                    recovery_prompt,
+                                    timeout=acp_timeout,
+                                )
+                            elif not isinstance(prompt_res, dict) or prompt_res.get("stop_reason") != "cancelled":
+                                logger.warning(
+                                    "ACP Mouth turn returned empty text (model=%s, tools=%s, yielded=%s); "
+                                    "sending single recovery nudge.",
+                                    active_model,
+                                    turn_ctx.executed_tools,
+                                    turn_ctx.yielded_background_hand,
+                                )
+                                if turn_ctx.yielded_background_hand:
+                                    nudge_prompt = (
+                                        "The backstage Hand is now running asynchronously. Reply with a concise "
+                                        "1-sentence Slack heads-up for Carl now."
+                                    )
+                                else:
+                                    nudge_prompt = (
+                                        "Your previous turn produced empty response text. Reply concisely to Carl "
+                                        "in Slack mrkdwn now using your `golem-mouth` MCP tools if needed."
+                                    )
+                                prompt_res = await acp_client.prompt_once(
+                                    mouth_sid,
+                                    nudge_prompt,
+                                    timeout=acp_timeout,
+                                )
+
                         last_error = None
                         break
                     except AcpQuotaError as exc:
@@ -6699,6 +6831,8 @@ class IngressGateway:
                 or (isinstance(prompt_res, dict) and prompt_res.get("stop_reason") == "cancelled")
             ):
                 logger.info("ACP Mouth turn cancelled cleanly for session '%s'.", session.session_id)
+                if thread_ts and not isinstance(getattr(session, "_active_backstage_hand", None), dict):
+                    await set_assistant_status(client, channel, thread_ts, "")
                 return
 
             reply_text = str((prompt_res or {}).get("text") or "").strip() if last_error is None else ""
@@ -6716,6 +6850,8 @@ class IngressGateway:
                 await self._post_response(client, channel, thread_ts, fail_briefing, is_imessage)
                 await self._broadcast_mouth_briefing(fail_briefing, active_model)
                 await swap_reaction(client, channel, ts, "gear", "boom")
+                if thread_ts and not isinstance(getattr(session, "_active_backstage_hand", None), dict):
+                    await set_assistant_status(client, channel, thread_ts, "")
                 return
 
             if turn_ctx.yielded_background_hand:
@@ -6835,6 +6971,8 @@ class IngressGateway:
             ):
                 target_reaction = "x"
             await swap_reaction(client, channel, ts, "gear", target_reaction)
+            if thread_ts:
+                await set_assistant_status(client, channel, thread_ts, "")
 
     async def _run_mouth_turn(
         self,
@@ -8478,7 +8616,7 @@ async def _execute_backstage_task(
     # Perform standalone contract validation gate
     if precedent_status == "VERIFIED_RUNBOOK":
         from golem.wiki import DEFAULT_WIKI_DIR
-        wiki_root = Path(DEFAULT_WIKI_DIR).resolve()
+        wiki_root = Path(os.environ.get("GOLEM_WIKI_DIR") or DEFAULT_WIKI_DIR).resolve()
         clean_source = (precedent_source or "").strip().lstrip("/")
         wiki_file = (wiki_root / clean_source).resolve() if clean_source else None
         if not wiki_file or not wiki_file.is_file() or not str(wiki_file).startswith(str(wiki_root)):
@@ -8639,7 +8777,7 @@ async def execute_tool(
         path = str(tool_args.get("path", "") or "").strip().lstrip("/")
         if not path:
             return {"status": "ERROR", "path": path, "error": "A relative wiki path is required for consult_memory."}
-        wiki_root = Path(DEFAULT_WIKI_DIR).resolve()
+        wiki_root = Path(os.environ.get("GOLEM_WIKI_DIR") or DEFAULT_WIKI_DIR).resolve()
         target_file = (wiki_root / path).resolve()
         if not target_file.is_file() or not str(target_file).startswith(str(wiki_root)):
             return {"status": "NOT_FOUND", "path": path, "error": f"Wiki document '{path}' does not exist in ~/.golem/wiki/."}

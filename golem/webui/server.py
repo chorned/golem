@@ -29,9 +29,11 @@ from aiohttp import web
 try:
     from golem.webui.pane_mirror import PaneMirror
     from golem.webui.hand_discovery import HerdrHandSync
+    from golem.webui.cdp_mirror import CDPBrowserMirror
 except ImportError:  # pragma: no cover - fallback when imported as a loose module
     from pane_mirror import PaneMirror  # type: ignore[no-redef]
     from hand_discovery import HerdrHandSync  # type: ignore[no-redef]
+    from cdp_mirror import CDPBrowserMirror  # type: ignore[no-redef]
 
 from golem.buffer import RunnerBufferObserver
 from golem.eyes import EyesTaskObserver
@@ -338,6 +340,13 @@ class WebUIServer:
             broadcast=self.broadcast,
             has_subscribers=lambda: self.subscriber_count > 0,
         )
+        self._cdp_mirror = CDPBrowserMirror(
+            broadcast=self.broadcast,
+            has_subscribers=lambda: self.subscriber_count > 0,
+        )
+        self.approval_gate: Optional[Any] = None
+        self.task_ledger: Optional[Any] = None
+        self.session_router: Optional[Any] = None
         self._hands_broadcast_scheduled: bool = False
         self._setup_routes()
         self._seed_proof_of_life_logs()
@@ -544,8 +553,17 @@ class WebUIServer:
             "last_activity_at": kwargs.get("last_activity_at", now_ts),
             "last_real_activity_at": kwargs.get("last_real_activity_at", started_at_val),
             "settled_at": kwargs.get("settled_at"),
+            "paused_at": kwargs.get("paused_at") if "paused_at" in kwargs else prior_entry.get("paused_at"),
+            "steering_notes": list(kwargs.get("steering_notes") or prior_entry.get("steering_notes") or []),
+            "browser_target_id": kwargs.get("browser_target_id") or prior_entry.get("browser_target_id"),
         }
-        self._hand_meta[key] = {"pane_id": pane_id, "node": node, "identity": identity}
+        prior_meta = self._hand_meta.get(key, {})
+        self._hand_meta[key] = {
+            "pane_id": pane_id,
+            "node": node,
+            "identity": identity,
+            "input_handler": kwargs.get("input_handler") or prior_meta.get("input_handler"),
+        }
         if kwargs.get("mirror", True) and status_val not in ("PLANNED", "QUEUED", "PENDING"):
             self._pane_targets[key] = herdr_pane
             self._mirror_attach(key, herdr_pane)
@@ -607,6 +625,13 @@ class WebUIServer:
         hand = self._active_hands.get(key)
         if hand is not None:
             text_to_append = buffer_tail if buffer_tail is not None else delta
+            if any(
+                m in text_to_append
+                for m in ("🚀 [", "▸ [THOUGHT]", "● [TOOL", "✔ [TOOL", "✖ [TOOL", "⏳ [HEARTBEAT")
+            ):
+                if key in self._pane_targets:
+                    self._pane_targets.pop(key, None)
+                    self._mirror_detach(key)
             tail = hand.get("buffer_tail", "") + text_to_append
             if len(tail) > 4096:
                 tail = tail[-4096:]
@@ -845,10 +870,27 @@ class WebUIServer:
         self.app.router.add_post("/api/simulate_hands", self.handle_simulate_hands_post)
         self.app.router.add_delete("/api/simulate_hands", self.handle_simulate_hands_delete)
         self.app.router.add_get("/api/simulate_hands", self.handle_simulate_hands_get)
+        self.app.router.add_post("/api/hands/clear_settled", self.handle_clear_settled_hands)
         self.app.router.add_post("/api/hands/{pane_id}/kill", self.handle_kill_hand)
+        self.app.router.add_post("/api/hands/{pane_id}/steer", self.handle_steer_hand)
+        self.app.router.add_post("/api/hands/{pane_id}/input", self.handle_input_hand)
+        self.app.router.add_post("/api/hands/{pane_id}/pause", self.handle_pause_hand)
+        self.app.router.add_post("/api/hands/{pane_id}/resume", self.handle_resume_hand)
         self.app.router.add_delete("/api/hands/{pane_id}", self.handle_kill_hand)
         self.app.router.add_post("/api/panes/{pane_id}/kill", self.handle_kill_hand)
         self.app.router.add_delete("/api/panes/{pane_id}", self.handle_kill_hand)
+        self.app.router.add_post("/api/nose/sniff", self.handle_nose_sniff)
+        self.app.router.add_get("/api/approvals", self.handle_approvals_list)
+        self.app.router.add_post("/api/approvals", self.handle_approvals_create)
+        self.app.router.add_post("/api/approvals/{approval_id}/resolve", self.handle_approvals_resolve)
+        self.app.router.add_get("/api/activity", self.handle_activity_feed)
+        self.app.router.add_get("/api/browser/tabs", self.handle_browser_tabs)
+        self.app.router.add_get("/api/browser/frame/{target_id}", self.handle_browser_frame)
+        self.app.router.add_post("/api/browser/select", self.handle_browser_select)
+        self.app.router.add_post("/api/browser/endpoints", self.handle_browser_endpoints_post)
+        self.app.router.add_delete("/api/browser/endpoints", self.handle_browser_endpoints_delete)
+        self.app.router.add_post("/api/browser/action", self.handle_browser_action)
+        self.app.router.add_post("/api/browser/publish", self.handle_browser_publish)
         self.app.router.add_get("/wiki", self.handle_wiki)
         self.app.router.add_get("/api/wiki/tree", self.handle_wiki_tree)
         self.app.router.add_get("/api/wiki/doc", self.handle_wiki_doc)
@@ -1054,10 +1096,26 @@ class WebUIServer:
         )
 
     async def handle_wiki(self, request: web.Request) -> web.Response:
-        """Render Golem Operational Memory Wiki UI."""
+        """Render Golem Operational Memory Wiki UI with unified navigation links."""
         if _WIKI_FILE.exists():
             try:
                 html = _WIKI_FILE.read_text(encoding="utf-8")
+                try:
+                    import re as _re
+                    nav_links = [l for l in load_webui_nav_links() if l.get("url") != "/wiki"]
+                    cockpit_link = (
+                        '        <a href="/" class="wiki-nav-link" title="Return to Golem Activity View Cockpit">\n'
+                        '            <span>🎛️</span>\n'
+                        '            <span>COCKPIT</span>\n'
+                        '        </a>'
+                    )
+                    extra_links = _render_nav_links_html(nav_links) if nav_links else ""
+                    combined = f"{cockpit_link}\n{extra_links}".strip()
+                    nav_pattern = _re.compile(r'<nav\s+id=["\']top-nav-links["\'][^>]*>.*?</nav>', _re.DOTALL)
+                    if nav_pattern.search(html):
+                        html = nav_pattern.sub(f'<nav id="top-nav-links" class="top-nav-links">\n        {combined}\n    </nav>', html, count=1)
+                except Exception:
+                    pass
                 return web.Response(
                     text=html,
                     content_type="text/html",
@@ -1067,6 +1125,665 @@ class WebUIServer:
             except Exception as e:
                 logger.error(f"Error reading wiki template: {e}")
         return web.Response(text="<h1>Golem Memory Wiki</h1><p>Template missing.</p>", content_type="text/html")
+
+    # ------------------------------------------------------------------
+    # Activity View Cockpit Extensions: Approvals, Steering, CDP Browser
+    # ------------------------------------------------------------------
+
+    def _resolve_task_ledger(self) -> Any:
+        if self.task_ledger is not None:
+            return self.task_ledger
+        if self.approval_gate is not None and getattr(self.approval_gate, "ledger", None) is not None:
+            return self.approval_gate.ledger
+        from golem.state import get_default_task_ledger
+        return get_default_task_ledger()
+
+    def _resolve_approval_gate(self) -> Any:
+        if self.approval_gate is not None:
+            return self.approval_gate
+        if self.task_ledger is not None:
+            from golem.approvals import ApprovalGate
+            self.approval_gate = ApprovalGate(ledger=self.task_ledger)
+            return self.approval_gate
+        from golem.approvals import get_default_approval_gate
+        return get_default_approval_gate()
+
+    def _resolve_session_router(self) -> Any:
+        if self.session_router is not None:
+            return self.session_router
+        gw = getattr(self, "ingress_gateway", None)
+        if gw is not None and getattr(gw, "router", None) is not None:
+            return gw.router
+        for mod_name in ("app", "__main__"):
+            app_mod = sys.modules.get(mod_name)
+            if app_mod is not None and getattr(app_mod, "session_router", None) is not None:
+                return getattr(app_mod, "session_router")
+        return None
+
+    def _find_sessions_for_hand(self, key: str, hand: Dict[str, Any]) -> List[Any]:
+        """Locate active SessionHandle instances bound to a backstage Hand."""
+        router = self._resolve_session_router()
+        if router is None:
+            return []
+        sessions_map = getattr(router, "sessions", None)
+        if not isinstance(sessions_map, dict):
+            return []
+        matched: List[Any] = []
+        chan = str(hand.get("channel") or "").strip()
+        tts = str(hand.get("thread_ts") or "").strip()
+        if chan and tts:
+            direct_key = f"{chan}:{tts}"
+            if direct_key in sessions_map:
+                matched.append(sessions_map[direct_key])
+        for sess in list(sessions_map.values()):
+            if sess in matched:
+                continue
+            s_chan = str(getattr(sess, "channel", "") or "").strip()
+            s_tts = str(getattr(sess, "thread_ts", "") or "").strip()
+            if chan and tts and s_chan == chan and s_tts == tts:
+                matched.append(sess)
+                continue
+            ab = getattr(sess, "_active_backstage_hand", None)
+            if isinstance(ab, dict):
+                ab_pane = str(ab.get("pane_id") or ab.get("herdr_pane_id") or "")
+                if ab_pane and ab_pane in (key, hand.get("pane_id"), hand.get("herdr_pane_id")):
+                    matched.append(sess)
+        return matched
+
+    @staticmethod
+    def _serialize_hand_public(hand: Dict[str, Any]) -> Dict[str, Any]:
+        """Copy hand dictionary stripping non-JSON-serializable callables such as input_handler."""
+        out = dict(hand)
+        out.pop("input_handler", None)
+        return out
+
+    async def _deliver_herdr_pane_text(self, herdr_pane: str, text: str) -> bool:
+        """Best-effort delivery of operator text/input into a live Herdr PTY pane."""
+        if not herdr_pane:
+            return False
+        herdr_bin = os.environ.get("GOLEM_HERDR_BIN") or os.environ.get("HERDR_BIN", "herdr")
+        for subcmd in (
+            [herdr_bin, "pane", "send", str(herdr_pane), text],
+            [herdr_bin, "pane", "write", str(herdr_pane), text],
+        ):
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *subcmd,
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                await asyncio.wait_for(proc.communicate(), timeout=2.5)
+                if proc.returncode == 0:
+                    return True
+            except Exception as exc:
+                logger.debug("Herdr PTY input command %s skipped: %s", subcmd[:3], exc)
+        return False
+
+    async def handle_steer_hand(self, request: web.Request) -> web.Response:
+        """
+        Queue a mid-flight steering note for an active Hand (`POST /api/hands/{pane_id}/steer`).
+        Propagates to matching `SessionHandle.pending_steering_notes`, records on the Hand card,
+        optionally delivers to PTY, and broadcasts `hand_steered`.
+        """
+        import urllib.parse
+        raw_pane = urllib.parse.unquote(str(request.match_info.get("pane_id") or "")).strip()
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        note = str(body.get("note") or body.get("text") or "").strip()
+        node = body.get("node")
+        deliver_pty = bool(body.get("deliver_pty", False))
+
+        if not raw_pane:
+            return web.json_response({"ok": False, "error": "Missing pane_id"}, status=400)
+        if not note:
+            return web.json_response({"ok": False, "error": "Steering note cannot be empty"}, status=400)
+
+        key = self._resolve_hand_key(raw_pane, node)
+        if key is None or key not in self._active_hands:
+            return web.json_response({"ok": False, "error": f"Hand '{raw_pane}' not found"}, status=404)
+
+        hand = self._active_hands[key]
+        clean_note = note[:500]
+        now_ts = time.time()
+
+        routed_sessions: List[str] = []
+        for sess in self._find_sessions_for_hand(key, hand):
+            notes_list = getattr(sess, "pending_steering_notes", None)
+            if not isinstance(notes_list, list):
+                sess.pending_steering_notes = []
+                notes_list = sess.pending_steering_notes
+            if clean_note not in notes_list:
+                notes_list.append(clean_note)
+            routed_sessions.append(str(getattr(sess, "session_id", "") or "session"))
+
+        pty_delivered = False
+        custom_handler = self._hand_meta.get(key, {}).get("input_handler")
+        if deliver_pty:
+            if callable(custom_handler):
+                res = custom_handler(clean_note + "\n")
+                if asyncio.iscoroutine(res):
+                    await res
+                pty_delivered = True
+            else:
+                target_pane = str(hand.get("herdr_pane_id") or key)
+                pty_delivered = await self._deliver_herdr_pane_text(target_pane, clean_note + "\n")
+
+        entry = {
+            "note": clean_note,
+            "timestamp": now_ts,
+            "routed_sessions": routed_sessions,
+            "pty_delivered": pty_delivered,
+        }
+        notes = hand.setdefault("steering_notes", [])
+        notes.append(entry)
+        if len(notes) > 25:
+            del notes[:-25]
+
+        trace_line = f"\r\n\x1b[1;33m[STEERING NOTE]\x1b[0m {clean_note}\r\n"
+        self.update_hand_buffer(key, trace_line, auto_register=False)
+        self.append_organ_log("mouth", f"[STEER] Queued steering note for {key}: {clean_note}")
+        self.broadcast("hand_buffer", {"pane_id": key, "delta": trace_line})
+        self.broadcast("hand_steered", {
+            "pane_id": key,
+            "note": clean_note,
+            "steering_count": len(notes),
+            "routed_sessions": routed_sessions,
+            "pty_delivered": pty_delivered,
+            "timestamp": now_ts,
+        })
+        self._broadcast_hands()
+
+        return web.json_response({
+            "ok": True,
+            "pane_id": key,
+            "note": clean_note,
+            "steering_count": len(notes),
+            "routed_sessions": routed_sessions,
+            "pty_delivered": pty_delivered,
+        })
+
+    async def handle_input_hand(self, request: web.Request) -> web.Response:
+        """
+        Send direct PTY line/keystroke input to a Hand (`POST /api/hands/{pane_id}/input`),
+        resolving interactive `[y/N]` or prompt blockers detected by The Eyes.
+        """
+        import urllib.parse
+        raw_pane = urllib.parse.unquote(str(request.match_info.get("pane_id") or "")).strip()
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        raw_input = str(body.get("input") if body.get("input") is not None else (body.get("text") or ""))
+        append_newline = bool(body.get("append_newline", True))
+        node = body.get("node")
+
+        if not raw_pane:
+            return web.json_response({"ok": False, "error": "Missing pane_id"}, status=400)
+        if raw_input == "" and not append_newline:
+            return web.json_response({"ok": False, "error": "Input payload cannot be empty"}, status=400)
+
+        key = self._resolve_hand_key(raw_pane, node)
+        if key is None or key not in self._active_hands:
+            return web.json_response({"ok": False, "error": f"Hand '{raw_pane}' not found"}, status=404)
+
+        hand = self._active_hands[key]
+        wire_text = raw_input + ("\n" if append_newline and not raw_input.endswith("\n") else "")
+
+        delivered = False
+        custom_handler = self._hand_meta.get(key, {}).get("input_handler")
+        if callable(custom_handler):
+            res = custom_handler(wire_text)
+            if asyncio.iscoroutine(res):
+                await res
+            delivered = True
+        else:
+            target_pane = str(hand.get("herdr_pane_id") or key)
+            delivered = await self._deliver_herdr_pane_text(target_pane, wire_text)
+
+        display_input = raw_input.strip() or "<ENTER>"
+        trace_line = f"\r\n\x1b[1;36m[OPERATOR PTY INPUT]\x1b[0m {display_input}\r\n"
+        self.update_hand_buffer(key, trace_line, auto_register=False)
+        if str(hand.get("status") or "").upper() in ("BLOCKED", "BLOCKER", "WAITING"):
+            hand["status"] = "RUNNING"
+        obs = getattr(self, "_eyes_observer", None)
+        if obs is not None and getattr(obs, "_last_emitted_state", None) == "BLOCKER":
+            obs._last_emitted_state = "RUNNING"
+        self.append_organ_log("eyes", f"[INPUT] Operator sent PTY input to {key}: {display_input}")
+        self.broadcast("hand_buffer", {"pane_id": key, "delta": trace_line})
+        self.broadcast("hand_input", {
+            "pane_id": key,
+            "input": display_input,
+            "delivered": delivered,
+            "status": hand.get("status"),
+            "timestamp": time.time(),
+        })
+        self._broadcast_hands()
+        return web.json_response({
+            "ok": True,
+            "pane_id": key,
+            "input": display_input,
+            "delivered": delivered,
+            "status": hand.get("status"),
+        })
+
+    def _can_signal_hand_pid(self, key: str, hand: Dict[str, Any]) -> Optional[int]:
+        """Return safe local OS PID if eligible for SIGSTOP/SIGCONT, else None."""
+        import signal as _sig
+        if not hasattr(_sig, "SIGSTOP"):
+            return None
+        pid = hand.get("pid")
+        if not isinstance(pid, int) or pid <= 1 or pid == os.getpid():
+            return None
+        node = str(hand.get("node") or "localhost").strip().lower()
+        if node not in ("localhost", "127.0.0.1", "hermes", ""):
+            return None
+        if self._simulator is not None and self._simulator.is_running:
+            sim_panes = {p.get("pane_id") for p in getattr(self._simulator, "_active_panes", [])}
+            if key in sim_panes or hand.get("pane_id") in sim_panes:
+                return None
+        return pid
+
+    async def handle_pause_hand(self, request: web.Request) -> web.Response:
+        """Pause a running Hand (`POST /api/hands/{pane_id}/pause`) via SIGSTOP + status transition."""
+        import signal as _sig
+        import urllib.parse
+        raw_pane = urllib.parse.unquote(str(request.match_info.get("pane_id") or "")).strip()
+        key = self._resolve_hand_key(raw_pane)
+        if key is None or key not in self._active_hands:
+            return web.json_response({"ok": False, "error": f"Hand '{raw_pane}' not found"}, status=404)
+
+        hand = self._active_hands[key]
+        cur_status = str(hand.get("status") or "RUNNING").upper()
+        if cur_status in ("EXIT_0", "COMPLETED", "FAILED", "DONE", "SETTLED", "CANCELLED", "SUCCESS"):
+            return web.json_response({"ok": False, "error": f"Cannot pause settled hand ({cur_status})"}, status=409)
+
+        signaled = False
+        pid = self._can_signal_hand_pid(key, hand)
+        if pid is not None and bool(request.query.get("signal", "1") != "0"):
+            try:
+                pgid = os.getpgid(pid)
+                if pgid > 1 and pgid != os.getpgrp():
+                    os.killpg(pgid, _sig.SIGSTOP)
+                else:
+                    os.kill(pid, _sig.SIGSTOP)
+                signaled = True
+            except (ProcessLookupError, PermissionError, OSError) as exc:
+                logger.debug("SIGSTOP on hand %s (pid=%s) skipped: %s", key, pid, exc)
+
+        hand["status"] = "PAUSED"
+        hand["paused_at"] = time.time()
+        trace = "\r\n\x1b[1;35m[PAUSED]\x1b[0m Execution suspended by operator from Activity View.\r\n"
+        self.update_hand_buffer(key, trace, auto_register=False)
+        self.append_organ_log("eyes", f"[PAUSE] Hand {key} paused by operator (signaled={signaled})")
+        self.broadcast("hand_buffer", {"pane_id": key, "delta": trace})
+        self.broadcast("hand_paused", {"pane_id": key, "status": "PAUSED", "signaled": signaled, "paused_at": hand["paused_at"]})
+        self._broadcast_hands()
+        return web.json_response({"ok": True, "pane_id": key, "status": "PAUSED", "signaled": signaled})
+
+    async def handle_resume_hand(self, request: web.Request) -> web.Response:
+        """Resume a paused Hand (`POST /api/hands/{pane_id}/resume`) via SIGCONT + status transition."""
+        import signal as _sig
+        import urllib.parse
+        raw_pane = urllib.parse.unquote(str(request.match_info.get("pane_id") or "")).strip()
+        key = self._resolve_hand_key(raw_pane)
+        if key is None or key not in self._active_hands:
+            return web.json_response({"ok": False, "error": f"Hand '{raw_pane}' not found"}, status=404)
+
+        hand = self._active_hands[key]
+        signaled = False
+        pid = self._can_signal_hand_pid(key, hand)
+        if pid is not None and bool(request.query.get("signal", "1") != "0"):
+            try:
+                pgid = os.getpgid(pid)
+                if pgid > 1 and pgid != os.getpgrp():
+                    os.killpg(pgid, _sig.SIGCONT)
+                else:
+                    os.kill(pid, _sig.SIGCONT)
+                signaled = True
+            except (ProcessLookupError, PermissionError, OSError) as exc:
+                logger.debug("SIGCONT on hand %s (pid=%s) skipped: %s", key, pid, exc)
+
+        hand["status"] = "RUNNING"
+        hand["paused_at"] = None
+        hand["last_activity_at"] = time.time()
+        trace = "\r\n\x1b[1;32m[RESUMED]\x1b[0m Execution resumed by operator from Activity View.\r\n"
+        self.update_hand_buffer(key, trace, auto_register=False)
+        self.append_organ_log("eyes", f"[RESUME] Hand {key} resumed by operator (signaled={signaled})")
+        self.broadcast("hand_buffer", {"pane_id": key, "delta": trace})
+        self.broadcast("hand_resumed", {"pane_id": key, "status": "RUNNING", "signaled": signaled})
+        self._broadcast_hands()
+        return web.json_response({"ok": True, "pane_id": key, "status": "RUNNING", "signaled": signaled})
+
+    async def handle_clear_settled_hands(self, request: web.Request) -> web.Response:
+        """Clear settled/completed/failed Hand cards from the cockpit workbench."""
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        parent_key = body.get("parent_key")
+        cleared = list(self.clear_settled_hands(parent_key=parent_key))
+        return web.json_response({"ok": True, "cleared": cleared, "remaining": len(self._active_hands)})
+
+    async def handle_nose_sniff(self, request: web.Request) -> web.Response:
+        """Trigger an immediate NoseSentinel sniff cycle and return latest fleet health."""
+        try:
+            await self.trigger_sniff_cycle()
+        except Exception as exc:
+            logger.debug("Manual nose sniff trigger warning: %s", exc)
+        status = await asyncio.to_thread(get_system_status)
+        nose_payload = await self._build_nose_payload(status.get("nose", {}))
+        self.record_nose_health_check(
+            str(nose_payload.get("verdict_summary") or "Manual cockpit sniff completed"),
+            bool(nose_payload.get("smells_off", False)),
+        )
+        self.broadcast("nose_telemetry", nose_payload)
+        return web.json_response({"ok": True, "nose": nose_payload})
+
+    async def handle_approvals_list(self, request: web.Request) -> web.Response:
+        """List approval gate records (`GET /api/approvals?status=pending|all&principal_id=...`)."""
+        status_filter = (request.query.get("status") or "pending").strip().lower()
+        principal_id = (request.query.get("principal_id") or "").strip() or None
+        try:
+            limit = max(1, min(200, int(request.query.get("limit") or 50)))
+        except ValueError:
+            limit = 50
+        try:
+            gate = self._resolve_approval_gate()
+            items = await asyncio.to_thread(
+                gate.list_approvals,
+                status=status_filter,
+                principal_id=principal_id,
+                limit=limit,
+            )
+            pending_count = sum(1 for a in items if a.get("status") == "pending")
+            if status_filter != "pending":
+                all_pending = await asyncio.to_thread(gate.list_approvals, status="pending", limit=200)
+                pending_count = len(all_pending)
+            return web.json_response({
+                "ok": True,
+                "status_filter": status_filter,
+                "pending_count": pending_count,
+                "approvals": items,
+            })
+        except Exception as exc:
+            logger.warning("handle_approvals_list error: %s", exc)
+            return web.json_response({"ok": True, "status_filter": status_filter, "pending_count": 0, "approvals": []})
+
+    async def handle_approvals_create(self, request: web.Request) -> web.Response:
+        """Create a pending ApprovalGate request (`POST /api/approvals`)."""
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "Invalid JSON body"}, status=400)
+        summary = str(body.get("action_summary") or "").strip()
+        if not summary:
+            return web.json_response({"ok": False, "error": "action_summary is required"}, status=400)
+        principal_id = str(body.get("principal_id") or "default").strip() or "default"
+        channel = str(body.get("channel") or "webui").strip() or "webui"
+        thread_ts = str(body.get("thread_ts") or f"{time.time():.6f}").strip()
+        task_id = body.get("task_id")
+        payload = body.get("payload") if isinstance(body.get("payload"), dict) else {}
+        try:
+            ttl = float(body.get("ttl_seconds", 3600.0))
+        except (TypeError, ValueError):
+            ttl = 3600.0
+
+        gate = self._resolve_approval_gate()
+        aid = gate.request_approval(
+            task_id=task_id,
+            principal_id=principal_id,
+            channel=channel,
+            thread_ts=thread_ts,
+            action_summary=summary,
+            payload=payload,
+            ttl_seconds=ttl,
+        )
+        rec = gate.get_approval(aid)
+        return web.json_response({
+            "ok": True,
+            "approval_id": aid,
+            "approval": rec.to_dict() if rec else {"approval_id": aid},
+        })
+
+    async def handle_approvals_resolve(self, request: web.Request) -> web.Response:
+        """
+        Resolve a pending ApprovalGate request from the WebUI (`POST /api/approvals/{approval_id}/resolve`).
+        Enforces principal ownership when `principal_id` is explicitly supplied, and wakes parked Futures.
+        """
+        import urllib.parse
+        approval_id = urllib.parse.unquote(str(request.match_info.get("approval_id") or "")).strip()
+        if not approval_id:
+            return web.json_response({"ok": False, "error": "Missing approval_id"}, status=400)
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        decision = str(body.get("decision") or "").strip().lower()
+        if not decision:
+            return web.json_response({"ok": False, "error": "decision ('approved' or 'rejected') is required"}, status=400)
+
+        gate = self._resolve_approval_gate()
+        existing = gate.get_approval(approval_id)
+        if existing is None:
+            return web.json_response({"ok": False, "reason": "not_found", "error": "Approval not found"}, status=404)
+
+        supplied_principal = body.get("principal_id")
+        if supplied_principal is not None and str(supplied_principal).strip():
+            actor_principal = str(supplied_principal).strip()
+        else:
+            # Localhost single-operator cockpit convenience: act as the owner principal when unspecified
+            actor_principal = existing.principal_id or "default"
+
+        res = gate.resolve(
+            approval_id=approval_id,
+            decision=decision,
+            actor_principal_id=actor_principal,
+        )
+        rec = res.get("record")
+        serialized_rec = rec.to_dict() if hasattr(rec, "to_dict") else rec
+        status_code = 200
+        if not res.get("ok"):
+            reason = res.get("reason")
+            if reason == "principal_mismatch":
+                status_code = 403
+            elif reason == "invalid_decision":
+                status_code = 400
+            elif reason == "not_found":
+                status_code = 404
+            elif reason in ("already_resolved", "expired"):
+                status_code = 409
+
+        return web.json_response({
+            "ok": bool(res.get("ok")),
+            "approval_id": approval_id,
+            "status": res.get("status"),
+            "approved": bool(res.get("approved")),
+            "reason": res.get("reason"),
+            "approval": serialized_rec,
+        }, status=status_code)
+
+    async def handle_activity_feed(self, request: web.Request) -> web.Response:
+        """
+        Return unified Activity View snapshot (`GET /api/activity`):
+        active/settled Hands, pending & recent Approvals, SQLite TaskLedger history, and proof artifacts.
+        """
+        try:
+            limit = max(1, min(100, int(request.query.get("limit") or 30)))
+        except ValueError:
+            limit = 30
+        principal_id = (request.query.get("principal_id") or "").strip() or None
+
+        tasks: List[Dict[str, Any]] = []
+        approvals: List[Dict[str, Any]] = []
+        artifacts: List[Dict[str, Any]] = []
+        try:
+            ledger = self._resolve_task_ledger()
+            gate = self._resolve_approval_gate()
+            tasks = await asyncio.to_thread(ledger.list_tasks, principal_id=principal_id, limit=limit)
+            approvals = await asyncio.to_thread(gate.list_approvals, status="all", principal_id=principal_id, limit=limit)
+            if hasattr(ledger, "list_recent_artifacts"):
+                artifacts = await asyncio.to_thread(ledger.list_recent_artifacts, limit=min(limit, 30))
+        except Exception as exc:
+            logger.debug("Activity ledger query skipped: %s", exc)
+
+        hands = [self._serialize_hand_public(h) for h in list(self._active_hands.values())]
+        return web.json_response({
+            "ok": True,
+            "timestamp": time.time(),
+            "hands": hands,
+            "approvals": approvals,
+            "pending_approvals_count": sum(1 for a in approvals if a.get("status") == "pending"),
+            "tasks": tasks,
+            "artifacts": artifacts,
+            "browser": self._cdp_mirror.snapshot_status(),
+        })
+
+    # ------------------------------------------------------------------
+    # Browser 1 FPS CDP Mirror & Human 2FA Takeover API
+    # ------------------------------------------------------------------
+
+    def publish_browser_frame(
+        self,
+        target_id: str,
+        image_bytes: Union[bytes, str],
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        """Publish a browser screenshot frame to the 1 fps CDP mirror (SHA-256 hash-gated)."""
+        target, changed = self._cdp_mirror.publish_frame(target_id, image_bytes, **kwargs)
+        pane_id = kwargs.get("pane_id")
+        if pane_id:
+            key = self._resolve_hand_key(str(pane_id))
+            if key and key in self._active_hands:
+                self._active_hands[key]["browser_target_id"] = target.target_id
+        return {"target": target.to_meta_dict(), "changed": changed}
+
+    def clear_simulated_browser_targets(self) -> int:
+        """Remove simulated browser targets when HandSimulator stops."""
+        return self._cdp_mirror.clear_source_targets("simulator")
+
+    async def handle_browser_tabs(self, request: web.Request) -> web.Response:
+        """List discovered CDP tabs and pushed Hand browser viewports (`GET /api/browser/tabs`)."""
+        refresh = str(request.query.get("refresh") or "1").strip().lower() not in ("0", "false", "no")
+        if refresh and self._cdp_mirror.endpoints:
+            try:
+                await self._cdp_mirror.discover_cdp_tabs()
+            except Exception as exc:
+                logger.debug("CDP tab discovery warning: %s", exc)
+        self._cdp_mirror.ensure_polling()
+        snap = self._cdp_mirror.snapshot_status()
+        snap["ok"] = True
+        return web.json_response(snap)
+
+    async def handle_browser_frame(self, request: web.Request) -> web.Response:
+        """Return latest raw image or JSON metadata for a browser target (`GET /api/browser/frame/{target_id}`)."""
+        import urllib.parse
+        target_id = urllib.parse.unquote(str(request.match_info.get("target_id") or "")).strip()
+        if target_id == "current":
+            target_id = self._cdp_mirror.selected_target_id or ""
+        target = self._cdp_mirror.get_target(target_id)
+        if target is None:
+            return web.json_response({"ok": False, "error": f"Browser target '{target_id}' not found"}, status=404)
+
+        if not target.has_frame and target.source == "cdp":
+            try:
+                await self._cdp_mirror.capture_target_once(target_id)
+            except Exception as exc:
+                logger.debug("Initial CDP capture on %s failed: %s", target_id, exc)
+
+        if str(request.query.get("format") or "").lower() == "json":
+            return web.json_response({"ok": True, "frame": target.to_frame_event()})
+
+        if not target.has_frame:
+            return web.json_response({"ok": False, "error": "No frame captured yet"}, status=404)
+
+        return web.Response(
+            body=target.raw_bytes,
+            content_type=target.mime_type,
+            headers={
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+                "X-Golem-Frame-Rev": str(target.rev),
+                "X-Golem-Frame-Sha256": target.sha256,
+            },
+        )
+
+    async def handle_browser_select(self, request: web.Request) -> web.Response:
+        """Select active browser tab to mirror at 1 fps (`POST /api/browser/select`)."""
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        tid = str(body.get("target_id") or "").strip()
+        selected = self._cdp_mirror.select_target(tid)
+        if selected is None:
+            return web.json_response({"ok": False, "error": f"Target '{tid}' not found"}, status=404)
+        return web.json_response({"ok": True, "selected": selected})
+
+    async def handle_browser_endpoints_post(self, request: web.Request) -> web.Response:
+        """Register a Chrome DevTools Protocol HTTP endpoint (`POST /api/browser/endpoints`)."""
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        url = str(body.get("url") or "").strip()
+        try:
+            clean = self._cdp_mirror.add_endpoint(url)
+            tabs = await self._cdp_mirror.discover_cdp_tabs()
+            return web.json_response({"ok": True, "endpoint": clean, "endpoints": self._cdp_mirror.endpoints, "tabs": tabs})
+        except ValueError as ve:
+            return web.json_response({"ok": False, "error": str(ve)}, status=400)
+
+    async def handle_browser_endpoints_delete(self, request: web.Request) -> web.Response:
+        """Remove a Chrome DevTools Protocol HTTP endpoint (`DELETE /api/browser/endpoints`)."""
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        url = str(body.get("url") or request.query.get("url") or "").strip()
+        removed = self._cdp_mirror.remove_endpoint(url)
+        return web.json_response({"ok": True, "removed": removed, "endpoints": self._cdp_mirror.endpoints})
+
+    async def handle_browser_action(self, request: web.Request) -> web.Response:
+        """
+        Dispatch human-in-the-loop takeover interaction (`POST /api/browser/action`):
+        click, type, key, reload, navigate, or capture.
+        """
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "Invalid JSON body"}, status=400)
+        tid = str(body.get("target_id") or self._cdp_mirror.selected_target_id or "").strip()
+        try:
+            res = await self._cdp_mirror.dispatch_action(tid, body)
+            code = int(res.pop("status_code", 200))
+            if res.get("ok") and body.get("action") in ("click", "type", "key", "navigate", "reload"):
+                self.append_organ_log("eyes", f"[BROWSER TAKEOVER] Operator executed '{body.get('action')}' on {tid}")
+            return web.json_response(res, status=code)
+        except Exception as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=502)
+
+    async def handle_browser_publish(self, request: web.Request) -> web.Response:
+        """Allow local Hand scripts to publish a viewport frame (`POST /api/browser/publish`)."""
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "Invalid JSON body"}, status=400)
+        tid = str(body.get("target_id") or "").strip()
+        image_data = body.get("image") or body.get("data_url") or body.get("svg") or ""
+        if not tid or not image_data:
+            return web.json_response({"ok": False, "error": "target_id and image are required"}, status=400)
+        out = self.publish_browser_frame(
+            tid,
+            str(image_data),
+            mime_type=str(body.get("mime_type") or "image/png"),
+            title=body.get("title"),
+            url=body.get("url"),
+            pane_id=body.get("pane_id"),
+            source=str(body.get("source") or "pushed"),
+        )
+        return web.json_response({"ok": True, **out})
 
     async def handle_wiki_tree(self, request: web.Request) -> web.Response:
         """Return categorized tree of all documents in ~/.golem/wiki/."""
@@ -1297,7 +2014,18 @@ class WebUIServer:
                 except Exception:
                     hands_snapshot = []
         if hands_snapshot:
-            status["hands"] = [dict(h) for h in hands_snapshot]
+            status["hands"] = [self._serialize_hand_public(h) for h in hands_snapshot]
+        pending_approvals: List[Dict[str, Any]] = []
+        try:
+            gate = self._resolve_approval_gate()
+            pending_approvals = await asyncio.to_thread(gate.list_approvals, status="pending", limit=50)
+        except Exception:
+            pending_approvals = []
+        status["approvals"] = {
+            "pending": pending_approvals,
+            "pending_count": len(pending_approvals),
+        }
+        status["browser"] = self._cdp_mirror.snapshot_status()
         return web.json_response(status)
 
     async def handle_pipeline_run(self, request: web.Request) -> web.Response:
@@ -1391,7 +2119,7 @@ class WebUIServer:
         elif organ in ("hand", "hands", "runner"):
             hands_snapshot = list(self._active_hands.values()) if self._active_hands else []
             if hands_snapshot:
-                return web.json_response([dict(h) for h in hands_snapshot])
+                return web.json_response([self._serialize_hand_public(h) for h in hands_snapshot])
             return web.json_response(status.get("hands", []))
         else:
             return web.json_response(
@@ -1431,10 +2159,13 @@ class WebUIServer:
         try:
             await response.write(init_event.encode("utf-8"))
             if self._active_hands:
-                init_hands = format_sse_event("hands_status", list(self._active_hands.values()))
+                init_hands = format_sse_event("hands_status", [self._serialize_hand_public(h) for h in list(self._active_hands.values())])
                 await response.write(init_hands.encode("utf-8"))
             for snap in self._pane_mirror.snapshots():
                 await response.write(format_sse_event("pane_frame", snap).encode("utf-8"))
+            for ev_name, ev_payload in self._cdp_mirror.initial_sse_frames():
+                await response.write(format_sse_event(ev_name, ev_payload).encode("utf-8"))
+            self._cdp_mirror.ensure_polling()
         except Exception:
             self._subscribers.discard(queue)
             return response
@@ -1654,6 +2385,7 @@ class WebUIServer:
                 self.eyes_observer = None
 
             await self._pane_mirror.shutdown()
+            await self._cdp_mirror.shutdown()
 
             # Notify and flush active subscriber queues with shutdown sentinel
             for q in list(self._subscribers):

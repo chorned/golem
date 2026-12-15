@@ -290,7 +290,13 @@ def ensure_sensory_acp_gemini_dir(gemini_dir: Optional[Union[str, Path]] = None)
 
     perms = {
         "allow": ["mcp(*)"],
-        "deny": ["command(*)", "write_file(*)"],
+        "deny": [
+            "command(*)",
+            "write_file(*)",
+            "edit_file(*)",
+            "delete_file(*)",
+            "read_file(*)",
+        ],
     }
     settings_payload = {
         "allowNonWorkspaceAccess": False,

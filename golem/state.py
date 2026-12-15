@@ -360,6 +360,23 @@ class TaskLedger:
             ).fetchone()
             return dict(row) if row else None
 
+    def list_recent_artifacts(
+        self,
+        task_id: Optional[str] = None,
+        limit: int = 30,
+    ) -> List[Dict[str, Any]]:
+        """List recent recorded artifacts across threads, optionally filtered by task_id."""
+        query = "SELECT * FROM artifacts WHERE 1=1"
+        params: List[Any] = []
+        if task_id:
+            query += " AND task_id = ?"
+            params.append(task_id)
+        query += " ORDER BY created_at DESC LIMIT ?;"
+        params.append(max(1, int(limit)))
+        with self._get_connection() as conn:
+            rows = conn.execute(query, params).fetchall()
+            return [dict(r) for r in rows]
+
     def set_thread_pointer(
         self,
         channel: str,
@@ -605,16 +622,47 @@ class TaskLedger:
         limit: int = 50,
     ) -> List[Dict[str, Any]]:
         """List all pending approval records."""
-        query = "SELECT * FROM approvals WHERE status = 'pending'"
+        return self.list_approvals(status="pending", principal_id=principal_id, limit=limit)
+
+    def list_approvals(
+        self,
+        status: Optional[str] = None,
+        principal_id: Optional[str] = None,
+        limit: int = 50,
+    ) -> List[Dict[str, Any]]:
+        """
+        List approval records with optional status ('pending', 'approved', 'rejected', 'expired', or 'all'/None)
+        and principal_id filtering. Pending items include computed `remaining_seconds`.
+        """
+        norm_status = (status or "").strip().lower()
+        query = "SELECT * FROM approvals WHERE 1=1"
         params: List[Any] = []
+        if norm_status and norm_status != "all":
+            query += " AND status = ?"
+            params.append(norm_status)
         if principal_id:
             query += " AND principal_id = ?"
             params.append(principal_id)
-        query += " ORDER BY created_at ASC LIMIT ?;"
-        params.append(limit)
+        if norm_status == "pending":
+            query += " ORDER BY created_at ASC LIMIT ?;"
+        else:
+            query += " ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END, created_at DESC LIMIT ?;"
+        params.append(max(1, int(limit)))
+        now = time.time()
         with self._get_connection() as conn:
             rows = conn.execute(query, params).fetchall()
-            return [d for r in rows if (d := self._decode_approval_row(r)) is not None]
+            out: List[Dict[str, Any]] = []
+            for r in rows:
+                d = self._decode_approval_row(r)
+                if d is None:
+                    continue
+                exp = d.get("expires_at")
+                if d.get("status") == "pending" and exp is not None:
+                    d["remaining_seconds"] = max(0.0, round(float(exp) - now, 1))
+                else:
+                    d["remaining_seconds"] = None
+                out.append(d)
+            return out
 
     def update_approval_message_ref(self, approval_id: str, message_ref: str) -> bool:
         """Bind a Slack message_ts or BlueBubbles message GUID to an existing approval row."""

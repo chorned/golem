@@ -9,6 +9,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.2.0] - 2026-12-15
+
+Major architecture and control-plane release migrating Golem's sensory organs and backstage Hands onto opt-in Agent Client Protocol (`agy acp`) with cross-pool quota failover, and upgrading the Observability WebUI into an interactive Activity View cockpit with live approvals, Hand steering, and 1 fps Chrome CDP browser takeover.
+
+### Added
+- **Agent Client Protocol (`agy acp`) Runtime & Cross-Pool Quota Failover (`golem/acp_client.py`, `golem/drivers/acp.py`, `golem/llm_client.py`):**
+  - Shared asynchronous JSON-RPC 2.0 ACP client supporting persistent subprocess pools (`GOLEM_ACP_POOL_SIZE`), process-per-session isolation, and opt-in ACP routing across Hands (`GOLEM_ENGINE=acp` / `GOLEM_HANDS_DRIVER=acp`), Mouth, Eyes, and Nose (`LLM_BACKEND=acp`, `MOUTH_BACKEND=acp`, `EYES_BACKEND=acp`, `NOSE_BACKEND=acp`).
+  - Process-wide cross-pool quota-exhaustion registry with automatic reset-countdown parsing and ordered model failover across subscription pools.
+  - `AcpAgentDriver` streaming typed `AgentEvent` updates and wiring ACP `session/request_permission` directly into the SQLite `ApprovalGate`.
+- **Locked-Down Mouth ACP Workspace & Loopback MCP Server (`golem/mouth_acp.py`, `golem/mouth_mcp.py`, `golem/mcp_stdio_proxy.py`):**
+  - Dedicated Mouth liaison workspace (`~/.golem/mouth-workspace`) compiling `AGENTS.md`, `GEMINI.md`, and overflow `.agents/rules/wiki-tier1-*.md` chunks strictly under 22 KB per file (with relative symlink deduplication when small) to prevent rule truncation and duplicate token billing.
+  - Bearer-authenticated loopback HTTP MCP server (`127.0.0.1:0`, plus optional stdio proxy) exposing all 13 Mouth tools with single-shot `check_eyes`, read-only hop caps, active-Hand re-entrancy guards, and non-blocking `3.0s` yield with `ShoulderTapEventBus` completion wake-ups.
+- **Interactive Activity View WebUI Cockpit (`golem/webui/server.py`, `golem/webui/templates/dashboard.html`, `golem/webui/templates/wiki.html`):**
+  - Multi-zone cockpit preserving the handcrafted Stoneforge Tactile Textile / Felt Appliqué aesthetic, braided rainbow SVG yarn routing, zero external CDN dependencies, and custom top-right links (`webui_links.txt` + `/wiki`), plus a harmonized `/wiki` theme.
+  - **Dashboard Approvals Deck (`golem/state.py`, `golem/approvals.py`):** Auto-expanding `ApprovalGate` cards with live 1Hz TTL countdowns, payload inspection, `+ Stage Gate` drawer, one-click Approve/Reject waking parked `asyncio.Future` waiters (`GET/POST /api/approvals`, `POST /api/approvals/{id}/resolve`), and real-time `approval_requested` / `approval_resolved` SSE events.
+  - **Mid-Flight Hand Steering & Lifecycle Controls:** Inline `Steer` / `PTY` / `y` drawer and pause/resume controls wired to `POST /api/hands/{pane_id}/steer` (feeding `SessionHandle.pending_steering_notes`), `/input`, `/pause` & `/resume` (`SIGSTOP`/`SIGCONT`), `POST /api/hands/clear_settled`, and `POST /api/nose/sniff`.
+  - **1 FPS Chrome CDP Live Browser Mirror & Human 2FA Takeover (`golem/webui/cdp_mirror.py`, `golem/webui/simulator.py`):** Lightweight `aiohttp` CDP mirror polling `/json/list` and `Page.captureScreenshot` at 1 fps only while watched, SHA-256 pixel delta hash-gating, safe `http(s)` navigation guardrails, opt-in crosshair human takeover (`click`, `type`, `key`, `navigate`, `reload`), and a live `sim:fleet-browser` viewport in `HandSimulator`.
+  - **SQLite Activity & Proof Artifact Ledger:** Collapsible drawer (`GET /api/activity`) inspecting recent tasks, approval audit history, and verification proof artifacts.
+- **Test Coverage:** Added `tests/test_webui_activity_view.py`, `tests/mock_acp_server.py`, and ACP E2E suites covering Hands, Mouth MCP, mid-turn Slack continuity, and cutover/fallback behavior.
+
+### Changed
+- Aligned default Gemini 4 and ACP model IDs across `.env.example`, `SETUP.md`, and organ configurations, and extended fleet update timeouts for remote Herdr and AGY refreshes.
+- Reorganized the WebUI layout into a stitched Cockpit Vitals & View-Mode Ribbon, auto-expanding Governance Deck, Hands + Browser Workbench, 3-column Sensory Triad (`Eye`, `Nose`, `Mouth`), and SQLite Activity Ledger drawer.
+
+### Security
+- Hardened the Mouth ACP workspace and isolated sensory `--gemini-dir` with deny/exclude rules and fail-closed `session/request_permission` blocking built-in shell, file-write, and direct file-read/search tools so the liaison operates strictly through `golem-mouth` MCP tools.
+- Enforced principal ownership checks (`403 principal_mismatch`) on WebUI approval resolutions and strict `http(s)` scheme validation on browser takeover navigation.
+
+### Fixed
+- Fixed live `agy-*` / `hand_*` cards freezing on an idle runner shell prompt (`LIVE PANE r1`) by disabling `PaneMirror` for headless stream-driven Hands, auto-detaching idle mirrors when structured agent stream events arrive, and arbitrating `LIVE STREAM` vs `LIVE PANE` snapshots in the dashboard.
+- Repaired Windows `herdr server` socket refresh and process detachment (`Win32_Process.Create`) and hardened `/update` telemetry table formatting (`golem/herdr_fleet.py`, `scripts/safe_update.sh`).
+- Cleared Slack assistant status indicators cleanly on ACP background Hand cancellation or error, and removed invalid `--model` CLI flag propagation in ACP subprocess launches.
+
+---
+
 ## [1.1.0] - 2026-11-30
 
 Major milestone closing the daily-driver UX, trust, and reliability gap with closed always-on assistants—while keeping credentials, execution, and model choice 100% self-hosted and open source.
@@ -67,6 +102,7 @@ Initial open-source release of **Golem: Autonomous Fleet Chief of Staff**.
 - **WebUI Observability Dashboard & Token Economics:** Real-time SSE/WebSocket sensory telemetry dashboard, prompt cache preservation, and cost tracking.
 - **Open-Source Packaging & CI/CD:** Apache-2.0 licensing, `golem` CLI entrypoint, `SETUP.md` / `CONTRIBUTING.md`, GitHub Actions CI matrix (Python 3.11–3.13), secret scanning, and E2E test suites.
 
-[Unreleased]: https://github.com/chorned/golem/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/chorned/golem/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/chorned/golem/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/chorned/golem/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/chorned/golem/releases/tag/v1.0.0

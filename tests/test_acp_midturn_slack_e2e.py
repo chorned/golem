@@ -53,6 +53,7 @@ class RecordingSlackClient:
         self.updates: List[Dict[str, Any]] = []
         self.reactions_added: List[Dict[str, Any]] = []
         self.reactions_removed: List[Dict[str, Any]] = []
+        self.assistant_statuses: List[Dict[str, Any]] = []
         self._seq = 0
 
     async def chat_postMessage(self, *, channel: str, text: str, thread_ts: str | None = None, **kwargs: Any) -> Dict[str, Any]:
@@ -82,6 +83,7 @@ class RecordingSlackClient:
         return {"ok": True}
 
     async def assistant_threads_setStatus(self, *, channel_id: str, thread_ts: str, status: str, **kwargs: Any) -> Dict[str, Any]:
+        self.assistant_statuses.append({"channel": channel_id, "thread_ts": thread_ts, "status": status})
         return {"ok": True}
 
 
@@ -172,6 +174,11 @@ async def test_midturn_slack_checkin_same_session_and_bottom_briefing(
         assert initial_sid in final_post["text"]
         assert "verify checksum too" in final_post["text"] or "steering" in final_post["text"].lower()
         assert any(r["name"] == "white_check_mark" and r["ts"] == "900.10" for r in slack.reactions_added)
+        # Slack assistant status MUST be cleared after completion wakeup settles
+        await _wait_until(
+            lambda: bool(slack.assistant_statuses) and slack.assistant_statuses[-1]["status"] == "",
+            timeout=2.0,
+        )
     finally:
         await gateway.shutdown_mouth_mcp_server()
         await shutdown_shared_acp_client()
@@ -214,6 +221,11 @@ async def test_quiet_thread_updates_heads_up_bubble_in_place(
         assert slack.updates[-1]["ts"] == heads_up_ts
         assert "Verified completion briefing" in slack.updates[-1]["text"]
         assert len(slack.posts) == 1  # No extra bottom post when thread stayed quiet
+        # Regression check: in-place chat_update on quiet thread MUST explicitly clear Slack assistant status
+        await _wait_until(
+            lambda: bool(slack.assistant_statuses) and slack.assistant_statuses[-1]["status"] == "",
+            timeout=2.0,
+        )
     finally:
         await gateway.shutdown_mouth_mcp_server()
         await shutdown_shared_acp_client()
@@ -274,6 +286,8 @@ async def test_midturn_cancel_kills_acp_hand_and_suppresses_completion_briefing(
             os.kill(child_pid, 0)
         assert not any("Verified completion briefing" in p["text"] for p in slack.posts)
         assert not any("Completed:" in u["text"] for u in slack.updates)
+        # Slack assistant status MUST be cleared after mid-turn /cancel
+        assert slack.assistant_statuses and slack.assistant_statuses[-1]["status"] == ""
     finally:
         await gateway.shutdown_mouth_mcp_server()
         await shutdown_shared_acp_client()

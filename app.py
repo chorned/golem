@@ -1359,13 +1359,13 @@ async def handle_update_request(
             if fleet_cls:
                 if hasattr(fleet_cls, "refresh_fleet_herdr"):
                     try:
-                        herdr_results = await asyncio.wait_for(fleet_cls.refresh_fleet_herdr(), timeout=8.0)
+                        herdr_results = await asyncio.wait_for(fleet_cls.refresh_fleet_herdr(), timeout=12.0)
                     except Exception as he:
                         logger.warning(f"Herdr fleet refresh error: {he}")
                 fleet_obj = fleet_cls()
                 if hasattr(fleet_obj, "update_fleet_agy"):
                     try:
-                        agy_results = await asyncio.wait_for(fleet_obj.update_fleet_agy(timeout=6.0), timeout=10.0)
+                        agy_results = await asyncio.wait_for(fleet_obj.update_fleet_agy(timeout=45.0), timeout=50.0)
                     except Exception as ae:
                         logger.warning(f"AGY fleet update error: {ae}")
         except Exception as fleet_err:
