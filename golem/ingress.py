@@ -3586,7 +3586,7 @@ class IngressGateway:
                 if (
                     _is_mock_object(adapter)
                     or (getattr(adapter, "is_mock", False) is True)
-                    or adapter_name not in ("HeadlessAgentAdapter", "AntigravityDriver")
+                    or adapter_name not in ("HeadlessAgentAdapter", "AntigravityDriver", "AcpAgentDriver", "ClaudeCodeDriver", "OpenCodeDriver")
                     or _is_mock_object(getattr(adapter, "proc", None))
                 ):
                     is_mock = True

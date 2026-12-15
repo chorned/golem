@@ -30,6 +30,7 @@ if not os.access(os.path.expanduser("~"), os.W_OK):
     os.environ.setdefault("FIRSTMATE_SESSIONS_REGISTRY_PATH", os.path.join(_sandbox_test_root, "sessions_registry.json"))
     os.environ.setdefault("GOLEM_MOUTH_WORKSPACE_DIR", os.path.join(_sandbox_test_root, "mouth-workspace"))
     os.environ.setdefault("GOLEM_ACP_EPHEMERAL_WORKSPACE_DIR", os.path.join(_sandbox_test_root, "acp-ephemeral-workspace"))
+    os.environ.setdefault("GOLEM_ACP_SENSORY_GEMINI_DIR", os.path.join(_sandbox_test_root, "acp-sensory-gemini"))
 
 
 _ACP_AND_BACKEND_ENV_KEYS = (
@@ -48,6 +49,7 @@ _ACP_AND_BACKEND_ENV_KEYS = (
     "GOLEM_ACP_CMD",
     "GOLEM_ACP_MCP_TRANSPORT",
     "GOLEM_ACP_YIELD_TIMEOUT",
+    "GOLEM_ACP_SENSORY_GEMINI_DIR",
     "MOCK_ACP_QUOTA_MODELS",
     "MOCK_ACP_FATAL_ERROR",
     "MOCK_ACP_REQUIRE_PERMISSION",
@@ -92,12 +94,14 @@ def _hermetic_golem_dirs(tmp_path, monkeypatch):
     """Isolate Mouth/ACP workspaces, session registry, outbox, and ledger DB from $HOME in tests."""
     mouth_ws = tmp_path / "mouth-workspace"
     ephem_ws = tmp_path / "acp-ephemeral-workspace"
+    sensory_gdir = tmp_path / "acp-sensory-gemini"
     reg_path = tmp_path / "sessions_registry.json"
     outbox_dir = tmp_path / "outbox"
     state_db = tmp_path / "state" / "tasks.db"
 
     monkeypatch.setenv("GOLEM_MOUTH_WORKSPACE_DIR", str(mouth_ws))
     monkeypatch.setenv("GOLEM_ACP_EPHEMERAL_WORKSPACE_DIR", str(ephem_ws))
+    monkeypatch.setenv("GOLEM_ACP_SENSORY_GEMINI_DIR", str(sensory_gdir))
     monkeypatch.setenv("FIRSTMATE_SESSIONS_REGISTRY_PATH", str(reg_path))
     monkeypatch.setenv("GOLEM_OUTBOX_DIR", str(outbox_dir))
     monkeypatch.setenv("GOLEM_STATE_DB", str(state_db))

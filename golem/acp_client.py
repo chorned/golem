@@ -210,7 +210,7 @@ def resolve_acp_command(
     if env_cmd:
         return shlex.split(env_cmd)
 
-    env_bin = (explicit_bin or os.environ.get("GOLEM_ACP_BIN") or os.environ.get("GOLEM_AGY_BIN") or "").strip()
+    env_bin = (explicit_bin or os.environ.get("GOLEM_ACP_BIN") or os.environ.get("GOLEM_AGY_BIN") or os.environ.get("AGY_BIN") or "").strip()
     if env_bin:
         if os.path.basename(env_bin).endswith(".py") or "mock_acp_server" in env_bin:
             return [sys.executable, env_bin]
@@ -231,6 +231,82 @@ def resolve_acp_command(
     raise FileNotFoundError(
         "Antigravity CLI ('agy') not found for ACP mode (install 'agy' or set GOLEM_ACP_CMD / GOLEM_ACP_BIN)."
     )
+
+
+def get_sensory_acp_gemini_dir() -> Path:
+    """Resolve isolated `--gemini-dir` directory for sensory (Mouth, Eyes, Nose, helpers) ACP sessions."""
+    raw = (os.environ.get("GOLEM_ACP_SENSORY_GEMINI_DIR") or "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    return Path.home() / ".golem" / "acp-sensory-gemini"
+
+
+def _ensure_auth_symlink(src: Path, dst: Path) -> None:
+    if not src.exists():
+        return
+    if dst.is_symlink():
+        try:
+            if dst.resolve() == src.resolve():
+                return
+        except Exception:
+            pass
+        dst.unlink()
+    elif dst.exists():
+        return
+    os.symlink(str(src), str(dst))
+
+
+def ensure_sensory_acp_gemini_dir(gemini_dir: Optional[Union[str, Path]] = None) -> Path:
+    """
+    Create or refresh an isolated `--gemini-dir` for sensory `agy acp` sessions.
+    Symlinks OAuth credentials from `~/.gemini/antigravity-cli/` while locking down
+    `settings.json` (`toolPermission: "ask"`, `allowNonWorkspaceAccess: False`,
+    `permissions.deny: ["command(*)", "write_file(*)"]`) so global CLI allow rules
+    cannot permit shell or file-write tools inside Mouth/Eyes/Nose sessions.
+    """
+    gdir = Path(gemini_dir or get_sensory_acp_gemini_dir()).expanduser()
+    app_dir = gdir / "antigravity-cli"
+    cfg_dir = gdir / "config"
+    app_dir.mkdir(parents=True, exist_ok=True)
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+
+    src_app_dir = Path.home() / ".gemini" / "antigravity-cli"
+    for auth_name in ("antigravity-oauth-token", "installation_id"):
+        _ensure_auth_symlink(src_app_dir / auth_name, app_dir / auth_name)
+
+    mouth_ws_raw = (os.environ.get("GOLEM_MOUTH_WORKSPACE_DIR") or "").strip() or str(Path.home() / ".golem" / "mouth-workspace")
+    ephem_ws_raw = (os.environ.get("GOLEM_ACP_EPHEMERAL_WORKSPACE_DIR") or "").strip() or str(Path.home() / ".golem" / "acp-ephemeral-workspace")
+    trusted: List[str] = []
+    for raw_ws in (mouth_ws_raw, ephem_ws_raw):
+        exp = os.path.abspath(os.path.expanduser(raw_ws))
+        real = os.path.realpath(exp)
+        for cand in (exp, real):
+            if cand not in trusted:
+                trusted.append(cand)
+
+    perms = {
+        "allow": ["mcp(*)"],
+        "deny": ["command(*)", "write_file(*)"],
+    }
+    settings_payload = {
+        "allowNonWorkspaceAccess": False,
+        "toolPermission": "ask",
+        "trustedWorkspaces": trusted,
+        "permissions": perms,
+    }
+    settings_json = json.dumps(settings_payload, indent=2) + "\n"
+    config_json = json.dumps({"permissions": perms}, indent=2) + "\n"
+
+    for target_path, content in (
+        (app_dir / "settings.json", settings_json),
+        (cfg_dir / "config.json", config_json),
+    ):
+        if not target_path.is_file() or target_path.read_text(encoding="utf-8") != content:
+            tmp = target_path.with_name(f".{target_path.name}.tmp.{os.getpid()}")
+            tmp.write_text(content, encoding="utf-8")
+            os.replace(tmp, target_path)
+
+    return gdir
 
 
 def _resume_or_clear_reader(reader: Any) -> None:
@@ -337,6 +413,9 @@ class AcpProcessConnection:
     async def _spawn_and_initialize(self, init_timeout: float = 30.0) -> None:
         self._closing = False
         proc_env = dict(os.environ)
+        if self.engine in ("acp", "antigravity", "agy") and os.environ.get("GOLEM_ACP_KEEP_GEMINI_API_KEY") != "1":
+            proc_env.pop("GEMINI_API_KEY", None)
+            proc_env.pop("GOOGLE_API_KEY", None)
         if self.strip_linear_key:
             proc_env.pop("LINEAR_API_KEY", None)
         if self.env:
@@ -770,6 +849,27 @@ class AcpClient:
         self._pool_lock: asyncio.Lock = asyncio.Lock()
         self._warm_task: Optional[asyncio.Task[Any]] = None
 
+    @staticmethod
+    def _prepare_acp_cmd(cmd: List[str], *, dedicated: bool) -> List[str]:
+        """Inject process-per-session, stripped defaults, and locked-down --gemini-dir for sensory agy acp pools."""
+        prepared = list(cmd)
+        if not dedicated and prepared and os.path.basename(prepared[0]) == "agy":
+            if "--process-per-session" not in prepared:
+                prepared.append("--process-per-session")
+            if "--include-default-customizations=false" not in prepared:
+                prepared.append("--include-default-customizations=false")
+            try:
+                sensory_gdir = ensure_sensory_acp_gemini_dir()
+                if (
+                    (sensory_gdir / "antigravity-cli" / "antigravity-oauth-token").exists()
+                    and "--gemini-dir" not in prepared
+                    and "--gemini_dir" not in prepared
+                ):
+                    prepared.extend(["--gemini-dir", str(sensory_gdir)])
+            except Exception as exc:
+                logger.warning("Failed preparing isolated sensory --gemini-dir: %s", exc)
+        return prepared
+
     def warm_up_background(self, cwd: Optional[str] = None) -> Optional[asyncio.Task[Any]]:
         """Pre-warm one shared ACP subprocess asynchronously so daemon boot stays fast."""
         if self._warm_task and not self._warm_task.done():
@@ -781,7 +881,7 @@ class AcpClient:
 
         async def _warm() -> None:
             try:
-                cmd = resolve_acp_command("acp")
+                cmd = self._prepare_acp_cmd(resolve_acp_command("acp"), dedicated=False)
                 await self._acquire_pool_connection(cmd=cmd, cwd=cwd or os.getcwd())
             except Exception as exc:
                 logger.warning("Background ACP warm-up skipped/failed: %s", exc)
@@ -865,7 +965,7 @@ class AcpClient:
         env_override: Optional[Dict[str, str]] = None,
         strip_linear_key: bool = False,
     ) -> str:
-        cmd = list(cmd_override or resolve_acp_command(engine))
+        cmd = self._prepare_acp_cmd(list(cmd_override or resolve_acp_command(engine)), dedicated=dedicated)
         conn = await self._acquire_pool_connection(
             cmd=cmd,
             cwd=cwd,
@@ -935,7 +1035,7 @@ class AcpClient:
                     self._session_meta[session_id]["model"] = model
             return session_id
 
-        cmd = list(cmd_override or resolve_acp_command(engine))
+        cmd = self._prepare_acp_cmd(list(cmd_override or resolve_acp_command(engine)), dedicated=dedicated)
         conn = await self._acquire_pool_connection(
             cmd=cmd,
             cwd=cwd,
@@ -1151,6 +1251,8 @@ __all__ = [
     "AcpQuotaError",
     "PermissionHandler",
     "resolve_acp_command",
+    "get_sensory_acp_gemini_dir",
+    "ensure_sensory_acp_gemini_dir",
     "AcpProcessConnection",
     "AcpClient",
     "get_shared_acp_client",
