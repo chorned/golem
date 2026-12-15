@@ -11,6 +11,7 @@ import os
 import re
 import json
 import time
+import base64
 import shutil
 import asyncio
 import logging
@@ -37,6 +38,58 @@ class _hybrid_method:
         async def wrapper(*args, **kwargs):
             return await self.func(target, *args, **kwargs)
         return wrapper
+
+
+def _build_windows_herdr_refresh_command() -> str:
+    """Build an EncodedCommand PowerShell probe that checks/starts herdr server on Windows.
+
+    Using -EncodedCommand (UTF-16LE base64) prevents outer-shell variable expansion when
+    Windows OpenSSH runs with PowerShell as DefaultShell and works identically under cmd.exe.
+    Uses Win32_Process.Create (with Start-Process fallback) so `herdr server` detaches from
+    the OpenSSH Job Object and persists after the SSH session exits.
+    """
+    ps_script = (
+        "$ProgressPreference = 'SilentlyContinue'; "
+        "$cmdObj = Get-Command herdr -ErrorAction SilentlyContinue; "
+        "if (-not $cmdObj) { Write-Output NOT_INSTALLED; exit 0 }; "
+        "$herdrExe = $cmdObj.Source; "
+        "$dir = Join-Path $env:APPDATA 'herdr'; "
+        "$sock = Join-Path $dir 'herdr.sock'; "
+        "$running = $false; "
+        "try { "
+        "$st = (& $herdrExe status --json 2>$null | ConvertFrom-Json); "
+        "if ($st -and $st.server) { "
+        "if ($st.server.socket) { $sock = $st.server.socket }; "
+        "$running = [bool]$st.server.running "
+        "} "
+        "} catch {}; "
+        "if (-not $running -or -not (Test-Path $sock)) { "
+        "New-Item -ItemType Directory -Force -Path $dir | Out-Null; "
+        "$spawned = $false; "
+        "try { "
+        "$res = Invoke-CimMethod -ClassName Win32_Process -MethodName Create "
+        "-Arguments @{ CommandLine = ('\"' + $herdrExe + '\" server') } -ErrorAction Stop; "
+        "if ($res -and $res.ReturnValue -eq 0) { $spawned = $true } "
+        "} catch {}; "
+        "if (-not $spawned) { "
+        "Start-Process -FilePath $herdrExe -ArgumentList 'server' -WindowStyle Hidden "
+        "}; "
+        "for ($i = 0; $i -lt 20; $i++) { "
+        "Start-Sleep -Milliseconds 250; "
+        "try { "
+        "$st = (& $herdrExe status --json 2>$null | ConvertFrom-Json); "
+        "if ($st -and $st.server -and $st.server.running) { "
+        "if ($st.server.socket) { $sock = $st.server.socket }; "
+        "$running = $true; break "
+        "} "
+        "} catch {} "
+        "} "
+        "}; "
+        "if ($running -and (Get-Process herdr -ErrorAction SilentlyContinue) -and (Test-Path $sock)) "
+        "{ Write-Output OK } else { Write-Output FAIL }"
+    )
+    encoded = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
+    return f"powershell -NoProfile -NonInteractive -EncodedCommand {encoded}"
 
 
 async def refresh_node_herdr(node_name: str, host: str, user: str = "opc") -> Dict[str, Any]:
@@ -71,7 +124,7 @@ async def refresh_node_herdr(node_name: str, host: str, user: str = "opc") -> Di
     is_windows = node_name in ("desktop-pc", "compute-grid") or host in ("100.80.59.45", "desktop-pc")
     ssh_target = node_name
     if is_windows:
-        cmd = 'powershell -NoProfile -Command "if (Get-Process herdr -ErrorAction SilentlyContinue) { Write-Output OK } else { if (Get-Command herdr -ErrorAction SilentlyContinue) { Start-Process herdr -ArgumentList \'server\',\'--socket\',\'$HOME/.config/herdr/herdr.sock\' -NoNewWindow; Write-Output OK } else { Write-Output NOT_INSTALLED } }"'
+        cmd = _build_windows_herdr_refresh_command()
     else:
         cmd = (
             "which herdr >/dev/null 2>&1 || { echo 'NOT_INSTALLED'; exit 0; }; "
@@ -80,14 +133,21 @@ async def refresh_node_herdr(node_name: str, host: str, user: str = "opc") -> Di
             "sleep 0.5; [ -S ~/.config/herdr/herdr.sock ] && echo 'OK' || echo 'FAIL'"
         )
 
+    proc = None
     try:
         proc = await asyncio.create_subprocess_exec(
             "ssh", "-n", "-o", "ConnectTimeout=3", "-o", "BatchMode=yes", ssh_target, cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE
         )
-        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=4.0)
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=8.0)
         res = stdout.decode().strip()
+        if proc.returncode == 255 and not res:
+            return {
+                "node": node_name,
+                "status": "[Asleep / Offline]",
+                "host": host
+            }
         status = "ACTIVE" if "OK" in res else ("N/A" if "NOT_INSTALLED" in res else "FAILED")
         return {
             "node": node_name,
@@ -95,6 +155,12 @@ async def refresh_node_herdr(node_name: str, host: str, user: str = "opc") -> Di
             "host": host
         }
     except asyncio.TimeoutError:
+        if proc is not None and getattr(proc, "returncode", None) is None:
+            try:
+                proc.kill()
+                await proc.wait()
+            except Exception:
+                pass
         return {
             "node": node_name,
             "status": "[Asleep / Offline]",
@@ -146,15 +212,15 @@ def format_fleet_update_report(
         "oci-machine": "Cloud Ops",
     }
 
-    table_lines = ["*Fleet Component Telemetry Matrix:*", "```"]
-    table_lines.append(f"{'Node':<16} {'Role':<17} {'AGY Binary':<17} {'Herdr Socket':<14}")
-    table_lines.append("-" * 67)
-
     def _normalize_node(n: Any) -> str:
         s = str(n or "").strip()
         if s in ("localhost (hermes)", "localhost", "local"):
             return "hermes"
         return s
+
+    def _cap_cell(val: Any, max_len: int = 36) -> str:
+        s = str(val)
+        return s if len(s) <= max_len else (s[: max_len - 3] + "...")
 
     herdr_map = {}
     if isinstance(herdr_results, list):
@@ -172,21 +238,33 @@ def format_fleet_update_report(
 
     nodes_order = ["hermes", "personal-laptop", "desktop-pc", "oci-machine"]
     seen_nodes = set()
+    rows: List[Tuple[str, str, str, str]] = []
     for node in nodes_order:
         seen_nodes.add(node)
         role = node_roles.get(node, "Worker")
-        agy_status = str(agy_map.get(node, "OK"))[:16]
-        h_status = str(herdr_map.get(node, "N/A"))[:13]
-        table_lines.append(f"{node:<16} {role:<17} {agy_status:<17} {h_status:<14}")
+        agy_status = _cap_cell(agy_map.get(node, "OK"))
+        h_status = _cap_cell(herdr_map.get(node, "N/A"))
+        rows.append((node, role, agy_status, h_status))
 
     all_nodes = set(list(herdr_map.keys()) + list(agy_map.keys()))
-    for node in all_nodes - seen_nodes:
+    for node in sorted(all_nodes - seen_nodes):
         if not node:
             continue
         role = node_roles.get(node, "Worker")
-        agy_status = str(agy_map.get(node, "OK"))[:16]
-        h_status = str(herdr_map.get(node, "N/A"))[:13]
-        table_lines.append(f"{node:<16} {role:<17} {agy_status:<17} {h_status:<14}")
+        agy_status = _cap_cell(agy_map.get(node, "OK"))
+        h_status = _cap_cell(herdr_map.get(node, "N/A"))
+        rows.append((node, role, agy_status, h_status))
+
+    node_w = max(16, max((len(r[0]) for r in rows), default=4) + 1)
+    role_w = max(17, max((len(r[1]) for r in rows), default=4) + 1)
+    agy_w = max(20, max((len(r[2]) for r in rows), default=10) + 1)
+    herdr_w = max(18, max((len(r[3]) for r in rows), default=12))
+
+    table_lines = ["*Fleet Component Telemetry Matrix:*", "```"]
+    table_lines.append(f"{'Node':<{node_w}} {'Role':<{role_w}} {'AGY Binary':<{agy_w}} {'Herdr Socket':<{herdr_w}}")
+    table_lines.append("-" * (node_w + role_w + agy_w + herdr_w + 3))
+    for node, role, agy_status, h_status in rows:
+        table_lines.append(f"{node:<{node_w}} {role:<{role_w}} {agy_status:<{agy_w}} {h_status:<{herdr_w}}")
 
     table_lines.append("```")
 
@@ -1140,12 +1218,13 @@ class HerdrFleet:
                 "online": False
             }
 
-    async def update_node_agy(self, node: str, timeout: float = 6.0) -> Dict[str, Any]:
+    async def update_node_agy(self, node: str, timeout: float = 45.0) -> Dict[str, Any]:
         """Check and apply agy CLI binary updates for a fleet node."""
         if node in ("hermes", "localhost", "local"):
             agy_bin = shutil.which("agy") or os.path.expanduser("~/.local/bin/agy")
             if not os.path.exists(agy_bin):
                 return {"node": "localhost (hermes)", "status": "Binary not found", "version": "unknown", "updated": False}
+            proc = None
             try:
                 proc = await asyncio.create_subprocess_exec(
                     agy_bin, "update",
@@ -1161,6 +1240,14 @@ class HerdrFleet:
                 elif "update successful" in out.lower() or "updated" in out.lower():
                     return {"node": "localhost (hermes)", "status": f"v{ver} (updated)", "version": ver, "updated": True}
                 return {"node": "localhost (hermes)", "status": f"v{ver}", "version": ver, "updated": False}
+            except asyncio.TimeoutError:
+                if proc is not None and getattr(proc, "returncode", None) is None:
+                    try:
+                        proc.kill()
+                        await proc.wait()
+                    except Exception:
+                        pass
+                return {"node": "localhost (hermes)", "status": "[Update Timed Out]", "version": "unknown", "updated": False}
             except Exception as e:
                 return {"node": "localhost (hermes)", "status": f"[Error: {e}]", "version": "unknown", "updated": False}
 
@@ -1178,6 +1265,7 @@ class HerdrFleet:
             ssh_target,
             cmd
         ]
+        proc = None
         try:
             proc = await asyncio.create_subprocess_exec(
                 *ssh_args,
@@ -1194,10 +1282,18 @@ class HerdrFleet:
                 elif "update successful" in out.lower() or "updated" in out.lower():
                     return {"node": node, "status": f"v{ver} (updated)", "version": ver, "updated": True}
                 return {"node": node, "status": f"v{ver}", "version": ver, "updated": False}
+            elif proc.returncode == 255:
+                return {"node": node, "status": "[Asleep / Offline]", "version": "unknown", "updated": False}
             else:
                 return {"node": node, "status": f"[Failed: exit {proc.returncode}]", "version": "unknown", "updated": False}
         except asyncio.TimeoutError:
-            return {"node": node, "status": "[Asleep / Offline]", "version": "unknown", "updated": False}
+            if proc is not None and getattr(proc, "returncode", None) is None:
+                try:
+                    proc.kill()
+                    await proc.wait()
+                except Exception:
+                    pass
+            return {"node": node, "status": "[Update Timed Out]", "version": "unknown", "updated": False}
         except Exception as e:
             return {"node": node, "status": f"[Unreachable: {e}]", "version": "unknown", "updated": False}
 
@@ -1222,7 +1318,7 @@ class HerdrFleet:
                 results.append({"node": nodes[i][0], "status": "UNKNOWN"})
         return results
 
-    async def _update_fleet_agy_impl(self, nodes: Optional[List[str]] = None, timeout: float = 6.0) -> List[Dict[str, Any]]:
+    async def _update_fleet_agy_impl(self, nodes: Optional[List[str]] = None, timeout: float = 45.0) -> List[Dict[str, Any]]:
         """Internal implementation of update_fleet_agy."""
         target_nodes = nodes or ["hermes", "personal-laptop", "oci-machine", "desktop-pc"]
         results = await asyncio.gather(
@@ -1240,7 +1336,7 @@ class HerdrFleet:
         return out
 
     @_hybrid_method
-    async def update_fleet_agy(target, nodes: Optional[List[str]] = None, timeout: float = 6.0) -> List[Dict[str, Any]]:
+    async def update_fleet_agy(target, nodes: Optional[List[str]] = None, timeout: float = 45.0) -> List[Dict[str, Any]]:
         """Concurrently check and update agy CLI binaries across all fleet nodes."""
         inst = target if isinstance(target, HerdrFleet) else target()
         return await inst._update_fleet_agy_impl(nodes=nodes, timeout=timeout)

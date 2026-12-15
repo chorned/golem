@@ -269,4 +269,108 @@ class TestHerdrFleet(unittest.IsolatedAsyncioTestCase):
             self.assertIn("localhost (hermes)", nodes)
             self.assertIn("desktop-pc", nodes)
 
+    async def test_update_node_agy_distinguishes_offline_exit_255_vs_command_timeout(self):
+        """Regression test: SSH exit 255 -> [Asleep / Offline]; slow agy update timeout -> [Update Timed Out]."""
+        mock_proc_255 = MagicMock()
+        mock_proc_255.returncode = 255
+        mock_proc_255.communicate = AsyncMock(return_value=(b"", b"ssh: connect to host personal-laptop: Operation timed out"))
+
+        with patch("asyncio.create_subprocess_exec", return_value=mock_proc_255):
+            res_offline = await self.fleet.update_node_agy("personal-laptop")
+            self.assertEqual(res_offline["status"], "[Asleep / Offline]")
+            self.assertFalse(res_offline["updated"])
+
+        mock_proc_slow = MagicMock()
+        mock_proc_slow.returncode = None
+        mock_proc_slow.kill = MagicMock()
+        mock_proc_slow.wait = AsyncMock(return_value=-9)
+
+        async def _hang():
+            await asyncio.sleep(5.0)
+            return b"", b""
+
+        mock_proc_slow.communicate = _hang
+
+        with patch("asyncio.create_subprocess_exec", return_value=mock_proc_slow):
+            res_timeout = await self.fleet.update_node_agy("desktop-pc", timeout=0.05)
+            self.assertEqual(res_timeout["status"], "[Update Timed Out]")
+            self.assertNotEqual(res_timeout["status"], "[Asleep / Offline]")
+            mock_proc_slow.kill.assert_called_once()
+
+    async def test_refresh_node_herdr_windows_verifies_socket_and_offline_exit_255(self):
+        """Regression test: Windows uses -EncodedCommand (no outer-shell $ expansion), %APPDATA%\\herdr\\herdr.sock, no --socket, and detached spawn; exit 255 -> Offline."""
+        import base64
+        from golem.herdr_fleet import refresh_node_herdr
+
+        captured_cmds = []
+        outputs = [b"OK\n", b"NOT_INSTALLED\n", b"FAIL\n"]
+
+        async def _fake_exec(*args, **kwargs):
+            captured_cmds.append(args)
+            proc = MagicMock()
+            proc.returncode = 0
+            out = outputs.pop(0)
+            proc.communicate = AsyncMock(return_value=(out, b""))
+            return proc
+
+        with patch("asyncio.create_subprocess_exec", side_effect=_fake_exec):
+            res_ok = await refresh_node_herdr("desktop-pc", "100.80.59.45")
+            self.assertEqual(res_ok["status"], "ACTIVE")
+
+            res_na = await refresh_node_herdr("desktop-pc", "100.80.59.45")
+            self.assertEqual(res_na["status"], "N/A")
+
+            res_fail = await refresh_node_herdr("desktop-pc", "100.80.59.45")
+            self.assertEqual(res_fail["status"], "FAILED")
+
+            ssh_cmd = captured_cmds[0][-1]
+            self.assertTrue(ssh_cmd.startswith("powershell -NoProfile -NonInteractive -EncodedCommand "))
+            # Ensure no raw PowerShell variables or quotes leak to the outer SSH shell
+            self.assertNotIn("$", ssh_cmd)
+            self.assertNotIn('"', ssh_cmd)
+            self.assertNotIn("'", ssh_cmd)
+
+            encoded_payload = ssh_cmd.split("-EncodedCommand ", 1)[1].strip()
+            decoded_script = base64.b64decode(encoded_payload).decode("utf-16-le")
+            self.assertIn("Join-Path $env:APPDATA 'herdr'", decoded_script)
+            self.assertIn("Join-Path $dir 'herdr.sock'", decoded_script)
+            self.assertNotIn(".config/herdr", decoded_script)
+            self.assertNotIn("--socket", decoded_script)
+            self.assertIn("Win32_Process", decoded_script)
+            self.assertIn("status --json", decoded_script)
+            self.assertIn("Test-Path $sock", decoded_script)
+
+        mock_proc_255 = MagicMock()
+        mock_proc_255.returncode = 255
+        mock_proc_255.communicate = AsyncMock(return_value=(b"", b"Connection timed out"))
+        with patch("asyncio.create_subprocess_exec", return_value=mock_proc_255):
+            res_off = await refresh_node_herdr("personal-laptop", "100.96.38.5")
+            self.assertEqual(res_off["status"], "[Asleep / Offline]")
+
+    def test_format_fleet_update_report_preserves_full_status_labels(self):
+        """Regression test: Telemetry matrix does not truncate status values like v1.5.30 (updated) or [Update Timed Out]."""
+        from golem.herdr_fleet import format_fleet_update_report
+
+        report = format_fleet_update_report(
+            herdr_results=[
+                {"node": "hermes", "status": "ACTIVE"},
+                {"node": "personal-laptop", "status": "[Asleep / Offline]"},
+                {"node": "desktop-pc", "status": "FAILED"},
+                {"node": "oci-machine", "status": "ACTIVE"},
+            ],
+            agy_results=[
+                {"node": "hermes", "status": "v1.5.30 (updated)"},
+                {"node": "personal-laptop", "status": "[Asleep / Offline]"},
+                {"node": "desktop-pc", "status": "[Update Timed Out]"},
+                {"node": "oci-machine", "status": "v1.5.25 (updated)"},
+            ],
+            git_rev="1165843",
+        )
+        self.assertIn("v1.5.30 (updated)", report)
+        self.assertIn("[Asleep / Offline]", report)
+        self.assertIn("[Update Timed Out]", report)
+        self.assertIn("v1.5.25 (updated)", report)
+        self.assertNotIn("v1.5.30 (updated ", report)
+        self.assertNotIn("[Asleep / Offlin ", report)
+
 
