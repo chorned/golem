@@ -19,7 +19,7 @@ Golem is built for **Slack** and **Antigravity (`agy`)** out of the box, but its
 ### Requirements:
 - **LLM API Key:** Google Gemini, Anthropic Claude, OpenAI, or local open-weights models (**Mistral**, **DeepSeek**, **Qwen**) via Ollama or vLLM.
 - **Chat Interface:** Slack Bot Token, or Discord, WhatsApp, iMessage (via BlueBubbles), or any other chat platform.
-- **Agent Harness:** Antigravity (`agy`) out of the box, with built-in support for alternative harnesses like Claude Code, Codex, or OpenCode.
+- **Agent Harness:** Antigravity (`agy`) out of the box over **Agent Client Protocol (ACP)**, with built-in ACP drivers for **OpenCode**, **Hermes**, and **Claude Code**.
 
 ---
 
@@ -27,7 +27,7 @@ Golem is built for **Slack** and **Antigravity (`agy`)** out of the box, but its
 
 Persistent digital assistants are emerging rapidly—from **Meta Muse** and **OpenAI Dot** to **xAI Grokbot**. But commercial walled gardens and proprietary corporate assistants trap your personal data, terminal workflows, and codebases inside locked silos. You cannot audit their prompts, you cannot inspect their executions, you cannot connect them to your private infrastructure, and you are beholden to their subscription whims and terms of service.
 
-**Golem is the sovereign, open-source alternative.** Built on open foundations—the **Herdr** distributed terminal manager, **BlueBubbles** iMessage bridge, and Git-backed memory engines—Golem runs on your own machines, lives inside your daily chat tools, and coordinates an elastic fleet of worker subagents across your workstations, homelab servers, GPU machines, and cloud instances.
+**Golem is the sovereign, open-source alternative.** Built on open foundations—**Agent Client Protocol (ACP)** structured JSON-RPC worker drivers, **native Git worktrees**, **SSH/Tailscale** fleet orchestration, the **BlueBubbles** iMessage bridge, and Git-backed memory engines—Golem runs on your own machines, lives inside your daily chat tools, and coordinates an elastic fleet of worker subagents across your workstations, homelab servers, GPU machines, and cloud instances.
 
 ### Why Open Source Wins:
 
@@ -53,8 +53,8 @@ Golem replaces fragile, monolithic agent loops with an intuitive four-organ sens
 - 👄 **Front-of-House Mouth (Liaison):**
   **The Mouth is what talks to you.** Operating in Pane 1 (`{session_id}-liaison`), it is your dedicated conversational partner in Slack or your preferred chat app. It handles natural dialogue, answers questions, reviews diffs, dispatches background tasks via `dispatch_task`, and delivers concise executive briefings. Because the Mouth is completely decoupled from heavy terminal execution, you can chat with Golem or ask questions mid-stream while long-running jobs execute backstage—without ever blocking the conversational thread.
 
-- ✋ **Backstage Hands (Execution Grid):**
-  **The Hands do the work.** Operating headlessly in Pane 2 (`runner`) and dedicated subagent sandboxes, the Hands run builds, execute tests, refactor codebases, and manage services. Powered by **Herdr's distributed terminal mesh**, the Hands have genuine cross-machine capability: Golem seamlessly coordinates work across your local workstation, homelab servers, GPU compute boxes, and cloud VPS instances over an encrypted network mesh (such as Tailscale or WireGuard). Powered by the default lightning-fast AGY CLI (`worker="agy"`, `GOLEM_DEFAULT_HAND_WORKER=agy`), with pluggable support for alternatives like Claude Code, Codex, or OpenCode. Commands running longer than 3.0 seconds yield non-blocking `ExecutionHandle(status="running")` tokens so you are never left waiting on a frozen terminal pipe.
+- ✋ **Backstage Hands (ACP Execution Grid):**
+  **The Hands do the work.** Operating headlessly as structured **Agent Client Protocol (ACP)** workers (`agy acp`, `opencode acp`, `hermes acp`, `claude`) in isolated **native Git worktrees**, the Hands run builds, execute tests, refactor codebases, and manage services. Coordinated across machines via pure **SSH/Tailscale** (`FleetManager`), Golem orchestrates work across your local workstation, homelab servers, GPU compute boxes, and cloud VPS instances over an encrypted mesh. Commands running longer than 3.0 seconds yield non-blocking background handles so your conversational thread is never blocked.
 
 - 👁️ **The Eyes (Task Observer):**
   **The Eyes look at ongoing work.** A non-blocking background observer inspecting active terminal buffers every 15–30 seconds. Using SHA-256 buffer delta hashing, it consumes zero LLM tokens when commands are running quietly without changes. It interrupts only when human attention is truly required (such as an interactive prompt or confirmation) or when a task finishes.
@@ -86,13 +86,13 @@ Golem replaces fragile, monolithic agent loops with an intuitive four-organ sens
 │   ┌──────────────────────────────────────────────────┐   ┌──────────────┴───────────────┐   │
 │   │           BACKSTAGE HANDS (Pane 2..N)            │   │        SENSORY PLANE         │   │
 │   │                                                  │   │                              │   │
-│   │  • RunnerExecutor in isolated Herdr PTY panes    │   │  • THE EYES (Task Observer)  │   │
-│   │  • Cross-machine fleet execution over mesh       │   │    Inspects active buffer    │   │
-│   │  • Default Engine: Local AGY CLI (worker="agy")  │◄──┤    every 15–30s; hashes      │   │
-│   │  • Pluggable Harness Support:                    │   │    deltas to avoid redundant │   │
-│   │    - AGY, Claude Code, Codex, or OpenCode        │   │    calls; flags blockers     │   │
-│   │    - Dynamic subagents for custom tasks & ops    │   │    and completions.          │   │
-│   │  • 3.0s Yield Timeout: ExecutionHandle(running)  │   │                              │   │
+│   │  • ACP drivers (`agy`, `opencode`, `hermes`, `claude`)│   │  • THE EYES (Task Observer)  │   │
+│   │  • Native Git worktree branch isolation              │   │    Inspects active buffer    │   │
+│   │  • Cross-machine SSH / Tailscale FleetManager        │◄──┤    every 15–30s; hashes      │   │
+│   │  • Pluggable Harness Support:                        │   │    deltas to avoid redundant │   │
+│   │    - AGY, OpenCode, Hermes, Claude Code              │   │    calls; flags blockers     │   │
+│   │    - Dynamic subagents for custom tasks & ops        │   │    and completions.          │   │
+│   │  • Non-blocking async dispatch keeps liaison live    │   │                              │   │
 │   │    ensures liaison loop is never starved         │   │  • THE NOSE (Sentinel)       │   │
 │   │  • Stream Normalization: Automatic filtering     │   │    Periodic health check     │   │
 │   │    of ANSI escapes and terminal chrome           │   │    auditing logs, services,  │   │
@@ -172,8 +172,8 @@ Institutional knowledge is codified into a structured, version-controlled Git wi
 As your Digital Chief of Staff, Golem holds **infinite hiring powers**—the ability to dynamically provision, allocate, and orchestrate specialized worker subagents across your machine mesh without human overhead:
 
 - **The General Contractor:** You speak only to Golem. Golem assesses the job, designs the execution plan, and "hires" the exact specialist subagents needed.
-- **Cross-Machine Fleet Dispatch:** Powered by Herdr, Golem dispatches worker tasks across all connected machines in your network mesh (local workstations, remote servers, GPU compute boxes, and cloud instances).
-- **Pluggable Harness Support:** Built with Antigravity (`agy`) out of the box for fast builds and tests, with modular support for alternative agent harnesses such as Claude Code, Codex, or OpenCode.
+- **Cross-Machine Fleet Dispatch:** Powered by `FleetManager` over SSH/Tailscale, Golem dispatches worker tasks and probes health across all connected machines in your mesh (local workstations, remote servers, GPU compute boxes, and cloud instances).
+- **Pluggable ACP Harness Support:** Built with Antigravity (`agy`) out of the box for fast builds and tests, with native ACP drivers for **OpenCode**, **Hermes**, and **Claude Code**.
 - **On-Demand Specialist Workers:** Dynamically spawned workers for database migrations, Docker management, refactoring in isolated Git worktrees, or recurring maintenance.
 - **Executive Synthesis:** Crewmates work in isolated background terminal panes, stream progress to the Sensory Plane, and report results to Golem. Golem synthesizes raw output into clear, actionable executive briefings.
 
@@ -214,12 +214,12 @@ Golem includes a real-time dashboard built on `aiohttp.web` running on port `876
 
 Most AI terminal assistants take a naive approach: they run commands in a standard shell, try to scrape characters off the screen, and dump raw output back into the model prompt. This often causes chats to freeze during long commands, clutters conversations with messy terminal color codes, and wastes thousands of tokens re-reading static screens.
 
-Golem uses **Herdr** to run terminal processes cleanly in the background with clear advantages:
+Golem uses **Agent Client Protocol (ACP)** over stdio JSON-RPC paired with **native Git worktrees** and **SSH/Tailscale** to run background work cleanly without PTY scraping:
 
-- **No Frozen Chats:** If a command takes longer than 3 seconds or prompts for user input (`[y/N]` confirmations, login links), Golem yields a background task handle so your conversation continues without interruption.
-- **Clean, Intelligible Output:** Terminal color codes, progress spinners, and screen formatting artifacts are automatically stripped and cleaned up before reaching the LLM or chat interface.
-- **Zero Wasted Tokens:** Golem's Eyes monitor background work by hashing terminal changes. When commands run quietly, zero LLM tokens are consumed.
-- **Cross-Machine Fleet Mesh:** Run commands and manage services across your local laptop, homelab servers, GPU boxes, and cloud instances over a private encrypted network mesh (such as Tailscale or WireGuard) without fragile SSH scripts.
+- **No Frozen Chats:** Long-running ACP turns stream structured `AgentEvent` deltas asynchronously to the WebUI and Sensory Plane while your conversational thread stays immediately responsive.
+- **Clean, Structured Output:** Tool calls, thoughts, diffs, and approval prompts arrive as typed JSON-RPC events rather than scraped terminal escape sequences.
+- **Zero Wasted Tokens:** Golem's Eyes monitor background work by hashing buffer changes. When commands run quietly, zero LLM tokens are consumed.
+- **Cross-Machine Fleet Mesh:** Probe and manage services across your local laptop, homelab servers, GPU boxes, and cloud instances directly over SSH/Tailscale with zero external multiplexer daemons.
 
 ---
 
@@ -231,8 +231,8 @@ Golem uses **Herdr** to run terminal processes cleanly in the background with cl
 
 ### Prerequisites
 - **Python:** Python 3.11, 3.12, or 3.13 (Python 3.11+ required).
-- **Herdr:** Daemon installed and running (`herdr daemon status`).
-- **Network Mesh:** Encrypted network connection between fleet machines (e.g. Tailscale or WireGuard).
+- **ACP Worker CLI:** At least one supported CLI installed (e.g. `agy`, `opencode`, `hermes`, or `claude`).
+- **Network Mesh (optional for multi-node):** Encrypted SSH/Tailscale or WireGuard connection between fleet machines.
 
 ### 1. Installation
 Clone the repository and install Golem in editable mode:
@@ -364,7 +364,7 @@ python3 -m unittest discover tests
 
 Golem stands on the shoulders of notable open-source projects:
 
-- **[Herdr](https://github.com/kunchenguid/firstmate)** — Distributed pseudo-terminal (PTY) multiplexer and mesh coordinator that powers Golem's resilient, cross-machine execution hands.
+- **[Agent Client Protocol (ACP)](https://agentclientprotocol.com/)** — Open JSON-RPC protocol for structured, streaming communication between Golem and coding/ops agents (`agy`, `opencode`, `hermes`).
 - **[First Mate](https://github.com/kunchenguid/firstmate)** — The original personal assistant framework created by Kun Chen ([`kunchenguid/firstmate`](https://github.com/kunchenguid/firstmate)), from which Golem evolved.
 - **[BlueBubbles](https://bluebubbles.app/)** — Open-source iMessage ecosystem bridge providing Apple tapback reactions, typing indicators, and message routing.
 

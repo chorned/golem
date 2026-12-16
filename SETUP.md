@@ -1,6 +1,6 @@
 # Conversational Setup & Agent Onboarding Guide
 
-> **"Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh."**
+> **"Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale."**
 
 This guide is designed for an operator collaborating with an AI coding assistant (such as **Antigravity / AGY**, **Claude Code**, or **Codex**) to configure and deploy Golem from scratch.
 
@@ -18,14 +18,11 @@ Before starting the setup interview, the assistant must verify two core system p
    ```
    *Requirement*: Python version must be 3.11, 3.12, or 3.13.
 
-2. **Herdr Daemon Mesh**:
+2. **ACP Worker CLI & Git**:
    ```bash
-   herdr daemon status
+   which agy opencode hermes git
    ```
-   *Requirement*: Herdr daemon must be active and responding. Herdr manages PTY persistence, dual-pane workspaces (Pane 1 Mouth, Pane 2 Hands), and cross-machine mesh connectivity. If Herdr is not installed or running, start it:
-   ```bash
-   herdr daemon start
-   ```
+   *Requirement*: `git` (for isolated worktrees and `~/.golem/wiki/`) plus at least one supported ACP worker CLI (`agy`, `opencode`, `hermes`, or `claude`). No external PTY multiplexer daemon is required.
 
 3. **Virtual Environment Setup**:
    ```bash
@@ -47,14 +44,14 @@ The assistant should conduct the following conversational interview with the ope
   - Record response as `USER_NAME` (e.g., `Carl`, `Alice`).
   - Auto-detect operator home directory from environment: `USER_HOME=$HOME` (e.g., `/Users/hermes`).
 
-### 2. Fleet Machines (Minimum 1 Machine in Herdr)
-Golem requires at least one primary anchor machine running Herdr.
+### 2. Fleet Machines (Minimum 1 Local Anchor)
+Golem requires at least one primary anchor machine (`localhost`). Additional fleet nodes are reached directly over SSH / Tailscale via `FleetManager`.
 - **Ask the Operator:**
   > *"What's the name of your primary machine?"*
-  *(The assistant can suggest names by running `herdr machine list` or reading `hostname`)*
+  *(The assistant can suggest names by running `hostname` or checking `tailscale status`)*
   - Record response as `MACHINE_0` (e.g., `localhost` or machine name).
 - **Ask for Additional Fleet Nodes:**
-  > *"Do you have a second machine in your Herdr mesh? If so, what's its name? (Or say 'none' if you only have one machine)"*
+  > *"Do you have a second machine on your SSH/Tailscale network? If so, what's its name? (Or say 'none' if you only have one machine)"*
   - If the user provides a machine, record as `MACHINE_1`, and ask for `MACHINE_2`, `MACHINE_3`, etc., until the user responds with `'none'` or indicates they are done.
   - *Note*: Emphasize to the operator that only `MACHINE_0` is required.
 

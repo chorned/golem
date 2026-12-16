@@ -4,7 +4,7 @@ golem/transport/file_transfer.py
 Outbound Slack file directive handling, target path resolution (local candidates,
 slack_transfers/, and remote fleet SCP), and files_upload_v2 execution.
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 
 from __future__ import annotations
@@ -409,8 +409,8 @@ async def resolve_file_path(
         mesh = fleet_mesh
         if mesh is None:
             try:
-                from golem.mesh import FleetMesh
-                mesh = FleetMesh()
+                from golem.fleet import FleetManager
+                mesh = FleetManager()
             except Exception:
                 mesh = None
 

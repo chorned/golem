@@ -7,7 +7,7 @@ Implements BaseAgentDriver over golem/acp_client.py, emits strongly typed AgentE
 instances, hooks session/request_permission directly into SQLite ApprovalGate, and shares
 process-wide cross-pool quota failover state with Mouth, Eyes, and Nose.
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 
 from __future__ import annotations

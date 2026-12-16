@@ -3,7 +3,7 @@
 golem/agent/protocol.py
 Strongly typed event hierarchy and NDJSON wire protocol for Headless Agent IPC.
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 
 from __future__ import annotations

@@ -49,7 +49,7 @@ class TestBufferTaskLogIsolation(unittest.TestCase):
             f.write("Unrelated task output\n")
 
         real_scandir = os.scandir
-        with patch("golem.buffer.os.path.isdir", side_effect=lambda d: d in ("/tmp/herdr_tasks", self.temp_dir)):
+        with patch("golem.buffer.os.path.isdir", side_effect=lambda d: d in ("/tmp/golem_tasks", self.temp_dir)):
             with patch("golem.buffer.os.scandir", side_effect=lambda d: real_scandir(self.temp_dir)):
                 # 1. Specific pane with no match returns None
                 res = RunnerBufferObserver.get_active_task_log(pane="agy-126489")
@@ -69,7 +69,7 @@ class TestBufferTaskLogIsolation(unittest.TestCase):
             f.write("Matched task output\n")
 
         real_scandir = os.scandir
-        with patch("golem.buffer.os.path.isdir", side_effect=lambda d: d in ("/tmp/herdr_tasks", self.temp_dir)):
+        with patch("golem.buffer.os.path.isdir", side_effect=lambda d: d in ("/tmp/golem_tasks", self.temp_dir)):
             with patch("golem.buffer.os.scandir", side_effect=lambda d: real_scandir(self.temp_dir)):
                 res = RunnerBufferObserver.get_active_task_log(pane="agy-126489")
                 self.assertEqual(res, matched_log)

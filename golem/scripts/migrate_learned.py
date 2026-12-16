@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 
 golem/scripts/migrate_learned.py
 CLI & utility script to migrate legacy operational rules, skills, and ledger entries

@@ -2,7 +2,7 @@
 """
 golem.memory - Contract-Level Memory Gating & Ambient Peripheral Vision.
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 
 from golem.memory.peripheral import (

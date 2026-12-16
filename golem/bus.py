@@ -7,7 +7,7 @@ Connects sensory observers (The Eyes, The Nose) to The Mouth liaison via typed
 ShoulderTapAlert events ("blocker", "completion", "health_anomaly").
 Provides non-blocking async publish, type-filtered subscriptions, and session-scoped queues.
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 
 from __future__ import annotations

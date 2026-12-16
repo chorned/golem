@@ -1,7 +1,7 @@
 # Contributing to Golem
 
 > **Lineage Invariant:**  
-> *Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.*
+> *Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.*
 
 Thank you for your interest in contributing to **Golem: The Autonomous Fleet Chief of Staff**!  
 We welcome bug reports, feature proposals, documentation improvements, and pull requests.

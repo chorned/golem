@@ -83,7 +83,7 @@ class TestHandSimulatorUnit(unittest.IsolatedAsyncioTestCase):
             def __init__(self):
                 self.active_hands = {}
 
-            def register_active_hand(self, pane_id, node, command, pid, worker, mirror, herdr_pane_id):
+            def register_active_hand(self, pane_id, node, command, pid, worker, **kwargs):
                 self.active_hands[pane_id] = {
                     "pane_id": pane_id,
                     "node": node,

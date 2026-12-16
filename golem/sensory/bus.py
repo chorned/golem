@@ -1,7 +1,7 @@
 """
 Compatibility facade redirecting to golem.bus.
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 import sys
 import golem.bus

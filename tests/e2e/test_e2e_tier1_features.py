@@ -28,7 +28,7 @@ PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__
 if PROJECT_DIR not in sys.path:
     sys.path.insert(0, PROJECT_DIR)
 
-LINEAGE_INVARIANT = "Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh."
+LINEAGE_INVARIANT = "Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale."
 
 # Detect golem availability
 try:
@@ -63,22 +63,20 @@ class TestTier1R1NamespaceAndLineage(unittest.TestCase):
             self.assertIsNotNone(mod, f"Submodule {mod_name} must be importable")
 
     def test_f02_dual_layer_compatibility_shim_identity(self):
-        """F02: golem shim imports resolve to golem modules with exact object identity."""
+        """F02: Flattened golem.* facades resolve to canonical golem.<pkg>.* modules with exact object identity."""
         if not GOLEM_AVAILABLE:
-            self.skipTest("Milestone M1 pending: dual-layer compatibility shim not yet active")
+            self.skipTest("Milestone M1 pending: golem package not available")
 
-        import golem
-        import golem
+        import golem.ingress as flat_ingress
+        import golem.gateway.ingress as sub_ingress
+        import golem.bus as flat_bus
+        import golem.sensory.bus as sub_bus
+        import golem.normalizer as flat_norm
+        import golem.transport.normalizer as sub_norm
 
-        # Test object identity across modules if shim is active
-        if hasattr(golem, "gateway") and hasattr(golem, "gateway"):
-            import golem.gateway
-            import golem.gateway
-            self.assertIs(
-                golem.gateway,
-                golem.gateway,
-                "golem.gateway must be identical object to golem.gateway"
-            )
+        self.assertIs(flat_ingress, sub_ingress, "golem.ingress must be identical to golem.gateway.ingress")
+        self.assertIs(flat_bus, sub_bus, "golem.bus must be identical to golem.sensory.bus")
+        self.assertIs(flat_norm, sub_norm, "golem.normalizer must be identical to golem.transport.normalizer")
 
     def test_f03_lineage_invariant_codification(self):
         """F03: Lineage invariant is codified in package docstrings and AGENTS.md."""
@@ -100,19 +98,12 @@ class TestTier1R1NamespaceAndLineage(unittest.TestCase):
             self.assertIn("First Mate", doc, "golem package docstring must cite First Mate lineage")
 
     def test_f04_launchd_dual_key_configuration(self):
-        """F04: Launchd plist files exist and support dual-key service resolution."""
+        """F04: Launchd plist file exists and configures com.user.golem service."""
         golem_plist = os.path.join(PROJECT_DIR, "com.user.golem.plist")
-        golem_plist = os.path.join(PROJECT_DIR, "com.user.golem.plist")
-
-        # Legacy golem plist must exist
         self.assertTrue(
             os.path.exists(golem_plist),
-            "com.user.golem.plist must exist for backward compatibility"
+            "com.user.golem.plist must exist"
         )
-
-        # When M1 completes, com.user.golem.plist should also be provisioned
-        if not os.path.exists(golem_plist):
-            self.skipTest("Milestone M1 pending: com.user.golem.plist not yet provisioned")
 
         with open(golem_plist, "r", encoding="utf-8") as f:
             golem_content = f.read()
@@ -183,17 +174,7 @@ class TestTier1R2PluggableHarness(unittest.TestCase):
 
     def test_f08_pluggable_worker_signatures_support_subagent_fallback(self):
         """F08: Worker delegator functions accept worker parameter with legacy subagent fallback."""
-        delegation_mod = None
-        for mod_name in ["golem.execution.delegation", "golem.execution.delegation"]:
-            try:
-                delegation_mod = importlib.import_module(mod_name)
-                break
-            except ImportError:
-                pass
-
-        if delegation_mod is None:
-            self.skipTest("Milestone M2 pending: delegation module not yet implemented")
-
+        delegation_mod = importlib.import_module("golem.execution.delegation")
         delegator_cls = getattr(delegation_mod, "WorkerDelegator", None)
         self.assertIsNotNone(delegator_cls, "WorkerDelegator class must exist in delegation module")
 
@@ -206,39 +187,18 @@ class TestTier1R2PluggableHarness(unittest.TestCase):
         self.assertTrue(has_worker or has_subagent, "handoff must accept worker or subagent parameter")
 
     def test_f09_on_demand_routing_to_opencode(self):
-        """F09: Explicit worker='opencode' routes to isolated git worktree sandbox."""
-        delegation_mod = None
-        for mod_name in ["golem.execution.delegation", "golem.execution.delegation"]:
-            try:
-                delegation_mod = importlib.import_module(mod_name)
-                break
-            except ImportError:
-                pass
+        """F09: Explicit worker='opencode' resolves to OpenCodeDriver in DRIVER_REGISTRY."""
+        from golem.drivers import DRIVER_REGISTRY, OpenCodeDriver
 
-        if delegation_mod is None:
-            self.skipTest("Milestone M2 pending: delegation module not yet implemented")
-
-        delegator = delegation_mod.WorkerDelegator()
-        # Verify delegator recognizes opencode as a valid routing target
-        valid_workers = getattr(delegator, "SUPPORTED_WORKERS", ["agy", "opencode", "hermes"])
-        self.assertIn("opencode", valid_workers, "opencode must be a recognized worker target")
+        self.assertIn("opencode", DRIVER_REGISTRY, "opencode must be registered in DRIVER_REGISTRY")
+        self.assertIs(DRIVER_REGISTRY["opencode"], OpenCodeDriver)
 
     def test_f10_on_demand_routing_to_hermes(self):
-        """F10: Explicit worker='hermes' routes to homelab / Docker operational workspace."""
-        delegation_mod = None
-        for mod_name in ["golem.execution.delegation", "golem.execution.delegation"]:
-            try:
-                delegation_mod = importlib.import_module(mod_name)
-                break
-            except ImportError:
-                pass
+        """F10: Explicit worker='hermes' resolves to HermesDriver in DRIVER_REGISTRY."""
+        from golem.drivers import DRIVER_REGISTRY, HermesDriver
 
-        if delegation_mod is None:
-            self.skipTest("Milestone M2 pending: delegation module not yet implemented")
-
-        delegator = delegation_mod.WorkerDelegator()
-        valid_workers = getattr(delegator, "SUPPORTED_WORKERS", ["agy", "opencode", "hermes"])
-        self.assertIn("hermes", valid_workers, "hermes must be a recognized worker target")
+        self.assertIn("hermes", DRIVER_REGISTRY, "hermes must be registered in DRIVER_REGISTRY")
+        self.assertIs(DRIVER_REGISTRY["hermes"], HermesDriver)
 
 
 # ===========================================================================
@@ -255,7 +215,7 @@ class TestTier1R3ObservabilityWebUI(unittest.TestCase):
     """
 
     def _get_webui_module(self):
-        for mod_name in ["golem.webui.server", "golem.webui", "golem.webui.server"]:
+        for mod_name in ["golem.webui.server", "golem.webui"]:
             try:
                 return importlib.import_module(mod_name)
             except ImportError:
@@ -265,8 +225,7 @@ class TestTier1R3ObservabilityWebUI(unittest.TestCase):
     def test_f11_webui_server_startup_signature(self):
         """F11: WebUI module exposes server launcher supporting port configuration."""
         webui_mod = self._get_webui_module()
-        if webui_mod is None:
-            self.skipTest("Milestone M3 pending: webui server module not yet created")
+        self.assertIsNotNone(webui_mod, "golem.webui.server must be importable")
 
         has_launcher = (
             hasattr(webui_mod, "start_webui_server")
@@ -278,46 +237,38 @@ class TestTier1R3ObservabilityWebUI(unittest.TestCase):
     def test_f12_sse_events_endpoint_specification(self):
         """F12: SSE events endpoint outputs text/event-stream content type and formatted chunks."""
         webui_mod = self._get_webui_module()
-        if webui_mod is None:
-            self.skipTest("Milestone M3 pending: webui server module not yet created")
+        self.assertIsNotNone(webui_mod, "golem.webui.server must be importable")
 
-        # Test event formatting helper if present
         format_sse = getattr(webui_mod, "format_sse_event", None)
-        if format_sse:
-            chunk = format_sse("log", {"agent": "eye", "message": "ingress frame"})
-            self.assertIn("event: log", chunk)
-            self.assertIn("data:", chunk)
-            self.assertTrue(chunk.endswith("\n\n"), "SSE chunk must terminate with double newline")
+        self.assertIsNotNone(format_sse, "format_sse_event must be exported by golem.webui.server")
+        chunk = format_sse("log", {"agent": "eye", "message": "ingress frame"})
+        self.assertIn("event: log", chunk)
+        self.assertIn("data:", chunk)
+        self.assertTrue(chunk.endswith("\n\n"), "SSE chunk must terminate with double newline")
 
     def test_f13_api_status_payload_schema(self):
         """F13: REST /api/status payload provides keys for eyes, nose, mouth, and hands."""
         webui_mod = self._get_webui_module()
-        if webui_mod is None:
-            self.skipTest("Milestone M3 pending: webui server module not yet created")
+        self.assertIsNotNone(webui_mod, "golem.webui.server must be importable")
 
         get_status = getattr(webui_mod, "get_system_status", None)
-        if get_status:
-            status = get_status()
-            self.assertIsInstance(status, dict)
-            for expected_key in ["eyes", "nose", "mouth", "hands"]:
-                self.assertIn(expected_key, status, f"Status payload must include '{expected_key}'")
+        self.assertIsNotNone(get_status, "get_system_status must be exported by golem.webui.server")
+        status = get_status()
+        self.assertIsInstance(status, dict)
+        for expected_key in ["eyes", "nose", "mouth", "hands"]:
+            self.assertIn(expected_key, status, f"Status payload must include '{expected_key}'")
 
     def test_f14_dark_mode_command_center_assets(self):
-        """F14: WebUI templates or assets include 4-pane dark-mode command center layout."""
-        templates_dir = os.path.join(PROJECT_DIR, "golem", "webui", "templates")
-        static_dir = os.path.join(PROJECT_DIR, "golem", "webui", "static")
-
-        if not os.path.exists(templates_dir) and not os.path.exists(static_dir):
-            # Check if embedded in server.py
-            webui_mod = self._get_webui_module()
-            if webui_mod is None:
-                self.skipTest("Milestone M3 pending: webui templates or assets not yet created")
-            html_source = getattr(webui_mod, "INDEX_HTML", "") or getattr(webui_mod, "DASHBOARD_HTML", "")
-            if not html_source:
-                self.skipTest("Milestone M3 pending: HTML dashboard not yet authored")
-            self.assertIn("dark", html_source.lower(), "Dashboard must support dark mode styling")
-        else:
-            self.assertTrue(True)
+        """F14: WebUI templates include dark-mode command center dashboard layout."""
+        dashboard_html = os.path.join(PROJECT_DIR, "golem", "webui", "templates", "dashboard.html")
+        self.assertTrue(os.path.isfile(dashboard_html), f"Missing WebUI dashboard template: {dashboard_html}")
+        with open(dashboard_html, "r", encoding="utf-8") as f:
+            html_source = f.read()
+        self.assertIn("<!DOCTYPE html>", html_source)
+        self.assertTrue(
+            "golem" in html_source.lower() and ("#0" in html_source or "#1" in html_source or "dark" in html_source.lower()),
+            "dashboard.html must include Golem dark-mode styling",
+        )
 
     def test_f15_webui_event_broadcast_mechanism(self):
         """F15: WebUI event broadcast distributes events to connected listener queues."""
@@ -455,13 +406,13 @@ class TestTier1R5DocumentationAndRules(unittest.TestCase):
         self.assertTrue(has_ascii, "README.md must contain architectural diagrams")
 
     def test_f24_lineage_citation_in_documentation(self):
-        """F24: Project documentation credits First Mate lineage and Herdr PTY mesh."""
+        """F24: Project documentation credits First Mate lineage and ACP architecture."""
         readme_path = os.path.join(PROJECT_DIR, "README.md")
         with open(readme_path, "r", encoding="utf-8") as f:
             content = f.read()
 
         self.assertIn("First Mate", content, "README.md must cite First Mate lineage")
-        self.assertIn("Herdr", content, "README.md must cite Herdr mesh")
+        self.assertIn("Agent Client Protocol", content, "README.md must cite Agent Client Protocol")
 
     def test_f25_agents_md_operational_contract_invariants(self):
         """F25: AGENTS.md codifies pair-programming rules, backstage invariants, and fleet topology."""

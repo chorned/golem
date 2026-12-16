@@ -3,7 +3,7 @@ BlueBubbles iMessage Transport Adapter for AGY Chief of Staff.
 Provides an embedded aiohttp webhook listener on 0.0.0.0:8646 and an outbound client
 for sending iMessages and attachments via the local BlueBubbles server.
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 
 import asyncio

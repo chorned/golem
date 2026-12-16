@@ -5,7 +5,7 @@ Episodic Ledger & 3-Tier Memory Manager for First Mate / AGY.
 Provides human-inspectable, git-trackable operational event logging via JSONL,
 grounded conversational task recovery, and recent milestone retrieval.
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 
 import os

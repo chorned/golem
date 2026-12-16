@@ -5,7 +5,37 @@ All notable changes to **Golem** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-> *Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.*
+> *Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.*
+
+---
+
+## [Unreleased]
+
+Complete removal of the legacy Herdr PTY multiplexer layer, standardizing all local and delegated workers on **Agent Client Protocol (ACP)**, **native Git worktrees**, and **pure SSH/Tailscale** fleet orchestration.
+
+### Added
+- **Hermes ACP Driver & Engine Resolution (`golem/drivers/hermes.py`, `golem/acp_client.py`, `golem/config.py`):**
+  - Added `HermesDriver(AcpAgentDriver)` registered under `hermes` and `hermes-worker` (plus `opencode-dev` alias), supporting `HERMES_ACP_CMD`, `HERMES_BIN`, and `HERMES_MODEL` overrides.
+- **Native Git Worktree Isolation & Zero-Herdr ACP Delegation (`golem/delegation.py`):**
+  - Added `create_git_worktree()` and `remove_git_worktree()` provisioning isolated branches under `.golem/worktrees/` directly via `git worktree add/remove`.
+  - Rewrote `WorkerDelegator.handoff()` to execute delegated workers (`agy`, `opencode`, `hermes`, `claude_code`) over `AcpAgentDriver` and stream structured `AgentEvent` deltas directly into the WebUI `hand_buffer`.
+- **Pure SSH/Tailscale Fleet Manager & Extracted Runtime Utilities (`golem/fleet.py`, `golem/invariants.py`, `golem/process_utils.py`):**
+  - Added `FleetManager` for 5-node topology resolution, OS-aware SSH/local `/bearings` probes (including Tailscale logged-out detection), concurrent fleet `agy` audits (`/update`), Windows `cmd.exe /c` command wrapping, and executive update report formatting with zero external multiplexer dependencies.
+  - Extracted preflight node invariants (`get_preflight_node_invariants`) into `golem/invariants.py` and process-group reaping / pipe-deadlock teardown (`reap_process_tree`, `async_reap_process_tree`, `read_stream_with_teardown`, `ExecutionHandle`) into `golem/process_utils.py`.
+- **Test Coverage:** Added `tests/test_hermes_acp_and_worktree_delegation.py` and `tests/test_fleet_manager_ssh.py`, and updated active regression suites to target the pure ACP/SSH runtime.
+
+### Changed
+- **Direct ACP & Session Lifecycle (`app.py`, `golem/router.py`, `golem/session.py`, `golem/ingress.py`, `golem/buffer.py`):**
+  - Removed eager per-thread `DualPaneHarness` provisioning, legacy `app.py` PTY relay loops, and `herdr pane read` / `send-keys` subprocess calls.
+  - Updated `RunnerBufferObserver` and transcript salvage to read directly from WebUI active Hand buffers and `/tmp/golem_tasks/`.
+  - Updated `golem/webui/server.py` (`POST /api/hands/{pane_id}/kill`, `/steer`, `/input`), `golem/webui/simulator.py`, and `dashboard.html` so WebUI Hands run purely on structured `hand_buffer` / `hand_spawn` / `hand_settle` SSE streams and cancel active ACP sessions / local PIDs directly.
+  - Updated `scripts/safe_update.sh`, `pyproject.toml`, `setup.py`, `README.md`, `SETUP.md`, `.env.example`, and `AGENTS.md` to reflect the zero-Herdr ACP + SSH/Tailscale architecture.
+
+### Removed
+- Deleted 14 legacy Herdr runtime modules (`golem/herdr_client.py`, `golem/herdr_tools.py`, `golem/herdr_fleet.py`, `golem/harness.py`, `golem/runner.py`, `golem/mesh.py`, `golem/agent_core.py`, `golem/supervisor.py`, `golem/telemetry_observer.py`, `golem/execution/{harness,mesh,runner}.py`, `golem/webui/pane_mirror.py`, `golem/webui/hand_discovery.py`) and 19 obsolete Herdr-only test files.
+
+### Security
+- Added strict `..` path-traversal rejection on delegated worker working directories in `WorkerDelegator.handoff()`.
 
 ---
 

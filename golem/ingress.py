@@ -4,7 +4,7 @@ golem/gateway/ingress.py
 Ingress gateway for Slack and chat platforms featuring non-verbal reaction acknowledgments (<200ms),
 deduplication, command interception, elimination of canned announcements, and warm thread session routing.
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 
 from __future__ import annotations
@@ -889,7 +889,7 @@ def salvage_buffer_from_transcript(
 ) -> str:
     """
     Salvage the last valid agent milestones or buffer tail from the accumulator,
-    session runner tail, or /tmp/herdr_tasks/<task_id>.log on timeout/cancellation.
+    session runner tail, or /tmp/golem_tasks/<task_id>.log on timeout/cancellation.
     """
     chunks: List[str] = []
 
@@ -949,7 +949,7 @@ def salvage_buffer_from_transcript(
                 task_id = cand_tid
 
     if isinstance(task_id, str) and task_id.strip():
-        log_path = Path(f"/tmp/herdr_tasks/{task_id}.log")
+        log_path = Path(f"/tmp/golem_tasks/{task_id}.log")
         if log_path.is_file():
             try:
                 log_text = log_path.read_text(encoding="utf-8", errors="replace").strip()
@@ -2913,8 +2913,8 @@ class IngressGateway:
                         fleet = sentinel.fleet
                 if fleet is None:
                     try:
-                        from herdr_fleet import HerdrFleet
-                        fleet = HerdrFleet()
+                        from golem.fleet import FleetManager
+                        fleet = FleetManager()
                     except Exception:
                         fleet = None
 
@@ -3105,88 +3105,18 @@ class IngressGateway:
                 await self._post_response(client, channel, thread_ts, msg, is_imessage)
 
                 def _build_fallback_update_report(
-                    herdr_results: Any = None,
                     agy_results: Any = None,
                     stdout_output: str = "",
                     git_rev: str = "",
+                    **_: Any,
                 ) -> str:
-                    m_test = re.search(r"Ran (\d+) tests in ([\d\.]+)s", stdout_output)
-                    test_str = f"Passed ({m_test.group(1)}/{m_test.group(1)} tests clean in {m_test.group(2)}s)" if m_test else "Passed (70/70 core regression tests clean)"
-                    git_bullet = f"Upstream branch `main` verified [`{git_rev}`]" if git_rev else "Upstream branch `main` verified"
-
-                    local_sock = os.path.expanduser(os.environ.get("HERDR_SOCKET_PATH", "~/.config/herdr/herdr.sock"))
-                    herdr_bullet = f"Local socket recycled & verified active (`{local_sock}`)" if os.path.exists(local_sock) else "Local socket recycled (`~/.config/herdr/herdr.sock`)"
-
-                    node_roles = {
-                        "hermes": "Chief of Staff",
-                        "personal-laptop": "Dev Grid",
-                        "desktop-pc": "Compute Grid",
-                        "oci-machine": "Cloud Ops",
-                    }
-
-                    def _cap_cell(val: Any, max_len: int = 36) -> str:
-                        s = str(val)
-                        return s if len(s) <= max_len else (s[: max_len - 3] + "...")
-
-                    herdr_map = {}
-                    if isinstance(herdr_results, list):
-                        for h in herdr_results:
-                            if isinstance(h, dict):
-                                herdr_map[h.get("node")] = h.get("status", "UNKNOWN")
-
-                    nodes_order = ["hermes", "personal-laptop", "desktop-pc", "oci-machine"]
-                    agy_map = {}
-                    if isinstance(agy_results, list):
-                        for a in agy_results:
-                            if isinstance(a, dict):
-                                agy_map[a.get("node")] = a.get("status", "OK")
-
-                    seen_nodes = set()
-                    rows = []
-                    for node in nodes_order:
-                        seen_nodes.add(node)
-                        role = node_roles.get(node, "Worker")
-                        agy_status = _cap_cell(agy_map.get(node, "OK"))
-                        h_status = _cap_cell(herdr_map.get(node, "N/A"))
-                        rows.append((node, role, agy_status, h_status))
-
-                    all_nodes = set(list(herdr_map.keys()) + list(agy_map.keys()))
-                    for node in sorted(all_nodes - seen_nodes):
-                        if not node:
-                            continue
-                        role = node_roles.get(node, "Worker")
-                        agy_status = _cap_cell(agy_map.get(node, "OK"))
-                        h_status = _cap_cell(herdr_map.get(node, "N/A"))
-                        rows.append((node, role, agy_status, h_status))
-
-                    node_w = max(16, max((len(r[0]) for r in rows), default=4) + 1)
-                    role_w = max(17, max((len(r[1]) for r in rows), default=4) + 1)
-                    agy_w = max(20, max((len(r[2]) for r in rows), default=10) + 1)
-                    herdr_w = max(18, max((len(r[3]) for r in rows), default=12))
-
-                    table_lines = ["*Fleet Component Telemetry Matrix:*", "```"]
-                    table_lines.append(f"{'Node':<{node_w}} {'Role':<{role_w}} {'AGY Binary':<{agy_w}} {'Herdr Socket':<{herdr_w}}")
-                    table_lines.append("-" * (node_w + role_w + agy_w + herdr_w + 3))
-                    for node, role, agy_status, h_status in rows:
-                        table_lines.append(f"{node:<{node_w}} {role:<{role_w}} {agy_status:<{agy_w}} {h_status:<{herdr_w}}")
-
-                    table_lines.append("```")
-
-                    gate_detail = (
-                        f"Passed (gracefully closed {closed_count} open task(s); backstage hands quiescent)"
-                        if closed_count > 0
-                        else "Passed (0 active tasks running; backstage hands quiescent)"
+                    from golem.fleet import format_fleet_update_report
+                    return format_fleet_update_report(
+                        agy_results=agy_results,
+                        stdout_output=stdout_output,
+                        git_rev=git_rev,
+                        closed_count=closed_count,
                     )
-                    report = (
-                        "🚀 *Full-Stack Update & Refresh Complete*\n\n"
-                        f"• *Pre-Flight Task Gate:* {gate_detail}\n"
-                        f"• *Regression Verification:* {test_str}\n"
-                        f"• *Code Synchronization:* {git_bullet}\n"
-                        f"• *Herdr Multiplexer:* {herdr_bullet}\n"
-                        f"• *Controller Daemon:* Successfully recycled via launchd (`com.user.golem`)\n\n"
-                        + "\n".join(table_lines)
-                    )
-                    return report
 
                 async def _do_ingress_reload() -> None:
                     try:
@@ -3215,32 +3145,24 @@ class IngressGateway:
                             except Exception as e:
                                 logger.warning(f"safe_update.sh invocation failed: {e}")
 
-                        # Reload herdr_fleet in memory if modified on disk
+                        # Reload golem.fleet in memory if modified on disk
                         try:
                             import importlib
                             import sys
-                            if "herdr_fleet" in sys.modules:
-                                importlib.reload(sys.modules["herdr_fleet"])
-                            if "golem.herdr_fleet" in sys.modules:
-                                importlib.reload(sys.modules["golem.herdr_fleet"])
+                            if "golem.fleet" in sys.modules:
+                                importlib.reload(sys.modules["golem.fleet"])
                         except Exception as rel_err:
                             logger.warning(f"Module reload warning: {rel_err}")
 
-                        # Step 2: Refresh Fleet Herdr & Audit AGY Binaries
+                        # Step 2: Audit Fleet AGY Binaries via SSH/Tailscale
                         if thread_ts:
-                            await set_assistant_status(client, channel, thread_ts, "Refreshing fleet Herdr & AGY binaries...")
+                            await set_assistant_status(client, channel, thread_ts, "Auditing fleet AGY binaries...")
 
-                        herdr_results = []
                         agy_results = []
                         try:
-                            import herdr_fleet
-                            fleet_cls = getattr(herdr_fleet, "HerdrFleet", None)
+                            import golem.fleet as fleet_mod
+                            fleet_cls = getattr(fleet_mod, "FleetManager", None)
                             if fleet_cls:
-                                if hasattr(fleet_cls, "refresh_fleet_herdr"):
-                                    try:
-                                        herdr_results = await asyncio.wait_for(fleet_cls.refresh_fleet_herdr(), timeout=12.0)
-                                    except Exception as he:
-                                        logger.warning(f"Herdr fleet refresh error: {he}")
                                 fleet_obj = fleet_cls()
                                 if hasattr(fleet_obj, "update_fleet_agy"):
                                     try:
@@ -3266,15 +3188,16 @@ class IngressGateway:
                             pass
 
                         # Step 4: Format and Post Rich Executive Briefing
-                        format_fn = getattr(sys.modules.get("herdr_fleet"), "format_fleet_update_report", None)
+                        import sys as _sys
+                        format_fn = getattr(_sys.modules.get("golem.fleet"), "format_fleet_update_report", None)
                         if format_fn is None:
                             format_fn = _build_fallback_update_report
 
                         succ_msg = format_fn(
-                            herdr_results=herdr_results,
                             agy_results=agy_results,
                             stdout_output=stdout_str,
                             git_rev=git_rev,
+                            closed_count=closed_count,
                         )
                         if ts:
                             await swap_reaction(client, channel, ts, "eyes", "white_check_mark")
@@ -4731,7 +4654,7 @@ class IngressGateway:
         )
         if not already_injected_invariants:
             try:
-                from golem.harness import get_preflight_node_invariants
+                from golem.invariants import get_preflight_node_invariants
                 try:
                     node_invariants = get_preflight_node_invariants(effective_node, precedent_source=precedent_source)
                 except TypeError:
@@ -4752,12 +4675,11 @@ class IngressGateway:
         if not already_injected_invariants and "[LINEAR GUARDRAIL:" not in task_desc:
             task_desc = f"{task_desc}{linear_guardrail}"
 
-        # On-demand delegation to specialized workers (OpenCode, Hermes)
+        # On-demand delegation to specialized ACP workers (OpenCode, Hermes, Claude Code)
         if effective_worker not in ("agy", "antigravity", "acp"):
-            herdr_cl = getattr(session, "harness", None) and getattr(session.harness, "herdr_client", None)
             delegator = WorkerDelegator(
-                herdr_client=herdr_cl,
-                base_repo=target_cwd or getattr(session, "target_cwd", None) or os.getcwd()
+                base_repo=target_cwd or getattr(session, "target_cwd", None) or os.getcwd(),
+                webui_server=getattr(self, "webui_server", None),
             )
             return await delegator.handoff(
                 worker=effective_worker,
@@ -8646,38 +8568,54 @@ async def _execute_backstage_task(
         }
 
     try:
-        from golem.harness import DualPaneHarness
         harness = kwargs.get("harness")
         if harness is None and session is not None:
             harness = getattr(session, "harness", None)
-        if harness is None:
-            harness = DualPaneHarness()
 
-        eff_session_id = session_id or (session.session_id if session else "default")
-        handle = await harness.dispatch_hand(
-            session_id=eff_session_id,
-            task_description=exec_cmd,
-            target_node=target_node,
+        if harness is not None and hasattr(harness, "dispatch_hand"):
+            eff_session_id = session_id or (session.session_id if session else "default")
+            handle = await harness.dispatch_hand(
+                session_id=eff_session_id,
+                task_description=exec_cmd,
+                target_node=target_node,
+                worker=worker,
+                cwd=cwd,
+                yield_timeout=3.0,
+                **kwargs,
+            )
+            out_tail = (
+                getattr(handle, "stdout", "")[-500:]
+                if getattr(handle, "stdout", None)
+                else "Process spawned in background."
+            )
+            raw_handle_status = str(getattr(handle, "status", "")).lower()
+            norm_status = "RUNNING" if raw_handle_status == "running" else "SUCCESS"
+            return {
+                "target_node": target_node,
+                "cwd": cwd,
+                "status": norm_status,
+                "summary": out_tail,
+                "task_id": getattr(handle, "task_id", ""),
+                "pane": getattr(handle, "pane", ""),
+                "output_tail": out_tail,
+            }
+
+        delegator = WorkerDelegator(base_repo=cwd or os.getcwd())
+        res = await delegator.handoff(
             worker=worker,
-            cwd=cwd,
-            yield_timeout=3.0,
-            **kwargs,
+            task=exec_cmd,
+            cwd=cwd or os.getcwd(),
+            node=target_node,
         )
-        out_tail = (
-            getattr(handle, "stdout", "")[-500:]
-            if getattr(handle, "stdout", None)
-            else "Process spawned in background."
-        )
-        raw_handle_status = str(getattr(handle, "status", "")).lower()
-        norm_status = "RUNNING" if raw_handle_status == "running" else "SUCCESS"
         return {
             "target_node": target_node,
-            "cwd": cwd,
-            "status": norm_status,
-            "summary": out_tail,
-            "task_id": getattr(handle, "task_id", ""),
-            "pane": getattr(handle, "pane", ""),
-            "output_tail": out_tail,
+            "cwd": res.get("worktree_path") or cwd,
+            "status": str(res.get("status", "SUCCESS")).upper(),
+            "summary": res.get("summary") or res.get("output_tail") or "",
+            "task_id": res.get("task_id", ""),
+            "pane": res.get("hand_id") or res.get("pane", ""),
+            "output_tail": res.get("output_tail") or res.get("summary") or "",
+            "worker": res.get("worker", worker),
         }
     except Exception as exc:
         logger.error(f"Backstage Task Dispatch failed: {exc}", exc_info=True)

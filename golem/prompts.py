@@ -4,7 +4,7 @@ golem/agent/prompts.py
 Re-exports prompt calibrations and system prompt builder from golem.agent.calibration.
 Shim to satisfy PROJECT.md interface contract.
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 
 from .calibration import (

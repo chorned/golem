@@ -14,7 +14,7 @@ Verifies:
 7. PEP 621 packaging manifests (pyproject.toml, setup.py).
 
 Lineage Invariant:
-"Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh."
+"Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale."
 """
 
 import os
@@ -54,7 +54,7 @@ import golem.sensory
 import golem.transport
 
 
-EXPECTED_LINEAGE = "Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh."
+EXPECTED_LINEAGE = "Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale."
 
 
 class TestGolemNamespaceImports(unittest.TestCase):
@@ -62,7 +62,7 @@ class TestGolemNamespaceImports(unittest.TestCase):
 
     def test_golem_top_level_package(self):
         """Verifies golem metadata and top-level subpackage exports."""
-        self.assertEqual(golem.__version__, "2.1.0")
+        self.assertEqual(golem.__version__, "2.2.0")
         self.assertEqual(golem.LINEAGE, EXPECTED_LINEAGE)
         self.assertIn(EXPECTED_LINEAGE, golem.__doc__)
         self.assertTrue(hasattr(golem, "gateway"))
@@ -88,12 +88,13 @@ class TestGolemNamespaceImports(unittest.TestCase):
             "golem.agent.drivers.antigravity",
             "golem.agent.drivers.claude_code",
             "golem.agent.drivers.opencode",
+            "golem.drivers.hermes",
             "golem.execution",
             "golem.execution.buffer",
             "golem.execution.delegation",
-            "golem.execution.harness",
-            "golem.execution.mesh",
-            "golem.execution.runner",
+            "golem.fleet",
+            "golem.invariants",
+            "golem.process_utils",
             "golem.gateway",
             "golem.gateway.ingress",
             "golem.gateway.router",
@@ -116,113 +117,98 @@ class TestGolemNamespaceImports(unittest.TestCase):
 
 
 class TestDualLayerShimIdentity(unittest.TestCase):
-    """Verifies exact object identity (assertIs) between golem.* and golem.*."""
+    """Verifies exact object identity (assertIs) between flattened golem.* and subpackage golem.<pkg>.* facades."""
 
     def test_module_identity_in_sys_modules(self):
-        """Verifies sys.modules entries for golem.* map to golem.* modules."""
-        submodules = [
-            "gateway",
-            "gateway.router",
-            "gateway.session",
-            "gateway.ingress",
-            "agent",
-            "agent.adapter",
-            "agent.mouth",
-            "agent.protocol",
-            "agent.drivers",
-            "agent.drivers.base",
-            "agent.drivers.antigravity",
-            "agent.drivers.claude_code",
-            "agent.drivers.opencode",
-            "execution",
-            "execution.harness",
-            "execution.runner",
-            "execution.buffer",
-            "execution.delegation",
-            "execution.mesh",
-            "sensory",
-            "sensory.bus",
-            "sensory.eyes",
-            "sensory.nose",
-            "transport",
-            "transport.chunker",
-            "transport.normalizer",
-            "transport.slack_client",
-            "transport.milestone",
-            "transport.file_transfer",
-            "config",
+        """Verifies sys.modules entries for flattened golem.<mod> map to subpackage golem.<pkg>.<mod> modules."""
+        module_pairs = [
+            ("golem.router", "golem.gateway.router"),
+            ("golem.session", "golem.gateway.session"),
+            ("golem.ingress", "golem.gateway.ingress"),
+            ("golem.adapter", "golem.agent.adapter"),
+            ("golem.mouth", "golem.agent.mouth"),
+            ("golem.protocol", "golem.agent.protocol"),
+            ("golem.buffer", "golem.execution.buffer"),
+            ("golem.delegation", "golem.execution.delegation"),
+            ("golem.bus", "golem.sensory.bus"),
+            ("golem.eyes", "golem.sensory.eyes"),
+            ("golem.nose", "golem.sensory.nose"),
+            ("golem.normalizer", "golem.transport.normalizer"),
+            ("golem.chunker", "golem.transport.chunker"),
+            ("golem.slack_client", "golem.transport.slack_client"),
+            ("golem.milestone", "golem.transport.milestone"),
+            ("golem.file_transfer", "golem.transport.file_transfer"),
         ]
         import importlib
-        for sub in submodules:
-            fm_mod = importlib.import_module(f"golem.{sub}")
-            g_mod = importlib.import_module(f"golem.{sub}")
+        for flat_name, sub_name in module_pairs:
+            flat_mod = importlib.import_module(flat_name)
+            sub_mod = importlib.import_module(sub_name)
             self.assertIs(
-                fm_mod,
-                g_mod,
-                f"Module identity failed for golem.{sub} vs golem.{sub}"
+                flat_mod,
+                sub_mod,
+                f"Module identity failed for {flat_name} vs {sub_name}"
             )
             self.assertIs(
-                sys.modules[f"golem.{sub}"],
-                sys.modules[f"golem.{sub}"],
-                f"sys.modules identity failed for {sub}"
+                sys.modules[flat_name],
+                sys.modules[sub_name],
+                f"sys.modules identity failed for {flat_name} vs {sub_name}"
             )
 
     def test_class_and_function_symbol_identity(self):
-        """Verifies key classes and functions share exact assertIs identity."""
-        from golem.gateway.router import SessionRouter as FM_SR
-        from golem.gateway.router import SessionRouter as G_SR
-        self.assertIs(FM_SR, G_SR)
+        """Verifies key classes and functions share exact assertIs identity across flattened and subpackage facades."""
+        from golem.router import SessionRouter as FLAT_SR
+        from golem.gateway.router import SessionRouter as SUB_SR
+        self.assertIs(FLAT_SR, SUB_SR)
 
-        from golem.gateway.session import SessionHandle as FM_SH, SessionState as FM_SS
-        from golem.gateway.session import SessionHandle as G_SH, SessionState as G_SS
-        self.assertIs(FM_SH, G_SH)
-        self.assertIs(FM_SS, G_SS)
+        from golem.session import SessionHandle as FLAT_SH, SessionState as FLAT_SS
+        from golem.gateway.session import SessionHandle as SUB_SH, SessionState as SUB_SS
+        self.assertIs(FLAT_SH, SUB_SH)
+        self.assertIs(FLAT_SS, SUB_SS)
 
-        from golem.gateway.ingress import IngressGateway as FM_IG
-        from golem.gateway.ingress import IngressGateway as G_IG
-        self.assertIs(FM_IG, G_IG)
+        from golem.ingress import IngressGateway as FLAT_IG
+        from golem.gateway.ingress import IngressGateway as SUB_IG
+        self.assertIs(FLAT_IG, SUB_IG)
 
-        from golem.agent.adapter import HeadlessAgentAdapter as FM_HAA
-        from golem.agent.adapter import HeadlessAgentAdapter as G_HAA
-        self.assertIs(FM_HAA, G_HAA)
+        from golem.adapter import HeadlessAgentAdapter as FLAT_HAA
+        from golem.agent.adapter import HeadlessAgentAdapter as SUB_HAA
+        self.assertIs(FLAT_HAA, SUB_HAA)
 
-        from golem.agent.protocol import AgentEvent as FM_AE, TextDeltaEvent as FM_TDE
-        from golem.agent.protocol import AgentEvent as G_AE, TextDeltaEvent as G_TDE
-        self.assertIs(FM_AE, G_AE)
-        self.assertIs(FM_TDE, G_TDE)
+        from golem.protocol import AgentEvent as FLAT_AE, TextDeltaEvent as FLAT_TDE
+        from golem.agent.protocol import AgentEvent as SUB_AE, TextDeltaEvent as SUB_TDE
+        self.assertIs(FLAT_AE, SUB_AE)
+        self.assertIs(FLAT_TDE, SUB_TDE)
 
-        from golem.agent.drivers.antigravity import AntigravityDriver as FM_AGD
-        from golem.agent.drivers.antigravity import AntigravityDriver as G_AGD
-        self.assertIs(FM_AGD, G_AGD)
+        from golem.drivers.antigravity import AntigravityDriver as FLAT_AGD
+        from golem.agent.drivers.antigravity import AntigravityDriver as SUB_AGD
+        self.assertIs(FLAT_AGD, SUB_AGD)
 
-        from golem.execution.harness import DualPaneHarness as FM_DPH
-        from golem.execution.harness import DualPaneHarness as G_DPH
-        self.assertIs(FM_DPH, G_DPH)
+        from golem.fleet import FleetManager as FLAT_FM
+        from golem.execution import FleetManager as SUB_FM
+        self.assertIs(FLAT_FM, SUB_FM)
 
-        from golem.execution.runner import RunnerExecutor as FM_RE, ExecutionHandle as FM_EH
-        from golem.execution.runner import RunnerExecutor as G_RE, ExecutionHandle as G_EH
-        self.assertIs(FM_RE, G_RE)
-        self.assertIs(FM_EH, G_EH)
+        from golem.delegation import WorkerDelegator as FLAT_WD
+        from golem.execution.delegation import WorkerDelegator as SUB_WD
+        self.assertIs(FLAT_WD, SUB_WD)
 
-        from golem.sensory.bus import ShoulderTapEventBus as FM_EB
-        from golem.sensory.bus import ShoulderTapEventBus as G_EB
-        self.assertIs(FM_EB, G_EB)
+        from golem.bus import ShoulderTapEventBus as FLAT_EB
+        from golem.sensory.bus import ShoulderTapEventBus as SUB_EB
+        self.assertIs(FLAT_EB, SUB_EB)
 
-        from golem.sensory.eyes import EyesTaskObserver as FM_EO
-        from golem.sensory.eyes import EyesTaskObserver as G_EO
-        self.assertIs(FM_EO, G_EO)
+        from golem.eyes import EyesTaskObserver as FLAT_EO
+        from golem.sensory.eyes import EyesTaskObserver as SUB_EO
+        self.assertIs(FLAT_EO, SUB_EO)
 
-        from golem.sensory.nose import NoseSentinel as FM_NS
-        from golem.sensory.nose import NoseSentinel as G_NS
-        self.assertIs(FM_NS, G_NS)
+        from golem.nose import NoseSentinel as FLAT_NS
+        from golem.sensory.nose import NoseSentinel as SUB_NS
+        self.assertIs(FLAT_NS, SUB_NS)
 
-        from golem.transport.normalizer import sanitize_for_slack as FM_SFS
-        from golem.transport.normalizer import sanitize_for_slack as G_SFS
-        self.assertIs(FM_SFS, G_SFS)
+        from golem.normalizer import sanitize_for_slack as FLAT_SFS
+        from golem.transport.normalizer import sanitize_for_slack as SUB_SFS
+        self.assertIs(FLAT_SFS, SUB_SFS)
 
-        from golem.transport.chunker import split_message_boundary_aware as FM_SMBA
-        from golem.transport.chunker import split_message_boundary_aware as G_SMBA
-        self.assertIs(FM_SMBA, G_SMBA)
+        from golem.chunker import split_message_boundary_aware as FLAT_SMBA
+        from golem.transport.chunker import split_message_boundary_aware as SUB_SMBA
+        self.assertIs(FLAT_SMBA, SUB_SMBA)
 
 
 class TestBidirectionalMockPatchFidelity(unittest.TestCase):
@@ -243,20 +229,20 @@ class TestBidirectionalMockPatchFidelity(unittest.TestCase):
         with patch("golem.gateway.ingress.call_gemini_api", new=mock_coro):
             self.assertIs(flat_i.call_gemini_api, mock_coro)
 
-    def test_patch_runner_executor_bidirectional(self):
-        """Verifies RunnerExecutor.run_command patch intercepts both namespaces."""
-        from golem.execution.runner import RunnerExecutor as FM_Runner
-        from golem.execution.runner import RunnerExecutor as G_Runner
+    def test_patch_worker_delegator_bidirectional(self):
+        """Verifies WorkerDelegator.handoff patch intercepts both namespaces."""
+        from golem.delegation import WorkerDelegator as FM_WD
+        from golem.execution.delegation import WorkerDelegator as G_WD
 
-        mock_run = AsyncMock(return_value=MagicMock(status="completed", stdout="mock_out"))
-        with patch.object(FM_Runner, "run_command", new=mock_run):
-            g_inst = G_Runner()
-            self.assertIs(g_inst.run_command, mock_run)
+        mock_handoff = AsyncMock(return_value={"status": "completed", "output": "mock_out"})
+        with patch.object(FM_WD, "handoff", new=mock_handoff):
+            g_inst = G_WD()
+            self.assertIs(g_inst.handoff, mock_handoff)
 
-        mock_run2 = AsyncMock(return_value=MagicMock(status="completed", stdout="mock_out_2"))
-        with patch.object(G_Runner, "run_command", new=mock_run2):
-            fm_inst = FM_Runner()
-            self.assertIs(fm_inst.run_command, mock_run2)
+        mock_handoff2 = AsyncMock(return_value={"status": "completed", "output": "mock_out_2"})
+        with patch.object(G_WD, "handoff", new=mock_handoff2):
+            fm_inst = FM_WD()
+            self.assertIs(fm_inst.handoff, mock_handoff2)
 
 
 class TestLineageInvariantEnforcement(unittest.TestCase):
@@ -292,10 +278,10 @@ class TestDualKeyEnvironmentVariableResolution(unittest.TestCase):
         os.environ.update(self.orig_env)
 
     def test_active_engine_dual_key(self):
-        """Verifies GOLEM_DEFAULT_HAND_WORKER -> GOLEM_ENGINE -> GOLEM_ENGINE."""
+        """Verifies GOLEM_DEFAULT_HAND_WORKER -> GOLEM_ENGINE precedence."""
         os.environ.pop("GOLEM_DEFAULT_HAND_WORKER", None)
         os.environ.pop("GOLEM_ENGINE", None)
-        os.environ.pop("GOLEM_ENGINE", None)
+        os.environ.pop("FIRST_MATE_ENGINE", None)
 
         os.environ["GOLEM_ENGINE"] = "claude_code"
         self.assertEqual(golem.config.get_active_engine(), "claude_code")
@@ -337,7 +323,7 @@ class TestPackagingAndLaunchdService(unittest.TestCase):
             data = tomllib.load(f)
         project = data.get("project", {})
         self.assertEqual(project.get("name"), "golem")
-        self.assertEqual(project.get("version"), "2.1.0")
+        self.assertEqual(project.get("version"), "2.2.0")
         self.assertEqual(project.get("description"), EXPECTED_LINEAGE)
         scripts = project.get("scripts", {})
         self.assertEqual(scripts.get("golem"), "golem.cli:main")

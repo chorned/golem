@@ -3,7 +3,7 @@ Unit tests for BlueBubbles iMessage Transport Adapter and unified Chief of Staff
 Tests webhook authorization, sender whitelist, message routing, outbound chunking,
 preflight alignment ("Grill-Me") over iMessage, and executive command execution.
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 
 import asyncio
@@ -16,7 +16,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import quote
 
 from aiohttp import web
-from aiohttp.test_utils import AioHTTPTestCase, unittest_run_loop
+from aiohttp.test_utils import AioHTTPTestCase
 
 import app
 import golem  # noqa: F401
@@ -222,8 +222,11 @@ class TestBlueBubblesWebhookServer(AioHTTPTestCase):
         self.transport.send_reaction = AsyncMock(return_value=None)
         self.transport.set_typing_indicator = AsyncMock(return_value=None)
 
+        async def _health(_request):
+            return web.Response(text="ok")
+
         app_instance = web.Application()
-        app_instance.router.add_get("/health", lambda _: web.Response(text="ok"))
+        app_instance.router.add_get("/health", _health)
         app_instance.router.add_post(self.transport.webhook_path, self.transport._handle_webhook)
         return app_instance
 
@@ -233,13 +236,11 @@ class TestBlueBubblesWebhookServer(AioHTTPTestCase):
                 self.loop.run_until_complete(self.transport.stop())
         super().tearDown()
 
-    @unittest_run_loop
     async def test_health_check(self):
         resp = await self.client.get("/health")
         self.assertEqual(resp.status, 200)
         self.assertEqual(await resp.text(), "ok")
 
-    @unittest_run_loop
     async def test_webhook_unauthorized_missing_password(self):
         payload = {"type": "new-message", "data": {"text": "hello"}}
         resp = await self.client.post("/bluebubbles-webhook", json=payload)
@@ -247,13 +248,11 @@ class TestBlueBubblesWebhookServer(AioHTTPTestCase):
         res_json = await resp.json()
         self.assertEqual(res_json.get("error"), "unauthorized")
 
-    @unittest_run_loop
     async def test_webhook_unauthorized_wrong_password(self):
         payload = {"type": "new-message", "data": {"text": "hello"}}
         resp = await self.client.post("/bluebubbles-webhook?password=wrong_pass", json=payload)
         self.assertEqual(resp.status, 401)
 
-    @unittest_run_loop
     async def test_webhook_whitelist_rejection(self):
         payload = {
             "type": "new-message",
@@ -269,7 +268,6 @@ class TestBlueBubblesWebhookServer(AioHTTPTestCase):
         self.assertEqual(res_json.get("reason"), "unauthorized_sender")
         self.assertEqual(len(self.dispatched_messages), 0)
 
-    @unittest_run_loop
     async def test_webhook_whitelist_allowed(self):
         payload = {
             "type": "new-message",
@@ -292,7 +290,6 @@ class TestBlueBubblesWebhookServer(AioHTTPTestCase):
         self.assertEqual(dispatched["chat_guid"], "iMessage;-;k.horned@gmail.com")
         self.assertEqual(dispatched["text"], "Hello AGY from authorized handle")
 
-    @unittest_run_loop
     async def test_webhook_whitelist_allowed_phone_number(self):
         payload = {
             "type": "new-message",
@@ -332,7 +329,6 @@ class TestBlueBubblesWebhookServer(AioHTTPTestCase):
         self.assertEqual(dispatched["chat_guid"], "iMessage;-;+15550199999")
         self.assertEqual(dispatched["text"], "Order salmon from HEB")
 
-    @unittest_run_loop
     async def test_webhook_ignore_from_me(self):
         payload = {
             "type": "new-message",
@@ -350,7 +346,6 @@ class TestBlueBubblesWebhookServer(AioHTTPTestCase):
         await asyncio.sleep(0.05)
         self.assertEqual(len(self.dispatched_messages), 0)
 
-    @unittest_run_loop
     async def test_webhook_chat_guid_prefers_chats_over_message_guid(self):
         """Verify chat_guid is extracted from chats[0]['guid'] rather than message data['guid']."""
         payload = {
@@ -375,7 +370,6 @@ class TestBlueBubblesWebhookServer(AioHTTPTestCase):
         self.assertEqual(dispatched["chat_guid"], "iMessage;-;k.horned@gmail.com")
         self.assertNotEqual(dispatched["chat_guid"], "EA4CA9CA-4886-480A-B21E-ACF2FAA68DB8")
 
-    @unittest_run_loop
     async def test_webhook_chat_guid_fallback_to_handle(self):
         """Verify chat_guid properly falls back to direct handle GUID when chats list is omitted."""
         payload = {
@@ -393,7 +387,6 @@ class TestBlueBubblesWebhookServer(AioHTTPTestCase):
         dispatched = self.dispatched_messages[0]
         self.assertEqual(dispatched["chat_guid"], "iMessage;-;k.horned@gmail.com")
 
-    @unittest_run_loop
     async def test_webhook_message_coalescing(self):
         """Verify rapid-fire split share-sheet messages are coalesced into a single dispatch."""
         self.transport.coalesce_seconds = 0.1
@@ -519,121 +512,6 @@ class TestBlueBubblesOutboundAndBridge(unittest.IsolatedAsyncioTestCase):
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)
 
-    async def test_imessage_dispatch_and_agent_start(self):
-        """Verify incoming iMessage request creates workspace, starts agy agent, and prompts."""
-        chat_guid = "iMessage;-;k.horned@gmail.com"
-        sender = "k.horned@gmail.com"
-        client = self.transport.get_client(chat_guid)
-        app.sessions.clear()
-
-        event = {
-            "channel": chat_guid,
-            "user": sender,
-            "text": "build a quick html preview prototype",
-            "ts": "2000.001",
-            "thread_ts": chat_guid,
-            "is_imessage": True
-        }
-
-        mock_ws_json = json.dumps({
-            "result": {
-                "workspace": {"workspace_id": "ws-bb-1"},
-                "root_pane": {"pane_id": "p-bb-1"}
-            }
-        })
-        mock_ready_agent = json.dumps({
-            "result": {
-                "agent": {
-                    "interactive_ready": True,
-                    "agent_status": "idle"
-                }
-            }
-        })
-
-        cli_calls = []
-
-        async def fake_run_cli(args, timeout=5.0):
-            cli_calls.append(args)
-            if args[0] == "workspace" and args[1] == "create":
-                return 0, mock_ws_json, ""
-            elif args[0] == "agent" and args[1] == "get":
-                return 0, mock_ready_agent, ""
-            return 0, "", ""
-
-        with patch.object(app.herdr_client, "run_cli", side_effect=fake_run_cli), \
-             patch("asyncio.create_task"):
-
-            await app.process_user_prompt(event, client)
-
-            session_key = f"{chat_guid}:{chat_guid}"
-            self.assertIn(session_key, app.sessions)
-            session = app.sessions[session_key]
-            self.assertEqual(session.status, "starting")
-            self.assertTrue(session.is_imessage)
-
-            # Verified agent start launched cleanly without prompt arguments
-            start_cmds = [c for c in cli_calls if c[0] == "agent" and c[1] == "start"]
-            self.assertEqual(len(start_cmds), 1)
-            expected_agent = getattr(session, "liaison_agent", session.agent_name)
-            self.assertEqual(start_cmds[0][2], expected_agent)
-            self.assertNotIn("--prompt-interactive", start_cmds[0])
-
-            # Verified prompt dispatched via agent prompt after handshake
-            prompt_cmds = [c for c in cli_calls if c[0] == "agent" and c[1] == "prompt"]
-            self.assertEqual(len(prompt_cmds), 1)
-            self.assertEqual(prompt_cmds[0][2], expected_agent)
-            self.assertTrue(any("build a quick html preview prototype" in arg for arg in prompt_cmds[0]))
-
-
-    async def test_imessage_approval_relay_with_thumbsup(self):
-        """Verify Carl texting 👍 relays 'y enter' to blocked agent PTY stdin."""
-        chat_guid = "iMessage;-;k.horned@gmail.com"
-        sender = "k.horned@gmail.com"
-        client = self.transport.get_client(chat_guid)
-        session_key = f"{chat_guid}:{chat_guid}"
-
-        app.sessions.clear()
-        session = app.GatewaySession(
-            session_key=session_key,
-            agent_name="fm-bb-test",
-            target_cwd="/tmp/sandbox",
-            channel=chat_guid,
-            thread_ts=chat_guid,
-            is_imessage=True
-        )
-        session.status = "blocked"
-        app.sessions[session_key] = session
-
-        event_thumbsup = {
-            "channel": chat_guid,
-            "user": sender,
-            "text": "👍",
-            "ts": "2000.002",
-            "thread_ts": chat_guid,
-            "is_imessage": True
-        }
-
-        cli_calls = []
-
-        async def fake_run_cli(args):
-            cli_calls.append(args)
-            return 0, "", ""
-
-        with patch.object(app.herdr_client, "run_cli", side_effect=fake_run_cli), \
-             patch.object(self.transport, "send_imessage", new_callable=AsyncMock, return_value={"status": 200}) as mock_send:
-
-            await app.process_user_prompt(event_thumbsup, client)
-
-            # Verified 'y enter' sent to agent
-            send_keys_cmds = [c for c in cli_calls if c[0] == "agent" and c[1] == "send-keys"]
-            self.assertEqual(len(send_keys_cmds), 1)
-            self.assertEqual(send_keys_cmds[0], ["agent", "send-keys", "fm-bb-test", "y", "enter"])
-            self.assertEqual(session.status, "working")
-
-            mock_send.assert_called_once()
-            _, text = mock_send.call_args[0]
-            self.assertIn("Approval relayed", text)
-
     async def test_imessage_executive_command_bearings(self):
         """Verify '!bearings' command works directly over iMessage."""
         chat_guid = "iMessage;-;k.horned@gmail.com"
@@ -654,96 +532,6 @@ class TestBlueBubblesOutboundAndBridge(unittest.IsolatedAsyncioTestCase):
             called_args = mock_bearings.call_args[0]
             self.assertEqual(called_args[0], chat_guid)
             self.assertEqual(called_args[1], chat_guid)
-
-    async def test_imessage_rejection_relay(self):
-        """Verify Carl texting 'abort' relays 'n enter' to blocked agent PTY stdin."""
-        chat_guid = "iMessage;-;k.horned@gmail.com"
-        sender = "k.horned@gmail.com"
-        client = self.transport.get_client(chat_guid)
-        session_key = f"{chat_guid}:{chat_guid}"
-
-        app.sessions.clear()
-        session = app.GatewaySession(
-            session_key=session_key,
-            agent_name="fm-bb-test2",
-            target_cwd="/tmp/sandbox",
-            channel=chat_guid,
-            thread_ts=chat_guid,
-            is_imessage=True
-        )
-        session.status = "blocked"
-        app.sessions[session_key] = session
-
-        event_abort = {
-            "channel": chat_guid,
-            "user": sender,
-            "text": "abort",
-            "ts": "2000.003",
-            "thread_ts": chat_guid,
-            "is_imessage": True
-        }
-
-        cli_calls = []
-
-        async def fake_run_cli(args):
-            cli_calls.append(args)
-            return 0, "", ""
-
-        with patch.object(app.herdr_client, "run_cli", side_effect=fake_run_cli), \
-             patch.object(self.transport, "send_imessage", new_callable=AsyncMock, return_value={"status": 200}) as mock_send:
-
-            await app.process_user_prompt(event_abort, client)
-
-            # Verified 'n enter' sent to agent
-            send_keys_cmds = [c for c in cli_calls if c[0] == "agent" and c[1] == "send-keys"]
-            self.assertEqual(len(send_keys_cmds), 1)
-            self.assertEqual(send_keys_cmds[0], ["agent", "send-keys", "fm-bb-test2", "n", "enter"])
-            self.assertEqual(session.status, "idle")
-
-            mock_send.assert_called_once()
-            _, text = mock_send.call_args[0]
-            self.assertIn("Cancellation relayed", text)
-
-    async def test_imessage_status_inquiry(self):
-        """Verify status questions over iMessage query live pane scrollback."""
-        chat_guid = "iMessage;-;k.horned@gmail.com"
-        sender = "k.horned@gmail.com"
-        client = self.transport.get_client(chat_guid)
-        session_key = f"{chat_guid}:{chat_guid}"
-
-        app.sessions.clear()
-        session = app.GatewaySession(
-            session_key=session_key,
-            agent_name="fm-bb-active",
-            target_cwd="/tmp/sandbox",
-            channel=chat_guid,
-            thread_ts=chat_guid,
-            is_imessage=True
-        )
-        session.status = "working"
-        app.sessions[session_key] = session
-
-        event_status = {
-            "channel": chat_guid,
-            "user": sender,
-            "text": "what is it doing? is it stuck?",
-            "ts": "2000.004",
-            "thread_ts": chat_guid,
-            "is_imessage": True
-        }
-
-        mock_scrollback = "Compiling assets\nServing HTTP on http://127.0.0.1:8080\nReady for input"
-
-        with patch.object(app.herdr_client, "run_cli", new_callable=AsyncMock, return_value=(0, mock_scrollback, "")), \
-             patch.object(self.transport, "send_imessage", new_callable=AsyncMock, return_value={"status": 200}) as mock_send:
-
-            await app.process_user_prompt(event_status, client)
-
-            mock_send.assert_called_once()
-            _, text = mock_send.call_args[0]
-            self.assertIn("Status Update", text)
-            self.assertIn("http://127.0.0.1:8080", text)
-
 
     async def test_imessage_executive_command_learn(self):
         """Verify '!learn' command bypasses alignment gate over iMessage."""

@@ -36,7 +36,6 @@ from golem.session import (
     get_current_session,
 )
 from golem.router import SessionRouter
-from golem.harness import DualPaneHarness
 from golem.state import TaskLedger
 from golem.ingress import (
     SHARE_ARTIFACT_TOOL_DECLARATION,
@@ -488,32 +487,6 @@ class TestSessionAndRouterArtifactTracking(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(session.last_artifact["artifact_id"], "art_rehydrate")
         self.assertEqual(session.last_artifact["filename"], "metrics.json")
         self.assertEqual(session.last_artifact_path, "/tmp/metrics.json")
-
-    async def test_harness_stage_artifact_auto_binds_to_session(self):
-        """Verify DualPaneHarness.stage_artifact auto-binds artifact to session."""
-        outbox_mgr = OutboxManager(root_dir=Path(self.temp_dir) / "outbox")
-        mock_herdr = AsyncMock()
-        mock_herdr.run_cli.return_value = (0, json.dumps({"result": {"workspace_id": "ws_test"}}), "")
-        harness = DualPaneHarness(
-            herdr_client=mock_herdr,
-            default_cwd=self.temp_dir,
-            outbox=outbox_mgr,
-            router=self.router,
-        )
-
-        session, _ = await self.router.get_or_create(channel="C_HARN", thread_ts="1800.0001")
-        staged = harness.stage_artifact(
-            session_id=session.session_id,
-            content_or_path=b"Harness staged content",
-            filename="harness_file.txt",
-            channel="C_HARN",
-            thread_ts="1800.0001",
-        )
-
-        self.assertEqual(staged.filename, "harness_file.txt")
-        self.assertIsNotNone(session.last_artifact)
-        self.assertEqual(session.last_artifact["filename"], "harness_file.txt")
-        self.assertEqual(session.last_artifact["artifact_id"], staged.artifact_id)
 
 
 class TestIngressDeliveryToolIntegration(unittest.IsolatedAsyncioTestCase):

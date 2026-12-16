@@ -5,7 +5,7 @@ Provides the embedded Command Center WebUI and SSE broadcasting engine.
 Streams live ingress events, health probes, conversational liaison turns,
 and dynamic Hand worker PTY panes.
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 from __future__ import annotations
 

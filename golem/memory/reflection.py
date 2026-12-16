@@ -4,7 +4,7 @@ golem.memory.reflection - Asynchronous Post-Flight Settlement Worker.
 Runs non-blocking reflection upon Hand completion, committing audit
 entries to daily logbooks and scaffolding novel runbook proposals.
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 
 import os

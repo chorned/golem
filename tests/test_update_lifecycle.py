@@ -2,7 +2,6 @@
 import unittest
 from unittest.mock import AsyncMock, patch, MagicMock
 from app import handle_update_request
-from golem.herdr_fleet import refresh_node_herdr
 
 
 class TestUpdateLifecycle(unittest.IsolatedAsyncioTestCase):
@@ -11,8 +10,7 @@ class TestUpdateLifecycle(unittest.IsolatedAsyncioTestCase):
         mock_say = AsyncMock(return_value={"ts": "123"})
         with patch("app.webui_server") as mock_webui, \
              patch("asyncio.create_subprocess_exec") as mock_exec, \
-             patch("herdr_fleet.HerdrFleet.refresh_fleet_herdr", AsyncMock(return_value=[{"node": "hermes", "status": "ACTIVE"}])), \
-             patch("herdr_fleet.HerdrFleet.update_fleet_agy", AsyncMock(return_value=[{"node": "hermes", "status": "UP_TO_DATE"}])):
+             patch("golem.fleet.FleetManager.update_fleet_agy", AsyncMock(return_value=[{"node": "hermes", "status": "UP_TO_DATE"}])):
             mock_webui._active_hands = ["task-1", "task-2"]
             mock_proc = MagicMock()
             mock_proc.returncode = 0
@@ -23,21 +21,14 @@ class TestUpdateLifecycle(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(mock_webui._active_hands), 0)
             self.assertIn("Gracefully closed 2 open task(s)", mock_say.call_args_list[0][0][0])
 
-    async def test_refresh_node_herdr_detects_local_socket(self):
-        with patch("os.path.exists", return_value=True):
-            res = await refresh_node_herdr("hermes", "localhost")
-            self.assertEqual(res["status"], "ACTIVE")
-
     async def test_full_update_lifecycle_flow(self):
         mock_say = AsyncMock(return_value={"ts": "123"})
         with patch("app.webui_server") as mock_webui, \
              patch("asyncio.create_subprocess_exec") as mock_exec, \
-             patch("herdr_fleet.HerdrFleet.refresh_fleet_herdr", AsyncMock(return_value=[{"node": "hermes", "status": "ACTIVE"}])), \
-             patch("herdr_fleet.HerdrFleet.update_fleet_agy", AsyncMock(return_value=[{"node": "hermes", "status": "UP_TO_DATE"}])):
+             patch("golem.fleet.FleetManager.update_fleet_agy", AsyncMock(return_value=[{"node": "hermes", "status": "UP_TO_DATE"}])):
 
             mock_webui._active_hands = []
 
-            # Mock safe_update.sh execution exit code 0
             mock_proc = MagicMock()
             mock_proc.returncode = 0
             mock_proc.communicate = AsyncMock(return_value=(b"OK", b""))
@@ -68,16 +59,16 @@ class TestUpdateLifecycle(unittest.IsolatedAsyncioTestCase):
         mock_say = AsyncMock(return_value={"ts": "123"})
         with patch("app.webui_server") as mock_webui, \
              patch("asyncio.create_subprocess_exec") as mock_exec, \
-             patch("herdr_fleet.HerdrFleet.refresh_fleet_herdr", AsyncMock(return_value=[{"node": "hermes", "status": "ACTIVE"}])), \
-             patch("herdr_fleet.HerdrFleet.update_fleet_agy", AsyncMock(return_value=[{"node": "hermes", "status": "UP_TO_DATE"}])):
+             patch("golem.fleet.FleetManager.update_fleet_agy", AsyncMock(return_value=[{"node": "hermes", "status": "UP_TO_DATE"}])):
 
-            # Settled hands simulate the exact Carl situation (hand_CHO-164, hand_CHO-165 in EXIT_0)
             mock_webui._active_hands = {
                 "hand_CHO-164": {"pane_id": "hand_CHO-164", "status": "EXIT_0", "exit_code": 0},
                 "hand_CHO-165": {"pane_id": "hand_CHO-165", "status": "EXIT_0", "exit_code": 0},
             }
+
             def _clear():
                 mock_webui._active_hands.clear()
+
             mock_webui.clear_settled_hands = MagicMock(side_effect=_clear)
             mock_webui.get_executing_hands = MagicMock(return_value={})
 

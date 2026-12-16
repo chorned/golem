@@ -14,7 +14,7 @@ Features:
   key events, reload, and safe http(s) navigation over CDP so the human operator can resolve
   2FA / OAuth login boundaries directly from the port 8765 Activity View cockpit.
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 
 from __future__ import annotations

@@ -3,7 +3,7 @@
 golem/agent/drivers/antigravity.py
 Antigravity CLI execution driver wrapping agy stream-json mode.
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 
 from __future__ import annotations
@@ -573,7 +573,7 @@ class AntigravityDriver(BaseAgentDriver):
                     if has_buf:
                         line = await reader.readline()
                     elif isinstance(self.process, asyncio.subprocess.Process):
-                        from golem.runner import _wait_for_leader_exit
+                        from golem.process_utils import _wait_for_leader_exit
                         read_task = asyncio.create_task(reader.readline())
                         wait_task = asyncio.create_task(_wait_for_leader_exit(self.process))
                         try:
@@ -649,7 +649,7 @@ class AntigravityDriver(BaseAgentDriver):
                     leader_rc: Optional[int] = self.process.returncode if self.process else None
                     if self.process and leader_rc is None:
                         try:
-                            from golem.runner import _wait_for_leader_exit
+                            from golem.process_utils import _wait_for_leader_exit
                             leader_rc = await asyncio.wait_for(_wait_for_leader_exit(self.process), timeout=0.5)
                         except Exception:
                             pass

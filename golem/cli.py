@@ -3,7 +3,7 @@
 golem/cli.py
 Synchronous CLI Entrypoint Wrapper for Golem & First Mate.
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import asyncio
 import sys
 from typing import Optional, Sequence
 
-LINEAGE = "Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh."
+LINEAGE = "Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale."
 
 
 def main(argv: Optional[Sequence[str]] = None) -> None:

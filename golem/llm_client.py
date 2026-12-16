@@ -8,7 +8,7 @@ single transport boundary while isolating Gemini 4 payload normalization
 (thinkingConfig.thinkingLevel, maxOutputTokens, parameter sanitization) inside
 GeminiAdapter so OpenAI, Anthropic, OpenRouter, Ollama, and vLLM endpoints work cleanly.
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 
 from __future__ import annotations

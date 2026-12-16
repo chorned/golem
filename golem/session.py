@@ -3,7 +3,7 @@
 golem/gateway/session.py
 Thread-scoped session handle managing long-running HeadlessAgentAdapter instances and tracking conversational state.
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 
 from __future__ import annotations
@@ -124,9 +124,8 @@ class SessionHandle:
         if buffer_observer is not None:
             self.buffer_observer = buffer_observer
         else:
-            herdr_cl = getattr(self.harness, "herdr_client", None)
             from golem.buffer import RunnerBufferObserver
-            self.buffer_observer = RunnerBufferObserver(herdr_client=herdr_cl)
+            self.buffer_observer = RunnerBufferObserver(webui_server=self.webui_server)
 
         self.active_execution: Optional[Any] = None
 
@@ -418,30 +417,6 @@ class SessionHandle:
                     if h_lines:
                         buffer_tail = "\n".join(h_lines[-15:])
 
-        if status == "idle" and self.active_execution is None and self.runner_pane:
-            try:
-                executor = self.runner_executor
-                if executor is None:
-                    from golem.runner import RunnerExecutor
-                    herdr_cl = getattr(self.harness, "herdr_client", None)
-                    executor = RunnerExecutor(herdr_client=herdr_cl, buffer_observer=self.buffer_observer)
-                    self.runner_executor = executor
-                if hasattr(executor, "_get_pane_foreground_pid"):
-                    fg_pid = await executor._get_pane_foreground_pid(self.runner_pane, timeout=0.2)
-                    if fg_pid is not None and fg_pid > 0:
-                        status = "running"
-                        pid = fg_pid
-                        from golem.runner import ExecutionHandle
-                        self.active_execution = ExecutionHandle(
-                            status="running",
-                            pane=self.runner_pane,
-                            command=cmd or "",
-                            pid=fg_pid,
-                            message="Process running in runner pane.",
-                        )
-            except Exception as e:
-                logger.debug(f"Error checking pane foreground PID in get_runner_status: {e}")
-
         return {
             "status": status,
             "blockers": blockers,
@@ -560,7 +535,7 @@ class SessionHandle:
                 self._salvaged_buffer = raw_out.strip()
             task_id = getattr(self.active_execution, "task_id", None)
             if not self._salvaged_buffer and task_id:
-                log_path = Path(f"/tmp/herdr_tasks/{task_id}.log")
+                log_path = Path(f"/tmp/golem_tasks/{task_id}.log")
                 if log_path.is_file():
                     try:
                         self._salvaged_buffer = log_path.read_text(encoding="utf-8", errors="replace").strip()[-4000:]
@@ -572,7 +547,7 @@ class SessionHandle:
                 self.session_id,
             ):
                 if candidate_id:
-                    log_path = Path(f"/tmp/herdr_tasks/{candidate_id}.log")
+                    log_path = Path(f"/tmp/golem_tasks/{candidate_id}.log")
                     if log_path.is_file():
                         try:
                             self._salvaged_buffer = log_path.read_text(encoding="utf-8", errors="replace").strip()[-4000:]
@@ -599,24 +574,7 @@ class SessionHandle:
                 except (ProcessLookupError, PermissionError, Exception):
                     pass
 
-        # 2. Send Ctrl+C to pane via Herdr CLI or client
-        try:
-            herdr_cl = getattr(self.harness, "herdr_client", None)
-            if herdr_cl and hasattr(herdr_cl, "run_cli"):
-                await herdr_cl.run_cli(["pane", "send-keys", pane, "C-c"], timeout=5.0)
-            else:
-                import shutil
-                herdr_bin = shutil.which("herdr") or os.path.expanduser("~/.local/bin/herdr")
-                proc = await asyncio.create_subprocess_exec(
-                    herdr_bin, "pane", "send-keys", pane, "C-c",
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                )
-                await asyncio.wait_for(proc.communicate(), timeout=3.0)
-        except Exception as e:
-            logger.debug(f"Sending C-c to runner pane {pane} encountered error: {e}")
-
-        # 2b. Cancel active Mouth ACP prompt & Hand adapter turn if running over ACP
+        # 2. Cancel active Mouth ACP prompt & Hand adapter turn if running over ACP
         if self.mouth_acp_session_id and getattr(self, "_mouth_acp_active", False):
             try:
                 from golem.acp_client import get_shared_acp_client

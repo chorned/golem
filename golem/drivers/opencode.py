@@ -6,7 +6,7 @@ ACP-backed driver for OpenCode CLI engine.
 Supports dynamic model resolution (`OPENCODE_MODEL`), headless ACP session lifecycle,
 SQLite ApprovalGate permission bridging, and typed AgentEvent streaming.
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 
 from __future__ import annotations
@@ -44,7 +44,7 @@ class OpenCodeDriver(AcpAgentDriver):
             extra_args=extra_args,
             env=env,
             engine="opencode",
-            acp_bin=resolved_bin,
+            acp_bin=opencode_bin,
             **kwargs,
         )
         self.opencode_bin: str = resolved_bin

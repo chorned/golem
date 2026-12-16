@@ -8,7 +8,7 @@ handles, inbound email addresses, or explicit principal IDs) into a canonical
 PrincipalContext without hardcoding operator names in core logic.
 Single-operator open-source deployments work out-of-the-box via USER_NAME.
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 
 from __future__ import annotations

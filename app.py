@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 # Golem: Autonomous Fleet Chief of Staff
-# Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+# Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 app.py
-Golem Thin Ingress Gateway & Herdr PTY Relay.
-Connects Slack Socket Mode and BlueBubbles iMessage to Herdr PTYs and Antigravity CLI (agy).
+Golem Thin Ingress Gateway & ACP Fleet Controller.
+Connects Slack Socket Mode and BlueBubbles iMessage to ACP workers (AGY, OpenCode, Hermes, Claude Code).
 Eliminates bespoke JSON classifiers, Mad Libs f-string generators, and canned polling loops.
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 
 import os
@@ -58,61 +58,14 @@ except ImportError:
     )
 
 try:
-    from herdr_client import HerdrClient, InfrastructureError
-except ImportError:
-    HerdrClient = None  # type: ignore
-    InfrastructureError = Exception  # type: ignore
-
-try:
-    from herdr_fleet import HerdrFleet
-except ImportError:
-    HerdrFleet = None  # type: ignore
-
-try:
-    from herdr_tools import (
-        validate_action_payload,
-        BANNED_ACTION_PAYLOAD_PATTERNS,
-        run_command
-    )
-except ImportError:
-    validate_action_payload = None  # type: ignore
-    BANNED_ACTION_PAYLOAD_PATTERNS = []  # type: ignore
-    run_command = None  # type: ignore
-
-try:
-    from supervisor import AgentSupervisor, cleanup_rogue_servers, summarize_terminal_activity
-except ImportError:
-    AgentSupervisor = None  # type: ignore
-    cleanup_rogue_servers = None  # type: ignore
-    summarize_terminal_activity = None  # type: ignore
-
-try:
     from memory_manager import MemoryManager
 except ImportError:
     MemoryManager = None  # type: ignore
 
-try:
-    from telemetry_observer import (
-        SessionTelemetryObserver,
-        extract_listening_ports,
-        resolve_machine_name,
-        resolve_machine_label,
-        format_runner_label,
-        format_terminal_tail,
-        format_approval_blocks,
-        format_completion_message,
-        format_failure_message,
-        extract_pending_command,
-        is_plumbing_command,
-        sanitize_scrollback,
-        build_status_card_blocks
-    )
-except ImportError:
-    SessionTelemetryObserver = None  # type: ignore
-
 
 # Golem Core Modular Package Imports
 from golem.transport.chunker import split_message_boundary_aware
+from golem.fleet import FleetManager
 from golem.gateway import SessionRouter, SessionHandle, SessionState
 from golem.gateway.ingress import (
     IngressGateway,
@@ -121,7 +74,6 @@ from golem.gateway.ingress import (
     swap_reaction as swap_reacji,
     strip_bot_mentions,
 )
-from golem.execution.harness import DualPaneHarness
 from golem.sensory import (
     NoseSentinel,
     get_default_event_bus,
@@ -172,25 +124,18 @@ if not SLACK_APP_TOKEN or not SLACK_BOT_TOKEN:
         sys.exit(1)
 
 # ------------------------------------------------------------------------------
-# Herdr Runtime & Fleet Clients
+# Fleet Manager (Pure SSH / Tailscale)
 # ------------------------------------------------------------------------------
-herdr_client = HerdrClient() if HerdrClient is not None else None
-fleet = HerdrFleet() if HerdrFleet is not None else None
-herdr = fleet
-supervisor = AgentSupervisor() if AgentSupervisor is not None else None
-client_herdr = herdr_client
+fleet = FleetManager()
 
 app = AsyncApp(
     token=SLACK_BOT_TOKEN,
     signing_secret=SLACK_SIGNING_SECRET
 )
 
-# Attach monkey-patch targets to AsyncApp instance for test_supervisor.py compatibility
-app.supervisor = supervisor
-app.herdr_client = herdr_client
 app.fleet = fleet
 
-# First Mate 2.0 Sensory Organ Singletons
+# Sensory Organ Singletons
 nose_sentinel = NoseSentinel(
     fleet=fleet,
     bus=get_default_event_bus(),
@@ -199,9 +144,8 @@ nose_sentinel = NoseSentinel(
 app.nose_sentinel = nose_sentinel
 set_default_nose_sentinel(nose_sentinel)
 
-# First Mate 2.0 Core Singletons
-dual_pane_harness = DualPaneHarness(herdr_client=herdr_client, default_cwd=DEFAULT_TARGET_REPO)
-session_router = SessionRouter(default_target_cwd=DEFAULT_TARGET_REPO, harness=dual_pane_harness)
+# Core Gateway Singletons
+session_router = SessionRouter(default_target_cwd=DEFAULT_TARGET_REPO)
 ingress_gateway = IngressGateway(router=session_router, bot_user_id=None, nose_sentinel=nose_sentinel)
 webui_server = None
 app.webui_server = webui_server
@@ -213,7 +157,7 @@ processed_message_ids: Set[str] = set()
 # Gateway Session State
 # ------------------------------------------------------------------------------
 class GatewaySession:
-    """Thread-scoped state binding a chat thread to a Herdr workspace/agent."""
+    """Thread-scoped state binding a chat thread to a Golem session."""
 
     def __init__(
         self,
@@ -247,7 +191,6 @@ class GatewaySession:
         self.last_blocked_snapshot: Optional[str] = None
         self.approval_msg_ts: Optional[str] = None
         self.monitor_task: Optional[asyncio.Task] = None
-        self.telemetry_observer: Optional[SessionTelemetryObserver] = None
         self.created_at = time.time()
 
     @property
@@ -263,11 +206,8 @@ class GatewaySession:
         self.status = val
 
     def stop_observer(self) -> None:
-        """Cancel and clean up associated telemetry observer loop."""
-        if self.telemetry_observer:
-            self.telemetry_observer.stop_event.set()
-            if getattr(self.telemetry_observer, "task", None) and not self.telemetry_observer.task.done():
-                self.telemetry_observer.task.cancel()
+        """No-op compatibility hook for legacy session teardown."""
+        return None
 
 
 # Active session registry
@@ -312,10 +252,10 @@ def parse_remote_hosts(raw_hosts: str) -> Dict[str, str]:
     return hosts
 
 def get_remote_hosts() -> Dict[str, str]:
-    """Fetch remote hosts from Herdr fleet machines and environment fallback."""
+    """Fetch remote hosts from FleetManager topology and environment fallback."""
     raw = os.environ.get("REMOTE_HOSTS", "").strip()
     hosts = parse_remote_hosts(raw)
-    if hasattr(fleet, "machines") and fleet.machines:
+    if fleet is not None and hasattr(fleet, "machines") and fleet.machines:
         for m in fleet.machines:
             lbl = m.get("label", "").lower()
             tgt = m.get("target", "")
@@ -590,499 +530,6 @@ def is_rejection_reply(text: str) -> bool:
 
 
 # ------------------------------------------------------------------------------
-# Herdr PTY Dispatch & Blocked State Monitoring
-# ------------------------------------------------------------------------------
-async def wait_for_agent_readiness(
-    agent_name: str,
-    timeout_seconds: float = 15.0,
-    poll_interval: float = 0.5
-) -> bool:
-    """
-    Readiness Watchdog (The TUI Handshake):
-    Monitor the agent pane buffer / agent status for up to timeout_seconds
-    until agy finishes initializing terminal attributes and displays its ready indicator
-    (e.g. >, ? for shortcuts, or interactive_ready=True).
-    """
-    start_time = time.time()
-    ready_patterns = [
-        r"(?m)^\s*>\s*$",
-        r">\n",
-        r"\?\s*for\s*shortcuts",
-        r"welcome to the antigravity",
-        r"gemini 3.8 flash"
-    ]
-    while time.time() - start_time < timeout_seconds:
-        # 1. Check Herdr agent state
-        code, out, _ = await herdr_client.run_cli(["agent", "get", agent_name], timeout=5.0)
-        if code == 0 and out:
-            try:
-                data = json.loads(out)
-                agent_info = data.get("result", {}).get("agent", {})
-                if agent_info.get("interactive_ready") is True:
-                    return True
-                status = agent_info.get("agent_status")
-                if status in ("idle", "ready"):
-                    return True
-            except Exception:
-                pass
-
-        # 2. Check pane buffer output
-        _, read_out, _ = await herdr_client.run_cli([
-            "agent", "read", agent_name,
-            "--source", "recent-unwrapped",
-            "--lines", "30"
-        ], timeout=5.0)
-        if read_out:
-            clean_text = strip_ansi(read_out)
-            if any(re.search(pat, clean_text, re.IGNORECASE) for pat in ready_patterns):
-                return True
-
-        await asyncio.sleep(poll_interval)
-
-    return False
-
-
-async def ensure_session_agent(
-    session_key: str,
-    channel: str,
-    thread_ts: str,
-    prompt: str,
-    is_imessage: bool = False,
-    agent_args: Optional[List[str]] = None,
-    client: Any = None,
-    trigger_ts: Optional[str] = None,
-    dual_pane: Optional[bool] = None,
-    target_cwd_override: Optional[str] = None,
-    agent_name_override: Optional[str] = None
-) -> GatewaySession:
-    """Ensure a Herdr workspace and Antigravity CLI agent exist for this thread with readiness-gated handshake."""
-    if session_key in sessions and sessions[session_key].status != "failed":
-        return sessions[session_key]
-
-    if dual_pane is None:
-        dual_pane = os.environ.get("DUAL_PANE_WORKSPACE", "").lower() in ("1", "true", "yes")
-
-    clean_ts = re.sub(r"[^0-9]", "", str(thread_ts or time.time()))[-8:]
-    agent_name = agent_name_override or f"fm-{clean_ts}"
-    target_cwd = target_cwd_override or resolve_target_directory(prompt, task_id=agent_name)
-    ensure_trusted_workspace(target_cwd)
-
-    # 1. Spawn Herdr workspace: herdr workspace create --label fm-<ts> --cwd <sandbox_or_project_cwd> --no-focus
-    ws_id = None
-    pane_id = None
-    if dual_pane:
-        ws_cmd = [
-            "workspace", "create",
-            "--label", agent_name,
-            "--cwd", target_cwd,
-            "--no-focus"
-        ]
-    else:
-        ws_cmd = [
-            "workspace", "create",
-            "--cwd", target_cwd,
-            "--label", agent_name,
-            "--no-focus"
-        ]
-    code, out, err = await herdr_client.run_cli(ws_cmd)
-    if code == 0 and out:
-        try:
-            data = json.loads(out)
-            res = data.get("result", {})
-            ws_id = res.get("workspace", {}).get("workspace_id")
-            pane_id = res.get("root_pane", {}).get("pane_id")
-        except Exception as e:
-            logger.warning(f"Could not parse workspace create output: {e}")
-
-    # Fallback to fleet-control pane if workspace creation failed
-    if not pane_id:
-        pane_id = "1" if dual_pane else "w6:p1"
-
-    scoped_prompt = scope_server_commands(prompt, target_cwd)
-
-    liaison_name = f"{agent_name}-liaison" if dual_pane else agent_name
-    runner_pane = "runner" if dual_pane else None
-
-    session = GatewaySession(
-        session_key=session_key,
-        agent_name=agent_name,
-        target_cwd=target_cwd,
-        channel=channel,
-        thread_ts=thread_ts,
-        workspace_id=ws_id,
-        pane_id=pane_id,
-        is_imessage=is_imessage,
-        runner_pane=runner_pane,
-        liaison_agent=liaison_name,
-        dual_pane=dual_pane
-    )
-    session.status = "starting"
-    session.has_worked = False
-    session.execution_steps = 0
-    session.last_prompt = scoped_prompt
-
-    sessions[session_key] = session
-    agent_name_to_session[agent_name] = session
-    if dual_pane:
-        agent_name_to_session[liaison_name] = session
-
-    # 2. Clean Spawn: Launch agent with zero trailing prompt arguments
-    # Pane 1 (liaison): Launch agy via herdr agent start <name>-liaison --kind agy --pane 1
-    if dual_pane:
-        start_cmd = [
-            "agent", "start", liaison_name,
-            "--kind", "agy",
-            "--pane", "1"
-        ]
-    else:
-        start_cmd = [
-            "agent", "start", agent_name,
-            "--kind", "agy",
-            "--pane", pane_id
-        ]
-    if agent_args:
-        start_cmd.extend(["--"] + agent_args)
-
-    start_code, start_out, start_err = await herdr_client.run_cli(start_cmd)
-
-    # 3. Spawn Pane 2 (runner) if dual_pane:
-    # herdr pane create --workspace <name> --label runner
-    if dual_pane:
-        runner_cmd = [
-            "pane", "create",
-            "--workspace", agent_name,
-            "--label", "runner"
-        ]
-        await herdr_client.run_cli(runner_cmd)
-
-    target_agent = liaison_name if dual_pane else agent_name
-
-    # 3b. Fail-Fast Trap: Inspect process return code and error response immediately
-    start_failed = False
-    err_detail = ""
-    if start_code != 0:
-        start_failed = True
-        err_detail = start_err or start_out or f"herdr agent start exited with code {start_code}"
-    elif start_out:
-        try:
-            parsed = json.loads(start_out)
-            if "error" in parsed:
-                start_failed = True
-                err_detail = parsed.get("error", {}).get("message") or str(parsed.get("error"))
-        except Exception:
-            pass
-
-    if start_failed:
-        session.status = "failed"
-        logger.error(f"herdr agent start failed for {target_agent}: {err_detail}")
-        if client:
-            if trigger_ts:
-                await swap_reacji(client, channel, trigger_ts, "gear", "x")
-                await swap_reacji(client, channel, trigger_ts, "eyes", "x")
-            err_msg = f":x: *Hit an issue running the server: Failed to spawn Antigravity agent (`{target_agent}`)*:\n```{err_detail}```"
-            if is_imessage:
-                await client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=normalize_for_bluebubbles(err_msg))
-            else:
-                await client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=sanitize_for_slack(err_msg))
-        if ws_id:
-            await herdr_client.run_cli(["workspace", "close", ws_id])
-        return session
-
-    # 4. Readiness Watchdog (The TUI Handshake):
-    # Monitor the pane buffer for up to 15s until agy displays ready indicator
-    is_ready = await wait_for_agent_readiness(target_agent, timeout_seconds=15.0)
-    if not is_ready:
-        session.status = "failed"
-        timeout_detail = f"Agent `{target_agent}` failed to reach readiness within 15 seconds."
-        logger.error(timeout_detail)
-        if client:
-            if trigger_ts:
-                await swap_reacji(client, channel, trigger_ts, "gear", "x")
-                await swap_reacji(client, channel, trigger_ts, "eyes", "x")
-            timeout_msg = f":x: *Hit an issue running the server: Failed to start Antigravity agent (`{target_agent}`)*:\n```{timeout_detail}```"
-            if is_imessage:
-                await client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=normalize_for_bluebubbles(timeout_msg))
-            else:
-                await client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=sanitize_for_slack(timeout_msg))
-        if ws_id:
-            await herdr_client.run_cli(["workspace", "close", ws_id])
-        return session
-
-    # 5. Prompt Delivery:
-    # Once readiness is confirmed, dispatch the prompt via herdr agent prompt
-    prompt_code, _, prompt_err = await herdr_client.run_cli([
-        "agent", "prompt", target_agent, scoped_prompt
-    ])
-    if prompt_code != 0:
-        logger.warning(f"herdr agent prompt returned code {prompt_code}: {prompt_err}")
-
-    return session
-
-
-async def init_dual_pane_workspace(
-    session_name: str,
-    cwd: str,
-    channel: str = "general",
-    thread_ts: Optional[str] = None,
-    client: Any = None,
-    agent_args: Optional[List[str]] = None,
-    prompt: str = ""
-) -> GatewaySession:
-    """Initialize a Dual-Pane Workspace operations session."""
-    ts = thread_ts or str(int(time.time()))
-    session_key = f"{channel}:{ts}"
-    return await ensure_session_agent(
-        session_key=session_key,
-        channel=channel,
-        thread_ts=ts,
-        prompt=prompt,
-        agent_args=agent_args,
-        client=client,
-        dual_pane=True,
-        target_cwd_override=cwd,
-        agent_name_override=session_name
-    )
-
-
-async def monitor_agent_lifecycle(
-    session: GatewaySession,
-    client: Any,
-    trigger_ts: Optional[str] = None,
-    poll_interval: Optional[float] = None,
-):
-    """
-    Monitor Herdr agent state transitions with strict State Invariant & Splash Guard:
-    - State Invariant: A session CANNOT transition to DONE unless it has first successfully
-      entered and operated in a WORKING state.
-    - Splash / Boot Guard: If a pane is idle at the startup banner without having executed
-      any tool or generated substantive output, treat it as BOOTING/INITIALIZING, not DONE.
-    - Ask Mode: Detect blocked confirmation states and render approval cards.
-    - Completion: Only declare completion when child process exits cleanly OR agent returns to idle
-      AFTER having logged active execution steps and substantive output.
-    """
-    agent_name = session.active_agent
-    logger.info(f"Lifecycle monitor active for agent {agent_name} (initial status: {session.status})...")
-    consecutive_idle_ticks = 0
-    boot_start_time = time.time()
-    effective_interval = poll_interval if poll_interval is not None else float(os.environ.get("GOLEM_LIFECYCLE_POLL_INTERVAL", "1.5"))
-
-    while True:
-        await asyncio.sleep(effective_interval)
-
-        if session.status == "failed":
-            if session.telemetry_observer:
-                await session.telemetry_observer.stop()
-            break
-
-        # Global Lifecycle Watchdog: strict 30s timeout while booting/starting
-        if not session.has_worked and session.status in ("starting", "booting"):
-            if time.time() - boot_start_time > 30.0:
-                logger.error(f"Agent {agent_name} lifecycle timeout: stuck in {session.status} for >30s.")
-                session.status = "failed"
-                timeout_msg = f":x: *Hit an issue running the server: Agent (`{agent_name}`) timed out during initialization (>30s).* Session aborted."
-                if session.telemetry_observer:
-                    await session.telemetry_observer.settle_failed(error_detail=timeout_msg)
-                if trigger_ts:
-                    await swap_reacji(client, session.channel, trigger_ts, "gear", "x")
-                    await swap_reacji(client, session.channel, trigger_ts, "eyes", "x")
-                if session.is_imessage:
-                    await client.chat_postMessage(channel=session.channel, thread_ts=session.thread_ts, text=normalize_for_bluebubbles(timeout_msg))
-                else:
-                    await client.chat_postMessage(channel=session.channel, thread_ts=session.thread_ts, text=sanitize_for_slack(timeout_msg))
-                if session.workspace_id:
-                    await herdr_client.run_cli(["workspace", "close", session.workspace_id])
-                break
-
-        code, out, _ = await herdr_client.run_cli(["agent", "get", agent_name], timeout=5.0)
-
-        current_status = "unknown"
-        if code == 0 and out:
-            try:
-                data = json.loads(out)
-                current_status = data.get("result", {}).get("agent", {}).get("agent_status", "unknown")
-            except Exception:
-                pass
-
-        _, read_out, _ = await herdr_client.run_cli([
-            "agent", "read", agent_name,
-            "--source", "recent-unwrapped",
-            "--lines", "30"
-        ], timeout=5.0)
-
-        raw_lower = read_out.lower()
-
-        # 1. Detect active working state vs historical execution content
-        active_working_indicators = [
-            "generating...", "thinking...", "ruminating...", "computing...",
-            "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏", "msg=interrupt"
-        ]
-        is_terminal_working = any(ind in raw_lower for ind in active_working_indicators)
-
-        has_execution_content = any(ind in raw_lower for ind in [
-            "thought for", "● edit", "● run", "● command", "created", "serving http", "tokens", "available at http"
-        ])
-        if has_execution_content or current_status == "working":
-            session.has_worked = True
-
-        if current_status == "working" or is_terminal_working:
-            session.status = "working"
-            session.has_worked = True
-            session.execution_steps += 1
-            consecutive_idle_ticks = 0
-            continue
-
-
-        # 2. Detect blocked Ask Mode indicators
-        blocked_patterns = [
-            r"\[y/n\]", r"\(y/n\)", r"\(yes/no\)", r"\[y/N\]", r"\[Y/n\]",
-            r"password:", r"confirm\s*\?", r"approval\s+required", r"allow\s+this\s+action\?",
-            r"do\s+you\s+want\s+to\s+run", r"navigate\s*·\s*enter\s+confirm"
-        ]
-        is_terminal_blocked = any(re.search(pat, read_out, re.IGNORECASE) for pat in blocked_patterns)
-
-        if (current_status == "blocked" or is_terminal_blocked) and session.status != "blocked":
-            session.status = "blocked"
-            session.last_blocked_snapshot = read_out
-            if trigger_ts:
-                await swap_reacji(client, session.channel, trigger_ts, "gear", "warning")
-            await post_approval_card(session, client, read_out)
-            continue
-
-        if session.status == "blocked":
-            # Still waiting for user approval/rejection reply
-            continue
-
-        # 3. Splash / Boot Guard
-        # If agent has not yet operated in WORKING state, check if it's still at the splash banner
-        if not session.has_worked:
-            splash_banner_patterns = [
-                "antigravity cli", "gemini 3.8 flash", "welcome to the antigravity",
-                "? for shortcuts", "signing in..."
-            ]
-            is_splash = any(ind in raw_lower for ind in splash_banner_patterns)
-            if is_splash or current_status in ("starting", "unknown", "idle", "done"):
-                session.status = "booting"
-                logger.debug(f"Agent {agent_name} at splash banner/booting; ignoring premature idle/done.")
-                continue
-
-        # 4. Completion Detection: ONLY valid if session.has_worked is True
-        if session.has_worked and current_status in ("done", "idle") and not is_terminal_working:
-            sanitized = sanitize_terminal_output(read_out, session.last_prompt)
-            if sanitized:
-                # Buffer Settling: Verify the agent has returned completely to its idle prompt
-                # (prompt indicator `>` at the end of the terminal buffer or status `done`)
-                lines = [l.strip() for l in read_out.splitlines() if l.strip()]
-                has_returned_to_prompt = (
-                    current_status == "done"
-                    or any(l in (">", "> ") or l.startswith("> ") for l in lines[-4:])
-                )
-                if not has_returned_to_prompt:
-                    consecutive_idle_ticks = 0
-                    await asyncio.sleep(1.0)
-                    continue
-
-                consecutive_idle_ticks += 1
-                if consecutive_idle_ticks >= 2:
-                    session.status = "done"
-                    if trigger_ts:
-                        await swap_reacji(client, session.channel, trigger_ts, "gear", "white_check_mark")
-                    # Fetch broader buffer to capture full conversational briefings
-                    _, final_read, _ = await herdr_client.run_cli([
-                        "agent", "read", agent_name,
-                        "--source", "recent-unwrapped",
-                        "--lines", "80"
-                    ], timeout=5.0)
-                    await post_completion_briefing(session, client, final_read or read_out)
-                    break
-
-
-async def post_approval_card(session: GatewaySession, client: Any, terminal_snippet: str):
-    """Render interactive approval card to Slack or BlueBubbles with conversational framing."""
-    cmd = extract_pending_command(terminal_snippet)
-    runner = "OpenCode" if (
-        re.search(r"\bopencode\b", session.agent_name, re.IGNORECASE)
-        or (session.telemetry_observer and "opencode" in getattr(session.telemetry_observer, "last_runner_label", "").lower())
-    ) else "Antigravity"
-
-    if session.is_imessage:
-        msg = (
-            f"*{runner} wants to run `{cmd}`. Good to go?*\n\n"
-            f"Reply 'approve' (or 👍) to execute, or 'abort' to cancel."
-        )
-        await client.chat_postMessage(
-            channel=session.channel,
-            thread_ts=session.thread_ts,
-            text=normalize_for_bluebubbles(msg)
-        )
-    else:
-        text_content, blocks = format_approval_blocks(runner, cmd, session.session_key)
-        resp = await client.chat_postMessage(
-            channel=session.channel,
-            thread_ts=session.thread_ts,
-            text=sanitize_for_slack(f"{runner} wants to run `{cmd}`. Good to go? Approval required: reply approve or abort."),
-            blocks=blocks
-        )
-        if isinstance(resp, dict):
-            session.approval_msg_ts = resp.get("ts")
-
-
-async def post_completion_briefing(session: GatewaySession, client: Any, terminal_output: str):
-    """Post final completion output to chat in natural Chief of Staff voice."""
-    sanitized = sanitize_terminal_output(terminal_output, getattr(session, "last_prompt", ""))
-    artifacts = extract_operational_artifacts(terminal_output)
-    ports = extract_listening_ports(terminal_output)
-
-    urls = list(artifacts.get("urls", []))
-    if not urls and ports:
-        urls.append(f"http://localhost:{ports[0]}")
-
-    clean_urls = []
-    for u in urls:
-        clean_u = re.sub(r"[)/]+$", "", u)
-        if clean_u not in clean_urls:
-            clean_urls.append(clean_u)
-    urls = clean_urls
-
-    files = artifacts.get("files", [])
-    machine = resolve_machine_name(getattr(session, "target_machine", None))
-
-    if session.telemetry_observer:
-        await session.telemetry_observer.settle_complete(artifacts={"urls": urls, "files": files}, terminal_output=terminal_output)
-
-    conversational_lead = format_completion_message(machine=machine, urls=urls, files=files)
-    endpoint_banner = f"*Live Endpoint:* {urls[0]}\n" if urls else ""
-    files_banner = f"*Files Created:* {', '.join(files)}\n" if files else ""
-
-    if urls or files:
-        clean_lines = [l for l in sanitized.splitlines() if l.strip()][-10:]
-        summary = "\n".join(clean_lines) if clean_lines else ""
-        summary_block = f"\n```{summary}```" if summary and summary != "Task completed successfully." else ""
-        msg = f"{conversational_lead}\n\n*Task Completed via Herdr (`{session.agent_name}`)*\n{endpoint_banner}{files_banner}{summary_block}".strip()
-    else:
-        # Direct conversational or status inquiry response: omit enterprise task footer
-        summary = sanitized.strip()
-        msg = summary or conversational_lead
-
-    if session.is_imessage:
-        bb_text = normalize_for_bluebubbles(summary or conversational_lead)
-        for chunk in split_message_boundary_aware(bb_text, max_chars=3500):
-            await client.chat_postMessage(
-                channel=session.channel,
-                thread_ts=session.thread_ts,
-                text=chunk
-            )
-    else:
-        sanitized_msg = sanitize_for_slack(msg)
-        for chunk in split_message_boundary_aware(sanitized_msg, max_chars=3800):
-            await client.chat_postMessage(
-                channel=session.channel,
-                thread_ts=session.thread_ts,
-                text=sanitize_for_slack(chunk)
-            )
-
-
-
-# ------------------------------------------------------------------------------
 # Executive Command Suite (/bearings, /ahoy, /wrapup, /update, /learn)
 # ------------------------------------------------------------------------------
 async def handle_bearings_request(
@@ -1335,7 +782,7 @@ async def handle_update_request(
     try:
         import sys
         import importlib
-        # Reload herdr_fleet in memory if modified on disk (skip if under test)
+        # Reload golem.fleet in memory if modified on disk (skip if under test)
         is_testing = bool(
             os.environ.get("PYTEST_CURRENT_TEST")
             or "unittest" in sys.modules
@@ -1343,25 +790,17 @@ async def handle_update_request(
         )
         if not is_testing:
             try:
-                if "herdr_fleet" in sys.modules:
-                    importlib.reload(sys.modules["herdr_fleet"])
-                if "golem.herdr_fleet" in sys.modules:
-                    importlib.reload(sys.modules["golem.herdr_fleet"])
+                if "golem.fleet" in sys.modules:
+                    importlib.reload(sys.modules["golem.fleet"])
             except Exception as rel_err:
                 logger.warning(f"Module reload warning in app.py: {rel_err}")
 
-        # 3. REFRESH FLEET HERDR & AUDIT AGY BINARIES
-        herdr_results = []
+        # 3. AUDIT FLEET AGY BINARIES VIA SSH/TAILSCALE
         agy_results = []
         try:
-            import herdr_fleet
-            fleet_cls = getattr(herdr_fleet, "HerdrFleet", None)
+            import golem.fleet as fleet_mod
+            fleet_cls = getattr(fleet_mod, "FleetManager", None)
             if fleet_cls:
-                if hasattr(fleet_cls, "refresh_fleet_herdr"):
-                    try:
-                        herdr_results = await asyncio.wait_for(fleet_cls.refresh_fleet_herdr(), timeout=12.0)
-                    except Exception as he:
-                        logger.warning(f"Herdr fleet refresh error: {he}")
                 fleet_obj = fleet_cls()
                 if hasattr(fleet_obj, "update_fleet_agy"):
                     try:
@@ -1388,22 +827,13 @@ async def handle_update_request(
 
         # 5. FORMAT AND POST RICH EXECUTIVE BRIEFING
         stdout_str = (stdout or b"").decode("utf-8", errors="replace")
-        try:
-            from herdr_fleet import format_fleet_update_report
-            report = format_fleet_update_report(
-                herdr_results=herdr_results,
-                agy_results=agy_results,
-                stdout_output=stdout_str,
-                git_rev=git_rev,
-            )
-        except Exception:
-            from golem.ingress import _build_fallback_update_report
-            report = _build_fallback_update_report(
-                herdr_results=herdr_results,
-                agy_results=agy_results,
-                stdout_output=stdout_str,
-                git_rev=git_rev,
-            )
+        from golem.fleet import format_fleet_update_report
+        report = format_fleet_update_report(
+            agy_results=agy_results,
+            stdout_output=stdout_str,
+            git_rev=git_rev,
+            closed_count=closed_count,
+        )
         await say(report, thread_ts=target_ts)
         await asyncio.sleep(1.5)
     except Exception as fatal_e:
@@ -1429,8 +859,7 @@ async def handle_update_request(
 # ------------------------------------------------------------------------------
 async def process_user_prompt(event: Dict[str, Any], client: Any) -> None:
     """
-    Thin transport event forwarder connecting chat messages directly to
-    Herdr PTY panes running Antigravity CLI.
+    Thin transport event forwarder routing chat messages to IngressGateway.
     """
     raw_text = event.get("text", "")
     channel = event.get("channel", "")
@@ -1438,7 +867,6 @@ async def process_user_prompt(event: Dict[str, Any], client: Any) -> None:
     thread_ts = event.get("thread_ts") or ts
     is_imessage = bool(event.get("is_imessage", False))
 
-    # Strip bot user mention (@AGY or <@Uxxxx>)
     clean_text = raw_text
     if BOT_USER_ID:
         clean_text = re.sub(rf"<@{BOT_USER_ID}>", "", clean_text).strip()
@@ -1447,7 +875,6 @@ async def process_user_prompt(event: Dict[str, Any], client: Any) -> None:
     if not clean_text:
         return
 
-    # Check for executive commands (!bearings, !learn, !ahoy, !wrapup, !update)
     cmd_token = clean_text.split()[0].lower() if clean_text.split() else ""
     if cmd_token in ("!bearings", "/bearings"):
         await handle_bearings_request(channel, thread_ts, ts, client)
@@ -1469,7 +896,7 @@ async def process_user_prompt(event: Dict[str, Any], client: Any) -> None:
     session_key = f"{channel}:{thread_ts}"
     session = sessions.get(session_key)
 
-    # 0. Memory Proposal Interactive Confirmation
+    # Memory Proposal Interactive Confirmation
     if session and getattr(session, "pending_memory_proposal", None):
         pending = session.pending_memory_proposal
         clean_lower = clean_text.strip().lower().rstrip(".!")
@@ -1503,106 +930,8 @@ async def process_user_prompt(event: Dict[str, Any], client: Any) -> None:
                 logger.error(f"Error rejecting memory proposal: {e}")
             return
 
-    # 1. Approval Relay: If agent is currently blocked waiting for interactive confirmation
-    if session and getattr(session, "status", None) == "blocked":
-        if is_approval_reply(clean_text):
-            # User approved: send 'y enter' to agent PTY stdin
-            logger.info(f"Relaying approval ('y enter') to agent {session.active_agent}...")
-            await herdr_client.run_cli(["agent", "send-keys", session.active_agent, "y", "enter"])
-            session.status = "working"
-            if is_imessage:
-                await client.chat_postMessage(channel=channel, text=normalize_for_bluebubbles("👍 Approval relayed. Continuing execution..."))
-            else:
-                await add_reacji(client, channel, ts, "gear")
-                await client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=sanitize_for_slack("👍 Relayed approval (`y`). Continuing..."))
-            return
-
-        elif is_rejection_reply(clean_text):
-            # User rejected: send 'n enter' to agent PTY stdin
-            logger.info(f"Relaying cancellation ('n enter') to agent {session.active_agent}...")
-            await herdr_client.run_cli(["agent", "send-keys", session.active_agent, "n", "enter"])
-            session.status = "idle"
-            if is_imessage:
-                await client.chat_postMessage(channel=channel, text=normalize_for_bluebubbles("❌ Cancellation relayed. Operation aborted."))
-            else:
-                await add_reacji(client, channel, ts, "x")
-                await client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=sanitize_for_slack("❌ Relayed cancellation (`n`). Operation aborted."))
-            return
-
-    # 2. Status Inquiry: If user asks for real-time status or running URLs
-    if session and is_status_inquiry(clean_text):
-        _, read_out, _ = await herdr_client.run_cli([
-            "agent", "read", session.active_agent,
-            "--lines", "30",
-            "--source", "recent-unwrapped"
-        ])
-        sanitized = sanitize_terminal_output(read_out, session.last_prompt)
-        artifacts = extract_operational_artifacts(read_out)
-        ports = extract_listening_ports(read_out)
-
-        urls = list(artifacts.get("urls", []))
-        if not urls and ports:
-            urls.append(f"http://localhost:{ports[0]}")
-
-        url_line = f"Live Endpoint: {urls[0]}\n" if urls else ""
-        clean_lines = [l for l in sanitized.splitlines() if l.strip()][-6:]
-        summary = "\n".join(clean_lines) or f"Agent `{session.active_agent}` is currently {session.status}."
-        msg = f"*Status Update (`{session.agent_name}`)*\n{url_line}```{summary}```"
-
-        if is_imessage:
-            await client.chat_postMessage(channel=channel, text=normalize_for_bluebubbles(msg))
-        else:
-            await client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=sanitize_for_slack(msg))
-        return
-
-    # 3. New Task Dispatch / Follow-Up Prompt to Herdr Pane (Non-verbal :gear: ingress)
-    if ts:
-        await add_reacji(client, channel, ts, "gear")
-
-    is_new_session = session_key not in sessions or sessions[session_key].status == "failed"
-
-    session = await ensure_session_agent(
-        session_key=session_key,
-        channel=channel,
-        thread_ts=thread_ts,
-        prompt=clean_text,
-        is_imessage=is_imessage,
-        client=client,
-        trigger_ts=ts
-    )
-
-    if session.status == "failed":
-        return
-
-    scoped_prompt = scope_server_commands(clean_text, session.target_cwd)
-    session.last_prompt = scoped_prompt
-
-    # Start living status card & out-of-band PTY telemetry observer if not active
-    if client and (not session.telemetry_observer or session.telemetry_observer.stop_event.is_set()):
-        session.telemetry_observer = SessionTelemetryObserver(
-            session=session,
-            client=client,
-            herdr_client=herdr_client,
-            poll_interval=1.0,
-            min_update_interval=1.5
-        )
-        session.telemetry_observer.start()
-
-    # If it is a follow-up prompt on an existing active session, submit via agent prompt
-    if not is_new_session:
-        session.status = "working"
-        session.has_worked = False  # Reset working flag for the follow-up turn
-        prompt_code, _, prompt_err = await herdr_client.run_cli([
-            "agent", "prompt", session.active_agent, scoped_prompt
-        ])
-        if prompt_code != 0:
-            logger.warning(f"herdr agent prompt returned code {prompt_code}: {prompt_err}")
-
-    # Launch background lifecycle monitor
-    if not session.monitor_task or session.monitor_task.done():
-        session.monitor_task = asyncio.create_task(
-            monitor_agent_lifecycle(session, client, trigger_ts=ts)
-        )
+    if ingress_gateway is not None:
+        await ingress_gateway.handle_message(event, client)
 
 
 
@@ -1827,7 +1156,7 @@ async def handle_file_shared_events(event: Dict[str, Any], client: AsyncWebClien
 
 @app.event("reaction_added")
 async def handle_reaction_added(event: Dict[str, Any], client: AsyncWebClient):
-    """Resolve persisted SQLite approvals or relay user reactions (👍, ❌) to blocked Herdr panes."""
+    """Resolve persisted SQLite ApprovalGate decisions via Slack reactions (👍, ❌)."""
     reaction = event.get("reaction", "")
     item = event.get("item", {})
     channel = item.get("channel", "")
@@ -1877,32 +1206,10 @@ async def handle_reaction_added(event: Dict[str, Any], client: AsyncWebClient):
         except Exception as exc:
             logger.debug(f"ApprovalGate reaction lookup warning: {exc}")
 
-    # Look up session by channel or approval_msg_ts
-    matched_session = None
-    for s in sessions.values():
-        if s.channel == channel and (s.approval_msg_ts == item_ts or s.thread_ts == item_ts):
-            matched_session = s
-            break
-
-    if not matched_session or matched_session.status != "blocked":
-        return
-
-    if reaction in ("thumbsup", "+1", "white_check_mark"):
-        logger.info(f"Relaying reaction approval ({reaction}) to agent {matched_session.active_agent}...")
-        await herdr_client.run_cli(["agent", "send-keys", matched_session.active_agent, "y", "enter"])
-        matched_session.status = "working"
-        await add_reacji(client, channel, item_ts, "gear")
-
-    elif reaction in ("thumbsdown", "-1", "x", "octagonal_sign"):
-        logger.info(f"Relaying reaction cancellation ({reaction}) to agent {matched_session.active_agent}...")
-        await herdr_client.run_cli(["agent", "send-keys", matched_session.active_agent, "n", "enter"])
-        matched_session.status = "idle"
-        await add_reacji(client, channel, item_ts, "x")
-
 
 @app.action("approve_action")
 async def handle_button_approve(ack, body, client):
-    """Handle interactive Block Kit Approve button click (persisted ApprovalGate + session relay)."""
+    """Handle interactive Block Kit Approve button click (persisted ApprovalGate)."""
     await ack()
     channel = body.get("channel", {}).get("id")
     msg = body.get("message", {})
@@ -1910,7 +1217,6 @@ async def handle_button_approve(ack, body, client):
     thread_ts = msg.get("thread_ts") or message_ts
     actions = body.get("actions", [])
     action_value = actions[0].get("value") if actions else ""
-    session_key = action_value or f"{channel}:{thread_ts}"
     slack_user_id = (body.get("user") or {}).get("id")
 
     try:
@@ -1941,27 +1247,10 @@ async def handle_button_approve(ack, body, client):
     except Exception as exc:
         logger.debug(f"ApprovalGate approve button warning: {exc}")
 
-    matched_session = sessions.get(session_key)
-    if not matched_session:
-        for s in sessions.values():
-            if s.channel == channel and (s.approval_msg_ts == message_ts or s.thread_ts == thread_ts):
-                matched_session = s
-                break
-
-    if matched_session and matched_session.status == "blocked":
-        logger.info(f"Relaying button approval to agent {matched_session.active_agent}...")
-        await herdr_client.run_cli(["agent", "send-keys", matched_session.active_agent, "y", "enter"])
-        matched_session.status = "working"
-        await client.chat_postMessage(
-            channel=channel,
-            thread_ts=thread_ts,
-            text=sanitize_for_slack("*Approved 👍. Continuing execution...*")
-        )
-
 
 @app.action("reject_action")
 async def handle_button_reject(ack, body, client):
-    """Handle interactive Block Kit Reject button click (persisted ApprovalGate + session relay)."""
+    """Handle interactive Block Kit Reject button click (persisted ApprovalGate)."""
     await ack()
     channel = body.get("channel", {}).get("id")
     msg = body.get("message", {})
@@ -1969,7 +1258,6 @@ async def handle_button_reject(ack, body, client):
     thread_ts = msg.get("thread_ts") or message_ts
     actions = body.get("actions", [])
     action_value = actions[0].get("value") if actions else ""
-    session_key = action_value or f"{channel}:{thread_ts}"
     slack_user_id = (body.get("user") or {}).get("id")
 
     try:
@@ -1999,23 +1287,6 @@ async def handle_button_reject(ack, body, client):
             return
     except Exception as exc:
         logger.debug(f"ApprovalGate reject button warning: {exc}")
-
-    matched_session = sessions.get(session_key)
-    if not matched_session:
-        for s in sessions.values():
-            if s.channel == channel and (s.approval_msg_ts == message_ts or s.thread_ts == thread_ts):
-                matched_session = s
-                break
-
-    if matched_session and matched_session.status == "blocked":
-        logger.info(f"Relaying button rejection to agent {matched_session.active_agent}...")
-        await herdr_client.run_cli(["agent", "send-keys", matched_session.active_agent, "n", "enter"])
-        matched_session.status = "idle"
-        await client.chat_postMessage(
-            channel=channel,
-            thread_ts=thread_ts,
-            text=sanitize_for_slack("*Cancelled ❌. Operation aborted.*")
-        )
 
 
 # ------------------------------------------------------------------------------
@@ -2341,7 +1612,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
 
 
 async def main(args: Optional[argparse.Namespace] = None):
-    logger.info("Starting First Mate 2.0 Ingress Gateway (Herdr Runtime)...")
+    logger.info("Starting Golem Ingress Gateway (ACP + SSH/Tailscale Runtime)...")
     if args is None:
         args = parse_args()
 
@@ -2395,20 +1666,7 @@ async def main(args: Optional[argparse.Namespace] = None):
     # Start The Nose 24/7 Evergreen Health Sentinel coroutine
     sentinel_task = nose_sentinel.start()
     logger.info("The Nose 24/7 Fleet Health Sentinel active.")
-
-    try:
-        killed = await cleanup_rogue_servers()
-        if killed:
-            logger.info(f"Cleaned up {len(killed)} rogue background server(s) on startup: {killed}")
-    except Exception as e:
-        logger.debug(f"Startup rogue server cleanup: {e}")
-
-    try:
-        await fleet.ensure_server()
-        await fleet.ensure_topology()
-        logger.info(f"Herdr fleet active: {list(fleet.topology.keys())}")
-    except Exception as e:
-        logger.error(f"Herdr fleet initialization warning: {e}")
+    logger.info(f"Golem SSH/Tailscale fleet configured: {list(fleet.topology.keys())}")
 
     try:
         auth_info = await app.client.auth_test()
@@ -2531,10 +1789,9 @@ def cli() -> None:
 
 
 __all__ = [
-    # First Mate 2.0 Core Singletons
+    # Core Singletons
     "session_router",
     "ingress_gateway",
-    "dual_pane_harness",
     "nose_sentinel",
     # CLI Entrypoints
     "main",
@@ -2544,7 +1801,7 @@ __all__ = [
     "start_webui_server",
     "stop_webui_server",
     "webui_broadcast",
-    # Legacy Global State Registries
+    # Session & Compatibility Registries
     "sessions",
     "agent_name_to_session",
     "pending_alignment",
@@ -2553,11 +1810,8 @@ __all__ = [
     "active_tasks",
     "active_subprocesses",
     "workspace_locks",
-    # Legacy Classes
     "GatewaySession",
-    # Legacy Functions & Shims
-    "ensure_session_agent",
-    "init_dual_pane_workspace",
+    # Utilities
     "resolve_target_directory",
     "scope_server_commands",
     "normalize_for_bluebubbles",
@@ -2568,8 +1822,6 @@ __all__ = [
     "handle_reaction_added",
     "handle_file_shared_events",
     "fetch_recent_thread_context",
-    "monitor_agent_lifecycle",
-    "post_completion_briefing",
     "split_message_boundary_aware",
     "sanitize_for_slack",
     "should_process_ingress_event",
@@ -2584,11 +1836,7 @@ __all__ = [
     "handle_slash_command",
     # Clients & Instances
     "app",
-    "herdr_client",
-    "client_herdr",
     "fleet",
-    "herdr",
-    "supervisor",
     # Constants
     "HOST_DIR",
     "PROJECT_ROOT",

@@ -107,227 +107,6 @@ class TestThinIngressGateway(unittest.IsolatedAsyncioTestCase):
         self.assertIn("❌", normalized)
         self.assertNotIn(":white_check_mark:", normalized)
 
-    async def test_dispatch_user_request_spawns_herdr_workspace_and_prompts_agy(self):
-        """Verify new user request creates Herdr workspace, starts Antigravity CLI, and prompts agent."""
-        client = AsyncMock()
-        client.reactions_add = AsyncMock()
-        client.reactions_remove = AsyncMock()
-        client.chat_postMessage = AsyncMock(return_value={"ts": "100.001"})
-
-        event = {
-            "channel": "C12345",
-            "ts": "100.001",
-            "thread_ts": "100.001",
-            "text": "build a quick prototype counter in sandbox",
-            "is_imessage": False
-        }
-
-        mock_ws_output = json.dumps({
-            "result": {
-                "workspace": {"workspace_id": "w9"},
-                "root_pane": {"pane_id": "w9:p1"}
-            }
-        })
-
-        mock_ready_agent = json.dumps({
-            "result": {
-                "agent": {
-                    "interactive_ready": True,
-                    "agent_status": "idle"
-                }
-            }
-        })
-
-        with patch.object(app.herdr_client, "run_cli", new_callable=AsyncMock) as mock_cli:
-            mock_cli.side_effect = [
-                (0, mock_ws_output, ""),  # workspace create
-                (0, "started", ""),       # agent start --kind agy --pane w9:p1
-                (0, mock_ready_agent, ""),# agent get (readiness check)
-                (0, "prompted", ""),      # agent prompt fm-100001 <prompt>
-            ]
-
-            await process_user_prompt(event, client)
-
-            # Verification:
-            # 1. Herdr workspace create was called
-            self.assertEqual(mock_cli.call_args_list[0][0][0][:2], ["workspace", "create"])
-            # 2. Antigravity CLI started cleanly with zero trailing prompt arguments
-            self.assertEqual(mock_cli.call_args_list[1][0][0], ["agent", "start", "fm-100001", "--kind", "agy", "--pane", "w9:p1"])
-            # 3. Prompt dispatched via herdr agent prompt after readiness
-            self.assertEqual(mock_cli.call_args_list[3][0][0][:3], ["agent", "prompt", "fm-100001"])
-
-            # Session registered
-            session_key = "C12345:100.001"
-            self.assertIn(session_key, sessions)
-            self.assertEqual(sessions[session_key].status, "starting")
-            if sessions[session_key].monitor_task and not sessions[session_key].monitor_task.done():
-                sessions[session_key].monitor_task.cancel()
-
-    async def test_followup_prompt_uses_agent_prompt(self):
-        """Verify subsequent prompts in an existing session use herdr agent prompt."""
-        client = AsyncMock()
-        client.reactions_add = AsyncMock()
-        session_key = "C12345:100.001"
-        session = GatewaySession(
-            session_key=session_key,
-            agent_name="fm-100001",
-            target_cwd="/Users/hermes/projects/sandbox/100001",
-            channel="C12345",
-            thread_ts="100.001"
-        )
-        sessions[session_key] = session
-
-        event = {
-            "channel": "C12345",
-            "ts": "100.002",
-            "thread_ts": "100.001",
-            "text": "add a reset button to the counter",
-            "is_imessage": False
-        }
-
-        with patch.object(app.herdr_client, "run_cli", new_callable=AsyncMock) as mock_cli:
-            mock_cli.return_value = (0, "prompted", "")
-            await process_user_prompt(event, client)
-
-            self.assertEqual(mock_cli.call_args_list[0][0][0][:3], ["agent", "prompt", "fm-100001"])
-            self.assertEqual(session.status, "working")
-
-    async def test_interactive_approval_relay_sends_y_enter_to_herdr_pane(self):
-        """Verify user approving a blocked agent relays 'y enter' directly to Herdr pane stdin."""
-        session_key = "C12345:200.001"
-        session = GatewaySession(
-            session_key=session_key,
-            agent_name="fm-test-agent",
-            target_cwd="/Users/hermes/projects/sandbox/test",
-            channel="C12345",
-            thread_ts="200.001"
-        )
-        session.status = "blocked"
-        sessions[session_key] = session
-
-        client = AsyncMock()
-        client.chat_postMessage = AsyncMock()
-
-        # Carl replies "go" or "approve"
-        event = {
-            "channel": "C12345",
-            "ts": "200.002",
-            "thread_ts": "200.001",
-            "text": "approve",
-            "is_imessage": False
-        }
-
-        with patch.object(app.herdr_client, "run_cli", new_callable=AsyncMock) as mock_cli:
-            mock_cli.return_value = (0, "ok", "")
-
-            await process_user_prompt(event, client)
-
-            # Verification: executed herdr agent send-keys fm-test-agent y enter
-            mock_cli.assert_called_once_with(["agent", "send-keys", "fm-test-agent", "y", "enter"])
-            self.assertEqual(session.status, "working")
-
-    async def test_interactive_rejection_relay_sends_n_enter_to_herdr_pane(self):
-        """Verify user rejecting a blocked agent relays 'n enter' directly to Herdr pane stdin."""
-        session_key = "C12345:300.001"
-        session = GatewaySession(
-            session_key=session_key,
-            agent_name="fm-test-agent",
-            target_cwd="/Users/hermes/projects/sandbox/test",
-            channel="C12345",
-            thread_ts="300.001"
-        )
-        session.status = "blocked"
-        sessions[session_key] = session
-
-        client = AsyncMock()
-        client.chat_postMessage = AsyncMock()
-
-        # Carl replies "abort" or "cancel"
-        event = {
-            "channel": "C12345",
-            "ts": "300.002",
-            "thread_ts": "300.001",
-            "text": "abort",
-            "is_imessage": False
-        }
-
-        with patch.object(app.herdr_client, "run_cli", new_callable=AsyncMock) as mock_cli:
-            mock_cli.return_value = (0, "ok", "")
-
-            await process_user_prompt(event, client)
-
-            # Verification: executed herdr agent send-keys fm-test-agent n enter
-            mock_cli.assert_called_once_with(["agent", "send-keys", "fm-test-agent", "n", "enter"])
-            self.assertEqual(session.status, "idle")
-
-    async def test_reaction_approval_relays_y_enter_to_herdr_pane(self):
-        """Verify Slack reaction 👍 on approval card relays 'y enter' to Herdr pane stdin."""
-        session_key = "C12345:400.001"
-        session = GatewaySession(
-            session_key=session_key,
-            agent_name="fm-test-agent",
-            target_cwd="/Users/hermes/projects/sandbox/test",
-            channel="C12345",
-            thread_ts="400.001"
-        )
-        session.status = "blocked"
-        session.approval_msg_ts = "400.002"
-        sessions[session_key] = session
-
-        client = AsyncMock()
-        reaction_event = {
-            "reaction": "thumbsup",
-            "item": {"channel": "C12345", "ts": "400.002"}
-        }
-
-        with patch.object(app.herdr_client, "run_cli", new_callable=AsyncMock) as mock_cli:
-            mock_cli.return_value = (0, "ok", "")
-
-            await handle_reaction_added(reaction_event, client)
-
-            mock_cli.assert_called_once_with(["agent", "send-keys", "fm-test-agent", "y", "enter"])
-            self.assertEqual(session.status, "working")
-
-    async def test_live_status_inquiry_reads_herdr_scrollback_without_ungrounded_promises(self):
-        """Verify 'what's the URL?' reads herdr agent scrollback and extracts running ports immediately."""
-        session_key = "C12345:500.001"
-        session = GatewaySession(
-            session_key=session_key,
-            agent_name="fm-test-agent",
-            target_cwd="/Users/hermes/projects/sandbox/test",
-            channel="C12345",
-            thread_ts="500.001"
-        )
-        session.status = "working"
-        sessions[session_key] = session
-
-        client = AsyncMock()
-        client.chat_postMessage = AsyncMock()
-
-        event = {
-            "channel": "C12345",
-            "ts": "500.002",
-            "thread_ts": "500.001",
-            "text": "what's the URL?",
-            "is_imessage": False
-        }
-
-        mock_scrollback = "Serving HTTP on 0.0.0.0 port 51723 ...\nAvailable at http://127.0.0.1:51723"
-
-        with patch.object(app.herdr_client, "run_cli", new_callable=AsyncMock) as mock_cli:
-            mock_cli.return_value = (0, mock_scrollback, "")
-
-            await process_user_prompt(event, client)
-
-            mock_cli.assert_called_once_with([
-                "agent", "read", "fm-test-agent", "--lines", "30", "--source", "recent-unwrapped"
-            ])
-
-            client.chat_postMessage.assert_called_once()
-            reply = client.chat_postMessage.call_args[1]["text"]
-            self.assertIn("http://127.0.0.1:51723", reply)
-            self.assertNotIn("retrieving it now", reply.lower())
-
     async def test_ignores_channel_message_without_mention(self):
         """Channel message without @AGY is ignored and does not react."""
         client = AsyncMock()
@@ -971,8 +750,7 @@ class TestThinIngressGateway(unittest.IsolatedAsyncioTestCase):
         with patch("app.webui_server", None), \
              patch("app.ingress_gateway", None), \
              patch("asyncio.create_subprocess_exec") as mock_exec, \
-             patch("herdr_fleet.HerdrFleet.refresh_fleet_herdr", AsyncMock(return_value=[{"node": "hermes", "status": "ACTIVE"}])), \
-             patch("herdr_fleet.HerdrFleet.update_fleet_agy", AsyncMock(return_value=[{"node": "hermes", "status": "UP_TO_DATE"}])):
+             patch("golem.fleet.FleetManager.update_fleet_agy", AsyncMock(return_value=[{"node": "hermes", "status": "UP_TO_DATE"}])):
             mock_proc = MagicMock()
             mock_proc.returncode = 0
             mock_proc.communicate = AsyncMock(return_value=(b"OK", b""))
@@ -1010,6 +788,10 @@ class TestThinIngressGateway(unittest.IsolatedAsyncioTestCase):
             posted_text = mock_post.call_args[0][3]
             self.assertIn("Update:", posted_text)
             mock_task.assert_called_once()
+            # Close the unawaited reload coroutine passed to the mocked create_task
+            coro = mock_task.call_args[0][0]
+            if hasattr(coro, "close"):
+                coro.close()
 
 
 if __name__ == "__main__":

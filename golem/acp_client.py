@@ -4,7 +4,7 @@ golem/acp_client.py
 Shared asynchronous JSON-RPC 2.0 Agent Client Protocol (ACP) client and
 process-wide cross-pool quota exhaustion registry for Hands, Mouth, Eyes, and Nose.
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ from typing import Any, AsyncGenerator, Awaitable, Callable, Deque, Dict, List, 
 
 logger = logging.getLogger("Golem.ACPClient")
 
-LINEAGE = "Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh."
+LINEAGE = "Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale."
 
 # Matches AGY / upstream quota-exhaustion failures (subscription quota, 429, RESOURCE_EXHAUSTED, etc.).
 QUOTA_ERROR_PATTERN = re.compile(
@@ -167,42 +167,63 @@ def resolve_acp_command(
         env_cmd = (os.environ.get("GOLEM_CLAUDE_CODE_ACP_CMD") or os.environ.get("CLAUDE_CODE_ACP_CMD") or "").strip()
         if env_cmd:
             return shlex.split(env_cmd)
-        bin_path = (
-            explicit_bin
-            or os.environ.get("CLAUDE_CODE_BIN")
-            or shutil.which("claude-code-acp")
-            or shutil.which("claude")
-        )
+        explicit_bin_path = (explicit_bin or os.environ.get("CLAUDE_CODE_BIN") or "").strip()
+        if explicit_bin_path and os.path.exists(explicit_bin_path):
+            if os.path.basename(explicit_bin_path).endswith(".py") or "mock_acp_server" in explicit_bin_path:
+                return [sys.executable, explicit_bin_path]
+            return [explicit_bin_path, "acp"] if os.path.basename(explicit_bin_path) == "claude" else [explicit_bin_path]
+        mock_srv = _mock_acp_server_path()
+        if _is_test_mode() and mock_srv.is_file():
+            return [sys.executable, str(mock_srv)]
+        bin_path = shutil.which("claude-code-acp") or shutil.which("claude")
         if bin_path and os.path.exists(bin_path):
             if os.path.basename(bin_path).endswith(".py") or "mock_acp_server" in bin_path:
                 return [sys.executable, bin_path]
             return [bin_path, "acp"] if os.path.basename(bin_path) == "claude" else [bin_path]
-        mock_srv = _mock_acp_server_path()
-        if _is_test_mode() and mock_srv.is_file():
-            return [sys.executable, str(mock_srv)]
         raise FileNotFoundError(
             "Claude Code ACP binary not found (set CLAUDE_CODE_ACP_CMD or CLAUDE_CODE_BIN)."
         )
 
-    if eng == "opencode":
+    if eng in ("opencode", "opencode-dev"):
         env_cmd = (os.environ.get("GOLEM_OPENCODE_ACP_CMD") or os.environ.get("OPENCODE_ACP_CMD") or "").strip()
         if env_cmd:
             return shlex.split(env_cmd)
-        bin_path = (
-            explicit_bin
-            or os.environ.get("OPENCODE_BIN")
-            or shutil.which("opencode")
-            or os.path.expanduser("~/.local/bin/opencode")
-        )
+        explicit_bin_path = (explicit_bin or os.environ.get("OPENCODE_BIN") or "").strip()
+        if explicit_bin_path and os.path.exists(explicit_bin_path):
+            if os.path.basename(explicit_bin_path).endswith(".py") or "mock_acp_server" in explicit_bin_path:
+                return [sys.executable, explicit_bin_path]
+            return [explicit_bin_path, "acp"]
+        mock_srv = _mock_acp_server_path()
+        if _is_test_mode() and mock_srv.is_file():
+            return [sys.executable, str(mock_srv)]
+        bin_path = shutil.which("opencode") or os.path.expanduser("~/.local/bin/opencode")
         if bin_path and os.path.exists(bin_path):
             if os.path.basename(bin_path).endswith(".py") or "mock_acp_server" in bin_path:
                 return [sys.executable, bin_path]
             return [bin_path, "acp"]
+        raise FileNotFoundError(
+            "OpenCode ACP binary not found (set OPENCODE_ACP_CMD or OPENCODE_BIN)."
+        )
+
+    if eng in ("hermes", "hermes-worker", "hermes_agent"):
+        env_cmd = (os.environ.get("GOLEM_HERMES_ACP_CMD") or os.environ.get("HERMES_ACP_CMD") or "").strip()
+        if env_cmd:
+            return shlex.split(env_cmd)
+        explicit_bin_path = (explicit_bin or os.environ.get("HERMES_BIN") or "").strip()
+        if explicit_bin_path and os.path.exists(explicit_bin_path):
+            if os.path.basename(explicit_bin_path).endswith(".py") or "mock_acp_server" in explicit_bin_path:
+                return [sys.executable, explicit_bin_path]
+            return [explicit_bin_path, "acp"]
         mock_srv = _mock_acp_server_path()
         if _is_test_mode() and mock_srv.is_file():
             return [sys.executable, str(mock_srv)]
+        bin_path = shutil.which("hermes") or os.path.expanduser("~/.local/bin/hermes")
+        if bin_path and os.path.exists(bin_path):
+            if os.path.basename(bin_path).endswith(".py") or "mock_acp_server" in bin_path:
+                return [sys.executable, bin_path]
+            return [bin_path, "acp"]
         raise FileNotFoundError(
-            "OpenCode ACP binary not found (set OPENCODE_ACP_CMD or OPENCODE_BIN)."
+            "Hermes ACP binary not found (set HERMES_ACP_CMD or HERMES_BIN)."
         )
 
     # Default Antigravity ACP (`agy acp`)

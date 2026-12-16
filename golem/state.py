@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 
 golem/state.py
 SQLite WAL Task Ledger & Startup Reconciliation:
@@ -26,6 +26,31 @@ logger = logging.getLogger("Golem.State")
 
 DEFAULT_STATE_DIR = os.path.expanduser("~/.golem/state")
 DEFAULT_DB_PATH = os.path.join(DEFAULT_STATE_DIR, "tasks.db")
+_TEST_FALLBACK_DB_PATH: Optional[str] = None
+
+
+def _resolve_default_db_path() -> str:
+    """Resolve TaskLedger DB path, diverting to a temp directory during tests if GOLEM_STATE_DB is unset."""
+    global _TEST_FALLBACK_DB_PATH
+    env_db = os.environ.get("GOLEM_STATE_DB") or os.environ.get("TASKS_DB_PATH")
+    if env_db:
+        return env_db
+    in_test = (
+        os.environ.get("GOLEM_TEST_MODE") == "1"
+        or os.environ.get("FIRSTMATE_TEST_MODE") == "1"
+        or "pytest" in sys.modules
+        or "unittest" in sys.modules
+    )
+    if in_test:
+        if _TEST_FALLBACK_DB_PATH is None:
+            import atexit
+            import shutil
+            import tempfile
+            tmp_dir = tempfile.mkdtemp(prefix="golem_test_state_")
+            atexit.register(shutil.rmtree, tmp_dir, True)
+            _TEST_FALLBACK_DB_PATH = os.path.join(tmp_dir, "tasks.db")
+        return _TEST_FALLBACK_DB_PATH
+    return DEFAULT_DB_PATH
 
 
 class TaskLedger:
@@ -35,9 +60,7 @@ class TaskLedger:
     """
 
     def __init__(self, db_path: Optional[str] = None):
-        self.db_path = os.path.abspath(
-            db_path or os.environ.get("GOLEM_STATE_DB") or DEFAULT_DB_PATH
-        )
+        self.db_path = os.path.abspath(db_path or _resolve_default_db_path())
         self._init_db()
 
     def _ensure_permissions(self) -> None:

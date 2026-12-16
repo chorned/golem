@@ -7,8 +7,7 @@ import time
 import unittest
 
 from golem.drivers.antigravity import AntigravityDriver
-from golem.runner import (
-    RunnerExecutor,
+from golem.process_utils import (
     async_reap_process_tree,
     read_stream_with_teardown,
     reap_process_tree,

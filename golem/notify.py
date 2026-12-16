@@ -13,7 +13,7 @@ Thread Continuity Architecture:
 - iMessage: Posts message via BlueBubbles API to Carl's chat GUID, captures dispatched `guid`,
   and persists it in BlueBubbles conversation history (~/.gemini/golem/imessage_history).
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 
 from __future__ import annotations

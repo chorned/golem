@@ -7,7 +7,7 @@ and branch pruning without requiring Carl to manage git manually.
 Recognizes the secondary GitHub machine account on `desktop-pc` for worker PR authorship
 and branch protection reviews.
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 
 import os

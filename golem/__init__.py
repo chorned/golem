@@ -1,7 +1,7 @@
 """
 golem: Autonomous Fleet Chief of Staff.
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 from __future__ import annotations
 
@@ -10,20 +10,14 @@ import importlib.abc
 import importlib.util
 import sys
 
-__version__ = "2.1.0"
-LINEAGE = "Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh."
+__version__ = "2.2.0"
+LINEAGE = "Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale."
 
 _LEGACY_ROOT_MODULES = frozenset({
-    "agent_core",
     "bluebubbles_transport",
     "github_manager",
-    "herdr_client",
-    "herdr_fleet",
-    "herdr_tools",
     "memory_manager",
     "normalizer",
-    "supervisor",
-    "telemetry_observer",
 })
 
 
@@ -69,11 +63,11 @@ from . import calibration
 from . import drivers
 from . import acp_client
 
-from . import harness
-from . import runner
+from . import fleet
+from . import invariants
+from . import process_utils
 from . import delegation
 from . import buffer
-from . import mesh
 
 from . import bus
 from . import eyes
@@ -99,15 +93,20 @@ from .ingress import IngressGateway
 from .router import SessionRouter
 from .session import SessionHandle, SessionState
 from .mouth import generate_mouth_response, get_mouth_model
-from .harness import DualPaneHarness
-from .runner import RunnerExecutor, ExecutionHandle
+from .fleet import FleetManager
+from .invariants import get_preflight_node_invariants
+from .process_utils import (
+    reap_process_tree,
+    async_reap_process_tree,
+    read_stream_with_teardown,
+)
 from .bus import ShoulderTapEventBus, ShoulderTapAlert, get_default_event_bus
 from .eyes import EyesTaskObserver
 from .nose import NoseSentinel
 from .normalizer import sanitize_for_slack, transpile_markdown_to_mrkdwn
 from .chunker import split_message_boundary_aware
 from .delegation import WorkerDelegator
-from .drivers import BaseAgentDriver, AntigravityDriver, AcpAgentDriver
+from .drivers import BaseAgentDriver, AntigravityDriver, AcpAgentDriver, HermesDriver
 from .protocol import (
     AgentEvent,
     AgentEventType,
@@ -146,11 +145,11 @@ __all__ = [
     "calibration",
     "drivers",
     "acp_client",
-    "harness",
-    "runner",
+    "fleet",
+    "invariants",
+    "process_utils",
     "delegation",
     "buffer",
-    "mesh",
     "bus",
     "eyes",
     "nose",
@@ -169,9 +168,11 @@ __all__ = [
     "SessionRouter",
     "SessionHandle",
     "SessionState",
-    "DualPaneHarness",
-    "RunnerExecutor",
-    "ExecutionHandle",
+    "FleetManager",
+    "get_preflight_node_invariants",
+    "reap_process_tree",
+    "async_reap_process_tree",
+    "read_stream_with_teardown",
     "ShoulderTapEventBus",
     "ShoulderTapAlert",
     "get_default_event_bus",
@@ -184,30 +185,19 @@ __all__ = [
     "BaseAgentDriver",
     "AntigravityDriver",
     "AcpAgentDriver",
+    "HermesDriver",
 ]
 
 # Consolidated root modules (exposed both as golem.<mod> and top-level <mod>)
-from . import herdr_client
-from . import herdr_fleet
-from . import herdr_tools
 from . import github_manager
 from . import memory_manager
-from . import supervisor
-from . import telemetry_observer
 from . import bluebubbles_transport
-from . import agent_core
 
 for _legacy_name, _legacy_mod in (
-    ("agent_core", agent_core),
     ("bluebubbles_transport", bluebubbles_transport),
     ("github_manager", github_manager),
-    ("herdr_client", herdr_client),
-    ("herdr_fleet", herdr_fleet),
-    ("herdr_tools", herdr_tools),
     ("memory_manager", memory_manager),
     ("normalizer", normalizer),
-    ("supervisor", supervisor),
-    ("telemetry_observer", telemetry_observer),
 ):
     sys.modules[_legacy_name] = _legacy_mod
 

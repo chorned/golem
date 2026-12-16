@@ -44,7 +44,7 @@ PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__
 if PROJECT_DIR not in sys.path:
     sys.path.insert(0, PROJECT_DIR)
 
-LINEAGE_INVARIANT = "Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh."
+LINEAGE_INVARIANT = "Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale."
 
 try:
     import golem
@@ -523,105 +523,41 @@ class TestTier5WorkerSwitchingAndTeardownLoad(unittest.IsolatedAsyncioTestCase):
 
     async def test_worker_delegator_concurrent_switching(self):
         """
-        Concurrently execute handoff requests across different workers,
-        verifying routing accuracy under concurrent dispatch.
+        Concurrently execute handoff requests across different ACP workers,
+        verifying routing accuracy under concurrent dispatch with zero Herdr dependencies.
         """
         from golem.execution.delegation import WorkerDelegator
+        from golem.protocol import FinishEvent
 
-        mock_herdr = AsyncMock()
-        mock_herdr.run_cli.return_value = (
-            0,
-            json.dumps({"result": {"worktree": {"path": "/tmp/test"}}, "output": "worker done"}),
-            "",
+        class _FastMockDriver:
+            def __init__(self, engine: str):
+                self.engine = engine
+
+            async def start(self):
+                return None
+
+            async def terminate_session(self):
+                return None
+
+            async def send_turn(self, prompt: str):
+                await asyncio.sleep(0.005)
+                yield FinishEvent(status="SUCCESS", response=f"{self.engine} ok")
+
+        delegator = WorkerDelegator(
+            base_repo=PROJECT_DIR,
+            driver_factory=lambda engine, cwd, **kw: _FastMockDriver(engine),
         )
-        delegator = WorkerDelegator(herdr_client=mock_herdr)
-
-        routed_workers = []
-
-        async def mock_execute_agy(*args, **kwargs):
-            await asyncio.sleep(0.005)
-            routed_workers.append("agy")
-            return {"status": "completed", "worker": "agy", "output": "agy ok"}
-
-        delegator._execute_agy_hand = mock_execute_agy
 
         tasks = []
         workers = ["agy", "opencode", "hermes", "antigravity", "opencode-dev", "hermes-worker"]
         for i in range(30):
             w = workers[i % len(workers)]
-            tasks.append(delegator.handoff(worker=w, task=f"task_{i}", cwd="/Users/hermes"))
+            tasks.append(delegator.handoff(worker=w, task=f"task_{i}", cwd=PROJECT_DIR, isolate_branch=False))
 
         results = await asyncio.gather(*tasks)
         self.assertEqual(len(results), 30)
         for r in results:
             self.assertEqual(r.get("status"), "completed")
-
-    async def test_dual_pane_harness_concurrent_provisioning_and_teardown(self):
-        """
-        Verify that DualPaneHarness provisions and tears down 20 workspaces concurrently
-        with complete idempotency and zero race conditions.
-        """
-        from golem.execution.harness import DualPaneHarness
-
-        mock_herdr = AsyncMock()
-        mock_herdr.run_cli.return_value = (0, json.dumps({"result": {"workspace": {"workspace_id": "ws-1"}}}), "")
-
-        harness = DualPaneHarness(herdr_client=mock_herdr)
-
-        # 1. Concurrent provisioning
-        num_workspaces = 20
-        prov_tasks = [
-            harness.provision_dual_pane(session_id=f"session-adv-{i}", cwd="/Users/hermes")
-            for i in range(num_workspaces)
-        ]
-        results = await asyncio.gather(*prov_tasks)
-        self.assertEqual(len(results), num_workspaces)
-        self.assertEqual(len(harness.active_workspaces), num_workspaces)
-
-        # 2. Concurrent teardown
-        teardown_tasks = [
-            harness.teardown(session_id=f"session-adv-{i}")
-            for i in range(num_workspaces)
-        ]
-        await asyncio.gather(*teardown_tasks)
-        self.assertEqual(len(harness.active_workspaces), 0)
-
-        # 3. Idempotent teardown on already-closed workspaces
-        await harness.teardown(session_id="session-adv-0")
-
-        # 4. Teardown on non-existent workspace ID
-        await harness.teardown(session_id="non-existent-session-id")
-
-    async def test_runner_executor_yield_and_execution_handle(self):
-        """
-        Verify that RunnerExecutor yields non-blocking ExecutionHandle on timeout
-        and validates handle properties.
-        """
-        from golem.execution.runner import RunnerExecutor, ExecutionHandle
-
-        executor = RunnerExecutor()
-        try:
-            # 1. Empty command returns error handle
-            empty_handle = await executor.run_command(pane="runner", command="")
-            self.assertEqual(empty_handle.status, "error")
-            self.assertIn("required", empty_handle.message.lower())
-
-            # 2. ExecutionHandle dict compatibility
-            handle = ExecutionHandle(
-                status="running",
-                pane="runner",
-                command="sleep 10",
-                pid=12345,
-                message="Running in Pane 2",
-            )
-            self.assertEqual(handle["status"], "running")
-            self.assertEqual(handle.get("pid"), 12345)
-            self.assertTrue("command" in handle)
-            d = handle.to_dict()
-            self.assertEqual(d["status"], "running")
-            self.assertEqual(d["pid"], 12345)
-        finally:
-            await executor.async_close()
 
 
 # ===========================================================================

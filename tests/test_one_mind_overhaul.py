@@ -42,7 +42,7 @@ from golem.mouth import (
     build_mouth_system_instruction,
 )
 from golem.router import SessionRouter
-from golem.execution.runner import ExecutionHandle
+from golem.process_utils import ExecutionHandle
 
 
 class MockSlackClient:

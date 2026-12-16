@@ -42,7 +42,6 @@ from golem.agent.calibration import (
     get_calibration_rules,
     build_calibrated_system_prompt,
 )
-import agent_core
 
 
 class TestAgentEventProtocol(IsolatedAsyncioTestCase):
@@ -695,31 +694,8 @@ class TestHeadlessAgentAdapter(IsolatedAsyncioTestCase):
             await adapter.stop()
 
 
-class TestAgentCoreShim(IsolatedAsyncioTestCase):
-    """Verify backwards-compatibility shim in agent_core re-exports M2 components cleanly."""
-
-    def test_agent_core_reexports(self):
-        """Confirm all M2 classes and functions are accessible via agent_core."""
-        self.assertTrue(hasattr(agent_core, "AgentEvent"))
-        self.assertTrue(hasattr(agent_core, "TextDeltaEvent"))
-        self.assertTrue(hasattr(agent_core, "StatusUpdateEvent"))
-        self.assertTrue(hasattr(agent_core, "ToolStartEvent"))
-        self.assertTrue(hasattr(agent_core, "ToolEndEvent"))
-        self.assertTrue(hasattr(agent_core, "AwaitingInputEvent"))
-        self.assertTrue(hasattr(agent_core, "FinishEvent"))
-        self.assertTrue(hasattr(agent_core, "HeadlessAgentAdapter"))
-        self.assertTrue(hasattr(agent_core, "CALIBRATION_PROMPT"))
-        self.assertTrue(hasattr(agent_core, "build_calibrated_system_prompt"))
-
-    def test_agent_core_legacy_remains_intact(self):
-        """Confirm legacy ChiefOfStaff, build_system_prompt, and format_for_slack are intact."""
-        self.assertTrue(hasattr(agent_core, "ChiefOfStaff"))
-        self.assertTrue(hasattr(agent_core, "build_system_prompt"))
-        self.assertTrue(hasattr(agent_core, "format_for_slack"))
-        prompt = agent_core.build_system_prompt()
-        self.assertIn("Chief of Staff", prompt)
-        formatted = agent_core.format_for_slack("**test**")
-        self.assertEqual(formatted, "*test*")
+class TestAgentModuleShims(IsolatedAsyncioTestCase):
+    """Verify golem.agent.events and golem.agent.prompts module shims."""
 
     def test_module_shims_events_and_prompts(self):
         """Verify golem.agent.events and golem.agent.prompts shims match PROJECT.md."""

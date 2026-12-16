@@ -1,6 +1,6 @@
 <!--
 Lineage Invariant:
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 -->
 
 ## Summary of Changes
@@ -15,7 +15,7 @@ Provide a brief summary of the changes made and the motivation behind them.
 
 ## Architecture & Contract Checklist
 - [ ] **Dual-Layer Shim Invariant Maintained:** Any new `golem/` modules have matching static mirrors in `golem/`.
-- [ ] **Lineage Invariant:** New module headers and docstrings embed the lineage invariant: *"Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh."*
+- [ ] **Lineage Invariant:** New module headers and docstrings embed the lineage invariant: *"Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale."*
 - [ ] **Tests Added / Updated:** Comprehensive unit tests covering changed behavior.
 - [ ] **Test Suite Green:** All tests pass locally (`python3 -m unittest discover tests`).
 - [ ] **Zero Secrets:** Verified no tokens, credentials, or private keys are introduced.

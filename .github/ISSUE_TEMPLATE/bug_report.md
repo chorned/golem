@@ -8,7 +8,7 @@ assignees: []
 
 <!--
 Lineage Invariant:
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 -->
 
 ## Bug Description

@@ -13,7 +13,7 @@ Covers Boundary Categories from TEST_INFRA.md and PROJECT.md:
 All tests follow opaque-box, requirement-driven test design derived from
 ORIGINAL_REQUEST.md, PROJECT.md, and TEST_INFRA.md.
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 
 from __future__ import annotations
@@ -48,7 +48,7 @@ class TestTier2PortBoundaries(unittest.TestCase):
     """
 
     def _get_webui_mod(self):
-        for name in ["golem.webui.server", "golem.webui", "golem.webui.server"]:
+        for name in ["golem.webui.server", "golem.webui"]:
             try:
                 return importlib.import_module(name)
             except ImportError:
@@ -230,7 +230,7 @@ class TestTier2StreamingChunkBoundaries(unittest.TestCase):
     """
 
     def _get_webui_mod(self):
-        for name in ["golem.webui.server", "golem.webui", "golem.webui.server"]:
+        for name in ["golem.webui.server", "golem.webui"]:
             try:
                 return importlib.import_module(name)
             except ImportError:
@@ -310,22 +310,17 @@ class TestTier2ConcurrentShimImports(unittest.TestCase):
     """
 
     def test_multithreaded_concurrent_shim_imports(self):
-        """B05: 20 threads simultaneously importing golem and golem experience zero race conditions."""
+        """B05: 20 threads simultaneously importing flattened and subpackage golem facades experience zero races."""
         errors: list[Exception] = []
         modules_retrieved: list[Any] = []
         lock = threading.Lock()
 
         def worker_task(thread_id: int):
             try:
-                if GOLEM_AVAILABLE:
-                    g = importlib.import_module("golem.config")
-                    fm = importlib.import_module("golem.config")
-                    with lock:
-                        modules_retrieved.append((g, fm))
-                else:
-                    fm = importlib.import_module("golem.config")
-                    with lock:
-                        modules_retrieved.append(fm)
+                flat_mod = importlib.import_module("golem.bus")
+                sub_mod = importlib.import_module("golem.sensory.bus")
+                with lock:
+                    modules_retrieved.append((flat_mod, sub_mod))
             except Exception as ex:
                 with lock:
                     errors.append(ex)
@@ -338,6 +333,8 @@ class TestTier2ConcurrentShimImports(unittest.TestCase):
 
         self.assertEqual(len(errors), 0, f"Concurrent imports must produce zero errors: {errors}")
         self.assertEqual(len(modules_retrieved), 20, "All 20 threads must complete successfully")
+        for flat_mod, sub_mod in modules_retrieved:
+            self.assertIs(flat_mod, sub_mod, "golem.bus and golem.sensory.bus must preserve object identity")
 
     def test_bidirectional_mock_patch_concurrency(self):
         """B05: Concurrently reading through golem while mock patched maintains consistent behavior."""

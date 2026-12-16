@@ -3,7 +3,7 @@
 golem/agent
 Unified package for Headless Chief of Staff agent adapter, event protocol, and prompt calibrations.
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 
 from .protocol import (

@@ -3,7 +3,7 @@
 tests/test_eyes_runner_task_stream.py
 Tests verifying CHO-216:
 1. RunnerBufferObserver import and class binding in golem.eyes and golem.webui.server.
-2. Binding real runner terminal buffer and active /tmp/herdr_tasks/ task log to EyesTaskObserver.
+2. Binding real runner terminal buffer and active task log to EyesTaskObserver.
 3. Streaming live buffer diffs, state classifications (RUNNING, IDLE, COMPLETED, BLOCKER),
    and active command telemetry to the Eyes WebUI terminal stream.
 """
@@ -35,7 +35,7 @@ class TestEyesRunnerTaskStream(unittest.IsolatedAsyncioTestCase):
     """Unit tests for CHO-216 Eyes runner buffer and task log streaming."""
 
     async def asyncSetUp(self) -> None:
-        self.temp_dir = tempfile.mkdtemp(prefix="test_herdr_tasks_")
+        self.temp_dir = tempfile.mkdtemp(prefix="test_hand_tasks_")
         self.bus = ShoulderTapEventBus()
         self.webui = WebUIServer(port=18765, event_bus=self.bus)
 
@@ -79,8 +79,8 @@ class TestEyesRunnerTaskStream(unittest.IsolatedAsyncioTestCase):
         content_dyn = await observer.read_buffer("runner")
         self.assertEqual(content_dyn, "Dynamic buffer content: Step 3 running...")
 
-    async def test_bind_active_herdr_task_log(self) -> None:
-        """Verify binding and auto-discovering an active task log in /tmp/herdr_tasks/."""
+    async def test_bind_active_task_log(self) -> None:
+        """Verify binding and auto-discovering an active task log file."""
         # Create a mock task log file
         task_log_path = os.path.join(self.temp_dir, "runner_task_123.log")
         with open(task_log_path, "w", encoding="utf-8") as f:

@@ -4,7 +4,7 @@ golem/linear_bridge.py
 Linear GraphQL Integration for Multi-Stage Task Planning,
 Subtask Hierarchies, and Human Sign-Off Verification Gate.
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 
 from __future__ import annotations

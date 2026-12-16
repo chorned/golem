@@ -2,7 +2,7 @@
 
 Run from the repo root:  python3 -m unittest golem.webui.tests.test_hands_visibility
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 
 import asyncio
