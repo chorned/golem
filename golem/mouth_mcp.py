@@ -505,6 +505,22 @@ class LoopbackMouthMCPServer:
                 ),
             }
 
+        # Immediate (<1s) instant ack: flush pre-tool text to Slack as Message 1 before waiting the 3.0s yield window
+        if ctx is not None and not ctx.interim_ack_posted and ctx.post_interim_ack is not None:
+            if not (ctx.pre_tool_text or "").strip():
+                await asyncio.sleep(0)
+            ack_text = (ctx.pre_tool_text or "").strip()
+            if ack_text:
+                async with ctx._interim_ack_lock:
+                    if not ctx.interim_ack_posted:
+                        try:
+                            posted_ts = await ctx.post_interim_ack(ack_text)
+                            ctx.interim_ack_posted = True
+                            if posted_ts:
+                                ctx.interim_ack_ts = str(posted_ts)
+                        except Exception as ack_exc:
+                            logger.warning("Failed posting instant pre-tool ack: %s", ack_exc)
+
         yield_timeout = float(os.environ.get("GOLEM_ACP_YIELD_TIMEOUT", "3.0"))
         yielded_flag = [False]
         client = ctx.client if ctx is not None else None
@@ -669,15 +685,34 @@ class LoopbackMouthMCPServer:
                     "trigger_ts": trigger_ts,
                 }
 
-        return {
-            "status": "RUNNING",
-            "yielded": True,
-            "target_node": tool_args.get("target_node") or "hermes",
-            "message": (
+        target_node = str(tool_args.get("target_node") or "hermes")
+        already_posted = (
+            (ctx.pre_tool_text or "").strip()
+            if (ctx is not None and ctx.interim_ack_posted)
+            else ""
+        )
+        if already_posted:
+            yield_msg = (
+                f"Backstage Hand '{tool_name}' is running asynchronously (>{yield_timeout:.1f}s) on '{target_node}'. "
+                f"Carl ALREADY received your instant Message 1: \"{already_posted}\". "
+                "Do NOT repeat or paraphrase Message 1. Send a brief, complementary 1-sentence follow-up adding "
+                "new concrete context (such as target node, specific files/checks underway, or next step) and end "
+                "your turn now so mid-turn Slack replies stay unlocked; ShoulderTapEventBus will wake this session "
+                "automatically with results once finished."
+            )
+        else:
+            yield_msg = (
                 f"Backstage Hand '{tool_name}' is running asynchronously (>{yield_timeout:.1f}s). "
                 "Post a brief natural heads-up to Carl and end your turn now so mid-turn Slack replies stay unlocked; "
                 "ShoulderTapEventBus will wake this session automatically with results once finished."
-            ),
+            )
+
+        return {
+            "status": "RUNNING",
+            "yielded": True,
+            "target_node": target_node,
+            "already_posted_to_user": already_posted,
+            "message": yield_msg,
         }
 
 

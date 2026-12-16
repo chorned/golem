@@ -59,7 +59,14 @@ class RecordingSlackClient:
     async def chat_postMessage(self, *, channel: str, text: str, thread_ts: str | None = None, **kwargs: Any) -> Dict[str, Any]:
         self._seq += 1
         ts = f"500.{self._seq}"
-        rec = {"op": "post", "channel": channel, "thread_ts": thread_ts, "text": text, "ts": ts}
+        rec = {
+            "op": "post",
+            "channel": channel,
+            "thread_ts": thread_ts,
+            "text": text,
+            "ts": ts,
+            "posted_at": time.monotonic(),
+        }
         self.posts.append(rec)
         self.events.append(rec)
         return {"ok": True, "ts": ts, "channel": channel}
@@ -288,6 +295,141 @@ async def test_midturn_cancel_kills_acp_hand_and_suppresses_completion_briefing(
         assert not any("Completed:" in u["text"] for u in slack.updates)
         # Slack assistant status MUST be cleared after mid-turn /cancel
         assert slack.assistant_statuses and slack.assistant_statuses[-1]["status"] == ""
+    finally:
+        await gateway.shutdown_mouth_mcp_server()
+        await shutdown_shared_acp_client()
+
+
+@pytest.mark.asyncio
+async def test_instant_pre_tool_ack_and_aware_second_followup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    CHO-1091 E2E:
+    1. Message 1 (pre_tool_text) is posted immediately when dispatch_task starts (before the yield timeout).
+    2. yielded: true payload includes already_posted_to_user matching Message 1.
+    3. Message 2 (post_tool_text) posts as a distinct 2nd Slack message below Message 1 with zero concatenation.
+    4. Quiet-thread completion updates Message 2 in place via session._turn_interim_ts.
+    """
+    monkeypatch.setenv("MOUTH_BACKEND", "acp")
+    monkeypatch.setenv("GOLEM_ENGINE", "acp")
+    monkeypatch.setenv("GOLEM_ACP_MCP_TRANSPORT", "http")
+    monkeypatch.setenv("GOLEM_ACP_YIELD_TIMEOUT", "0.45")
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    monkeypatch.setenv("MOUTH_MODEL", "gemini-4-hydrogen")
+    monkeypatch.setenv("HANDS_MODEL", "gemini-4-neon")
+    monkeypatch.setenv("GOLEM_ACP_CMD", f"{sys.executable} {MOCK_ACP_SERVER}")
+
+    bus = ShoulderTapEventBus()
+    router = SessionRouter(default_target_cwd=str(tmp_path), engine="acp", bus=bus)
+    gateway = IngressGateway(router=router, sensory_bus=bus, nose_sentinel=NoseSentinel(bus=bus))
+    slack = RecordingSlackClient()
+
+    try:
+        msg1_text = "Checking the release artifact build now."
+        dispatch_args = json.dumps({"task_description": "[SLEEP_SEC:1.0] Build release artifact", "target_node": "hermes"})
+        await gateway.handle_message(
+            {
+                "channel": "C_INSTANT",
+                "thread_ts": "903.1",
+                "ts": "903.10",
+                "user": "U_CARL",
+                "text": f"[PRE_TOOL_TEXT:{msg1_text}] [MCP_CALL:dispatch_task:{dispatch_args}] Run build",
+            },
+            slack,
+        )
+
+        # Two separate Slack messages posted: instant Message 1 + aware Message 2
+        assert len(slack.posts) == 2
+        post1, post2 = slack.posts[0], slack.posts[1]
+        assert post1["text"] == msg1_text
+        # Message 1 arrived meaningfully BEFORE Message 2 (posted before the 0.45s yield elapsed)
+        assert (post2["posted_at"] - post1["posted_at"]) >= 0.35
+        # Message 2 received already_posted_to_user and did NOT concatenate Message 1 onto itself
+        assert not post2["text"].startswith(msg1_text)
+        assert f"received already_posted_to_user={msg1_text!r}" in post2["text"]
+        assert "Follow-up on `hermes`" in post2["text"]
+
+        sess = router.sessions["C_INSTANT:903.1"]
+        assert sess._turn_interim_ts == post2["ts"]
+
+        # Quiet thread completion updates Message 2 in place (leaving Message 1 untouched)
+        await _wait_until(lambda: len(slack.updates) >= 1)
+        assert slack.updates[-1]["ts"] == post2["ts"]
+        assert "Verified completion briefing" in slack.updates[-1]["text"]
+        assert len(slack.posts) == 2
+        assert all(u["ts"] != post1["ts"] for u in slack.updates)
+    finally:
+        await gateway.shutdown_mouth_mcp_server()
+        await shutdown_shared_acp_client()
+
+
+@pytest.mark.asyncio
+async def test_instant_ack_retained_when_post_yield_empty_and_midturn_steering(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    CHO-1091 E2E:
+    When pre_tool_text was flushed as Message 1 and the Mouth returns empty post-yield text,
+    no error or redundant retry fires; Message 1 stays as session._turn_interim_ts and mid-turn
+    steering + completion briefing coalescing remain intact.
+    """
+    monkeypatch.setenv("MOUTH_BACKEND", "acp")
+    monkeypatch.setenv("GOLEM_ENGINE", "acp")
+    monkeypatch.setenv("GOLEM_ACP_MCP_TRANSPORT", "http")
+    monkeypatch.setenv("GOLEM_ACP_YIELD_TIMEOUT", "0.25")
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    monkeypatch.setenv("MOUTH_MODEL", "gemini-4-hydrogen")
+    monkeypatch.setenv("HANDS_MODEL", "gemini-4-neon")
+    monkeypatch.setenv("GOLEM_ACP_CMD", f"{sys.executable} {MOCK_ACP_SERVER}")
+
+    bus = ShoulderTapEventBus()
+    router = SessionRouter(default_target_cwd=str(tmp_path), engine="acp", bus=bus)
+    gateway = IngressGateway(router=router, sensory_bus=bus, nose_sentinel=NoseSentinel(bus=bus))
+    slack = RecordingSlackClient()
+
+    try:
+        msg1_text = "Starting the background audit on hermes now."
+        dispatch_args = json.dumps({"task_description": "[SLEEP_SEC:1.4] Audit configs", "target_node": "hermes"})
+        await gateway.handle_message(
+            {
+                "channel": "C_EMPTY_STEP5",
+                "thread_ts": "904.1",
+                "ts": "904.10",
+                "user": "U_CARL",
+                "text": f"[PRE_TOOL_TEXT:{msg1_text}] [EMPTY_POST_YIELD] [MCP_CALL:dispatch_task:{dispatch_args}] Audit",
+            },
+            slack,
+        )
+
+        # Only Message 1 posted (no empty-text failure card, no duplicate post)
+        assert len(slack.posts) == 1
+        assert slack.posts[0]["text"] == msg1_text
+        msg1_ts = slack.posts[0]["ts"]
+
+        sess = router.sessions["C_EMPTY_STEP5:904.1"]
+        assert sess._turn_interim_ts == msg1_ts
+        assert sess.is_executing is True
+
+        # Mid-turn Slack steering arrives while Hand runs
+        dup_args = json.dumps({"task_description": "check nginx config too"})
+        await gateway.handle_message(
+            {
+                "channel": "C_EMPTY_STEP5",
+                "thread_ts": "904.1",
+                "ts": "904.20",
+                "user": "U_CARL",
+                "text": f"Also check nginx [MCP_CALL:dispatch_task:{dup_args}]",
+            },
+            slack,
+        )
+        assert len(slack.posts) == 2
+        assert "ALREADY_RUNNING" in slack.posts[1]["text"]
+
+        # On completion, Message 1 updates to Completed banner and final briefing posts at bottom
+        await _wait_until(lambda: any("Verified completion briefing" in p["text"] for p in slack.posts))
+        assert any(u["ts"] == msg1_ts and "Completed:" in u["text"] for u in slack.updates)
+        assert "Verified completion briefing" in slack.posts[-1]["text"]
     finally:
         await gateway.shutdown_mouth_mcp_server()
         await shutdown_shared_acp_client()

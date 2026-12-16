@@ -1175,10 +1175,15 @@ class AcpClient:
         prompt_text: str,
         *,
         timeout: Optional[float] = 60.0,
+        on_update: Optional[Callable[[Dict[str, Any]], Any]] = None,
     ) -> Dict[str, Any]:
         text_chunks: List[str] = []
         thought_chunks: List[str] = []
         tool_events: List[Dict[str, Any]] = []
+        segments: List[str] = []
+        pre_tool_segments: List[str] = []
+        current_segment: List[str] = []
+        had_tool_calls: bool = False
         terminal: Dict[str, Any] = {}
 
         async for update in self.prompt_stream(session_id, prompt_text, timeout=timeout):
@@ -1189,15 +1194,40 @@ class AcpClient:
             content = update.get("content")
             txt = content.get("text", "") if isinstance(content, dict) else ""
             if kind == "agent_message_chunk" and txt:
-                text_chunks.append(str(txt))
+                chunk_str = str(txt)
+                text_chunks.append(chunk_str)
+                current_segment.append(chunk_str)
             elif kind == "agent_thought_chunk" and txt:
                 thought_chunks.append(str(txt))
             elif kind in ("tool_call", "tool_call_update"):
                 tool_events.append(update)
+                if current_segment:
+                    seg_str = "".join(current_segment)
+                    segments.append(seg_str)
+                    pre_tool_segments.append(seg_str)
+                    current_segment = []
+                had_tool_calls = True
+
+            if on_update is not None:
+                try:
+                    cb_res = on_update(update)
+                    if inspect.isawaitable(cb_res):
+                        await cb_res
+                except Exception as cb_exc:
+                    logger.warning("ACP prompt_once on_update callback raised: %s", cb_exc)
+
+        post_tool_text = "".join(current_segment)
+        if current_segment:
+            segments.append(post_tool_text)
+        pre_tool_text = "".join(pre_tool_segments)
 
         return {
             "session_id": session_id,
             "text": "".join(text_chunks),
+            "pre_tool_text": pre_tool_text,
+            "post_tool_text": post_tool_text,
+            "segments": segments,
+            "had_tool_calls": had_tool_calls,
             "thoughts": "".join(thought_chunks),
             "tool_events": tool_events,
             "stop_reason": terminal.get("stopReason", "end_turn"),

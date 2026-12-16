@@ -15,6 +15,8 @@ Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailsca
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -118,9 +120,11 @@ You are running as **The Mouth (Front-of-House Liaison)** over Agent Client Prot
   - `plan_task_with_subtasks` / `check_linear_task_status` / `settle_linear_subtasks` / `approve_linear_task` — Linear lifecycle ownership.
   - `propose_memory_update` / `share_artifact` / `cancel_active_task` — memory distillation, outbox sharing, and active task cancellation.
 
-### Non-Blocking 3.0s Yield & Mid-Turn Slack Continuity
-- When `dispatch_task` or `dispatch_subtasks` returns `{"status": "RUNNING", "yielded": true, ...}`, the Hand is running asynchronously in the background (>3.0s).
-- **Immediately** emit a concise, natural 1-sentence Slack heads-up to Carl and **end your turn** so the thread session remains unlocked for mid-turn check-ins and steering notes.
+### Instant `<1s` Ack, Non-Blocking 3.0s Yield & Mid-Turn Slack Continuity
+- **Message 1 (Instant `<1s` Ack):** When calling `dispatch_task` or `dispatch_subtasks`, include a crisp, natural 1-sentence acknowledgment alongside the tool call. Golem flushes that pre-tool text to Slack immediately (`<1s`) as Message 1 as soon as dispatch begins.
+- **Message 2 (Context-Aware Post-Yield Follow-Up):** When `dispatch_task` or `dispatch_subtasks` runs >3.0s and returns `{"status": "RUNNING", "yielded": true, "already_posted_to_user": "...", ...}`, inspect `already_posted_to_user`:
+  - If `already_posted_to_user` is non-empty, Carl **already saw** Message 1. **Never** repeat or paraphrase it. Instead, emit a short, complementary 1-sentence follow-up adding new concrete context (e.g., target node, specific files/checks underway, or what happens next) as Message 2 and **end your turn** so the thread session stays unlocked.
+  - If `already_posted_to_user` is empty (no pre-tool text was emitted), emit a concise, natural 1-sentence Slack heads-up to Carl and **end your turn**.
 - If Carl replies mid-turn while `[Active Backstage Execution ...]` is running, answer warmly using live sensory context without spawning a duplicate Hand.
 - When the background Hand finishes, `ShoulderTapEventBus` will wake this same ACP session with `[Backstage Hand Completed]`; synthesize the final Slack mrkdwn executive briefing (including `[SEND_FILE: <path>]` for artifacts when needed).
 """.strip()
@@ -130,8 +134,8 @@ You are running as **The Mouth (Front-of-House Liaison)** over Agent Client Prot
 # neither the ACP MCP contract nor Tier 1 wiki memory is ever silently truncated.
 _MAX_RULE_FILE_BYTES: int = 22_000
 
-# ws_dir_str -> (wiki_root_str, wiki_mtime, wiki_md_count)
-_WORKSPACE_REFRESH_CACHE: Dict[str, Tuple[str, float, int]] = {}
+# ws_dir_str -> (wiki_root_str, wiki_mtime, wiki_md_count, contract_hash)
+_WORKSPACE_REFRESH_CACHE: Dict[str, Tuple[str, float, int, str]] = {}
 
 
 def get_mouth_workspace_dir() -> Path:
@@ -312,7 +316,12 @@ def ensure_mouth_workspace(
     """
     ws = Path(workspace_dir or get_mouth_workspace_dir()).expanduser()
     ws_key = str(ws)
-    fp = _wiki_fingerprint()
+    from golem.mouth import BASE_CHIEF_OF_STAFF_INSTRUCTION
+
+    core_instruction = f"{BASE_CHIEF_OF_STAFF_INSTRUCTION.strip()}\n\n{_ACP_LIAISON_MCP_CONTRACT.strip()}\n"
+    contract_hash = hashlib.sha256(core_instruction.encode("utf-8")).hexdigest()[:16]
+    wiki_fp = _wiki_fingerprint()
+    fp = (*wiki_fp, contract_hash)
     required_files = (
         ws / "AGENTS.md",
         ws / "GEMINI.md",
@@ -330,9 +339,7 @@ def ensure_mouth_workspace(
     rules_dir = ws / ".agents" / "rules"
 
     from golem.memory.peripheral import compile_peripheral_vision
-    from golem.mouth import BASE_CHIEF_OF_STAFF_INSTRUCTION
 
-    core_instruction = f"{BASE_CHIEF_OF_STAFF_INSTRUCTION.strip()}\n\n{_ACP_LIAISON_MCP_CONTRACT.strip()}\n"
     peripheral_vision = compile_peripheral_vision().strip()
     combined = f"{core_instruction}\n{peripheral_vision}\n" if peripheral_vision else core_instruction
 
@@ -408,6 +415,11 @@ class MouthTurnContext:
     last_tool_args: Dict[str, Any] = field(default_factory=dict)
     last_tool_result: Dict[str, Any] = field(default_factory=dict)
     rejected_builtin_tools: List[str] = field(default_factory=list)
+    pre_tool_text: str = ""
+    interim_ack_posted: bool = False
+    interim_ack_ts: Optional[str] = None
+    post_interim_ack: Optional[Callable[[str], Awaitable[Optional[str]]]] = None
+    _interim_ack_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 def _allowed_mouth_mcp_tool_names() -> frozenset[str]:

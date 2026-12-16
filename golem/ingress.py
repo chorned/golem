@@ -6550,6 +6550,54 @@ class IngressGateway:
                 turn_ctx.last_tool_name = str(completion_data.get("tool_name") or "")
                 turn_ctx.last_tool_result = dict(completion_data.get("result") or {})
 
+            active_model = model_candidates[0]
+            pending_pre_tool_chunks: List[str] = []
+
+            async def _post_interim_ack(ack_text: str) -> Optional[str]:
+                clean_ack, _ = extract_and_strip_file_directives(ack_text)
+                clean_ack = clean_ack.strip()
+                if not clean_ack:
+                    return None
+                self._broadcast_mouth_log(f"[INSTANT ACK] {clean_ack}", model=active_model)
+                posted = await self._post_response(client, channel, thread_ts, clean_ack, is_imessage)
+                msg_ts = None
+                if posted:
+                    raw_data = getattr(posted, "data", None)
+                    data_dict = raw_data if isinstance(raw_data, dict) else {}
+                    msg_ts = (
+                        posted.get("ts")
+                        if isinstance(posted, dict)
+                        else getattr(posted, "ts", data_dict.get("ts", None))
+                    )
+                if msg_ts:
+                    session._turn_interim_ts = str(msg_ts)
+                    session._turn_interim_seq = self._get_channel_outbound_seq(channel)
+                return str(msg_ts) if msg_ts else None
+
+            def _on_acp_update(update: Dict[str, Any]) -> None:
+                kind = str(update.get("sessionUpdate") or "")
+                if kind == "agent_message_chunk":
+                    content = update.get("content")
+                    txt = content.get("text", "") if isinstance(content, dict) else ""
+                    if txt:
+                        pending_pre_tool_chunks.append(str(txt))
+                        if not turn_ctx.interim_ack_posted:
+                            turn_ctx.pre_tool_text = "".join(pending_pre_tool_chunks).strip()
+                elif kind in ("tool_call", "tool_call_update"):
+                    if pending_pre_tool_chunks and not turn_ctx.interim_ack_posted:
+                        turn_ctx.pre_tool_text = "".join(pending_pre_tool_chunks).strip()
+                    pending_pre_tool_chunks.clear()
+
+            def _extract_final_acp_text(res: Optional[Dict[str, Any]]) -> str:
+                if not isinstance(res, dict):
+                    return ""
+                if res.get("had_tool_calls"):
+                    return str(res.get("post_tool_text") or "").strip()
+                return str(res.get("text") or "").strip()
+
+            if not is_completion_wakeup:
+                turn_ctx.post_interim_ack = _post_interim_ack
+
             mcp_srv.register_turn_context(turn_ctx)
             perm_handler = make_mouth_permission_handler(
                 lambda: turn_ctx,
@@ -6562,7 +6610,6 @@ class IngressGateway:
                 turn_id=turn_id,
             )
 
-            active_model = model_candidates[0]
             prompt_res: Optional[Dict[str, Any]] = None
             last_error: Optional[Exception] = None
             session._mouth_acp_active = True
@@ -6577,6 +6624,9 @@ class IngressGateway:
                 for idx, cand_model in enumerate(model_candidates):
                     active_model = cand_model
                     effective_prompt = prompt
+                    pending_pre_tool_chunks.clear()
+                    if not turn_ctx.interim_ack_posted:
+                        turn_ctx.pre_tool_text = ""
                     try:
                         if not mouth_sid:
                             mouth_sid = await acp_client.new_session(
@@ -6663,14 +6713,16 @@ class IngressGateway:
                             mouth_sid,
                             effective_prompt,
                             timeout=acp_timeout,
+                            on_update=_on_acp_update,
                         )
 
                         # Self-healing single retry when real `agy acp` aborts with empty text
                         # (e.g., after our permission lockdown rejected a built-in file/shell tool,
                         # or after a tool-only / transient empty response without user /cancel).
-                        cur_text = str((prompt_res or {}).get("text") or "").strip()
+                        cur_text = _extract_final_acp_text(prompt_res)
                         was_user_cancelled = bool(not is_completion_wakeup and getattr(session, "_cancelled_mid_turn", False))
-                        if not cur_text and not was_user_cancelled:
+                        already_acked_yield = bool(turn_ctx.yielded_background_hand and turn_ctx.interim_ack_posted)
+                        if not cur_text and not was_user_cancelled and not already_acked_yield:
                             if turn_ctx.rejected_builtin_tools:
                                 rejected_snapshot = list(turn_ctx.rejected_builtin_tools)
                                 turn_ctx.rejected_builtin_tools.clear()
@@ -6686,10 +6738,12 @@ class IngressGateway:
                                     "your `golem-mouth` MCP tools (`read_project_file`, `consult_memory`, `dispatch_task`, "
                                     "`check_eyes`, `check_nose`) or reply directly in Slack mrkdwn."
                                 )
+                                pending_pre_tool_chunks.clear()
                                 prompt_res = await acp_client.prompt_once(
                                     mouth_sid,
                                     recovery_prompt,
                                     timeout=acp_timeout,
+                                    on_update=_on_acp_update,
                                 )
                             elif not isinstance(prompt_res, dict) or prompt_res.get("stop_reason") != "cancelled":
                                 logger.warning(
@@ -6709,10 +6763,12 @@ class IngressGateway:
                                         "Your previous turn produced empty response text. Reply concisely to Carl "
                                         "in Slack mrkdwn now using your `golem-mouth` MCP tools if needed."
                                     )
+                                pending_pre_tool_chunks.clear()
                                 prompt_res = await acp_client.prompt_once(
                                     mouth_sid,
                                     nudge_prompt,
                                     timeout=acp_timeout,
+                                    on_update=_on_acp_update,
                                 )
 
                         last_error = None
@@ -6757,7 +6813,32 @@ class IngressGateway:
                     await set_assistant_status(client, channel, thread_ts, "")
                 return
 
-            reply_text = str((prompt_res or {}).get("text") or "").strip() if last_error is None else ""
+            reply_text = _extract_final_acp_text(prompt_res) if last_error is None else ""
+            if turn_ctx.yielded_background_hand and last_error is None:
+                if not reply_text and turn_ctx.interim_ack_posted:
+                    self._broadcast_mouth_log(
+                        "[YIELD 3.0s] Instant Message 1 already posted; ending turn cleanly.",
+                        model=active_model,
+                    )
+                    return
+                if reply_text:
+                    clean_yield, _ = extract_and_strip_file_directives(reply_text)
+                    self._broadcast_mouth_log(f"[YIELD 3.0s] {clean_yield}", model=active_model)
+                    posted = await self._post_response(client, channel, thread_ts, clean_yield, is_imessage)
+                    msg_ts = None
+                    if posted:
+                        raw_data = getattr(posted, "data", None)
+                        data_dict = raw_data if isinstance(raw_data, dict) else {}
+                        msg_ts = (
+                            posted.get("ts")
+                            if isinstance(posted, dict)
+                            else getattr(posted, "ts", data_dict.get("ts", None))
+                        )
+                    if msg_ts:
+                        session._turn_interim_ts = str(msg_ts)
+                        session._turn_interim_seq = self._get_channel_outbound_seq(channel)
+                    return
+
             if not reply_text:
                 error_ref = generate_error_reference("ERR")
                 err_type = type(last_error).__name__ if last_error is not None else "EmptyAcpResponse"
@@ -6774,24 +6855,6 @@ class IngressGateway:
                 await swap_reaction(client, channel, ts, "gear", "boom")
                 if thread_ts and not isinstance(getattr(session, "_active_backstage_hand", None), dict):
                     await set_assistant_status(client, channel, thread_ts, "")
-                return
-
-            if turn_ctx.yielded_background_hand:
-                clean_yield, _ = extract_and_strip_file_directives(reply_text)
-                self._broadcast_mouth_log(f"[YIELD 3.0s] {clean_yield}", model=active_model)
-                posted = await self._post_response(client, channel, thread_ts, clean_yield, is_imessage)
-                msg_ts = None
-                if posted:
-                    raw_data = getattr(posted, "data", None)
-                    data_dict = raw_data if isinstance(raw_data, dict) else {}
-                    msg_ts = (
-                        posted.get("ts")
-                        if isinstance(posted, dict)
-                        else getattr(posted, "ts", data_dict.get("ts", None))
-                    )
-                if msg_ts:
-                    session._turn_interim_ts = str(msg_ts)
-                    session._turn_interim_seq = self._get_channel_outbound_seq(channel)
                 return
 
         if not is_completion_wakeup:
@@ -6847,7 +6910,19 @@ class IngressGateway:
             else:
                 await self._post_response(client, channel, thread_ts, clean_reply, is_imessage)
         else:
-            await self._post_response(client, channel, thread_ts, clean_reply, is_imessage)
+            if turn_ctx.interim_ack_posted and turn_ctx.interim_ack_ts:
+                session._turn_interim_ts = None
+                session._turn_interim_seq = None
+                await self._post_response(
+                    client,
+                    channel,
+                    thread_ts,
+                    clean_reply,
+                    is_imessage,
+                    update_ts=str(turn_ctx.interim_ack_ts),
+                )
+            else:
+                await self._post_response(client, channel, thread_ts, clean_reply, is_imessage)
 
         session.last_response = clean_reply
         await self._broadcast_mouth_briefing(clean_reply, active_model)
