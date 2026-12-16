@@ -8,7 +8,7 @@ records backed by non-polling asyncio.Future waiters (zero idle LLM tokens).
 Supports Slack Block Kit actions / reactions and BlueBubbles iMessage Tapbacks,
 enforcing principal ownership before executing gated external mutations.
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 
 from __future__ import annotations

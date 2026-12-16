@@ -4,7 +4,7 @@ golem/gateway/router.py
 Thread-safe asynchronous router mapping channel:thread_ts to dedicated SessionHandle instances
 with concurrency synchronization and 4-hour inactivity reaping watchdog.
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 
 from __future__ import annotations
@@ -15,15 +15,12 @@ import time
 import asyncio
 import inspect
 import logging
-from typing import Dict, List, Tuple, Optional, Callable, Any, TYPE_CHECKING
+from typing import Dict, List, Tuple, Optional, Callable, Any
 
 from golem.session import SessionHandle, SessionState
 from golem.adapter import HeadlessAgentAdapter
 from golem.config import get_active_engine
 from golem.drivers import create_driver, BaseAgentDriver
-
-if TYPE_CHECKING:
-    from golem.harness import DualPaneHarness
 
 logger = logging.getLogger("Golem.Gateway.Router")
 
@@ -42,7 +39,7 @@ class SessionRouter:
         inactivity_timeout: float = 14400.0,  # 4 hours
         reaper_interval: float = 60.0,
         adapter_factory: Optional[Callable[[str], Any]] = None,
-        harness: Optional[DualPaneHarness] = None,
+        harness: Optional[Any] = None,
         registry_path: Optional[str] = None,
         sensory_bus: Optional[Any] = None,
         bus: Optional[Any] = None,
@@ -282,25 +279,6 @@ class SessionRouter:
                     thread_ts=thread_ts,
                 )
 
-            liaison_pane: Optional[str] = None
-            runner_pane: Optional[str] = None
-            workspace_id: Optional[str] = None
-            runner_pane_id: Optional[str] = None
-            if self.harness is not None:
-                res = self.harness.provision_dual_pane(session_id=key, cwd=cwd)
-                if inspect.isawaitable(res):
-                    liaison_pane, runner_pane = await res
-                else:
-                    liaison_pane, runner_pane = res
-                workspace_id = key
-                try:
-                    ws_rec = self.harness.get_workspace(key)
-                    cand = ws_rec.get("runner_pane_id") if isinstance(ws_rec, dict) else None
-                    if isinstance(cand, str) and cand:
-                        runner_pane_id = cand
-                except Exception:
-                    pass
-
             session = SessionHandle(
                 session_id=key,
                 channel=channel,
@@ -310,10 +288,6 @@ class SessionRouter:
                 is_imessage=is_imessage,
                 timeout_seconds=self.inactivity_timeout,
                 harness=self.harness,
-                workspace_id=workspace_id,
-                liaison_pane=liaison_pane,
-                runner_pane=runner_pane,
-                runner_pane_id=runner_pane_id,
                 router=self,
                 bus=self.bus,
                 principal_id=principal_id or "default",

@@ -24,7 +24,7 @@ Deterministic two-stage sanitization pipeline:
    - Complete TC-05 compliance: zero ATX #, zero **, zero box runes, all URLs in Slack format.
    - Comprehensive bidirectional code block protection (fenced ```/~~~ and inline backticks).
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 
 import re

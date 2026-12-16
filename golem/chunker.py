@@ -17,7 +17,7 @@ Features:
   - Chunk 1 length never exceeds max_chars.
   - Code indentation in Chunk 2 is strictly preserved (never stripped).
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 
 import re

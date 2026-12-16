@@ -19,7 +19,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from golem.bluebubbles_transport import sanitize_for_imessage
 from golem.bus import ShoulderTapAlert
 from golem.eyes import _validate_classification
-from golem.harness import get_preflight_node_invariants
+from golem.invariants import get_preflight_node_invariants
 from golem.ingress import (
     BackstageExecutionAccumulator,
     IngressGateway,

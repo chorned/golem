@@ -9,7 +9,7 @@ Features:
 - SlackTransport façade coordinating wire normalization, message chunking, and milestone updates.
 - Clean session and Socket Mode lifecycle teardown.
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 
 import asyncio

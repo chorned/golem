@@ -2,14 +2,14 @@
 """
 golem/webui/simulator.py
 Lightweight Hand Agent Simulator for testing, demonstrations, and WebUI verification.
-Simulates N concurrent workers across the Herdr fleet mesh with realistic commands,
+Simulates N concurrent workers across the Golem ACP fleet with realistic commands,
 PIDs, statuses, and live streaming ANSI terminal deltas to xterm.js.
 
 Minimally bloats the project:
 - Zero external dependencies (uses standard library asyncio, random, time).
 - Self-contained, clean lifecycle: start(), stop(), and per-tick ANSI stream generation.
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 
 from __future__ import annotations
@@ -146,8 +146,6 @@ class HandSimulator:
                 command=cmd,
                 pid=pid,
                 worker=worker,
-                mirror=False,
-                herdr_pane_id=pane,
             )
 
             # Send spawn frame

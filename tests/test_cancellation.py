@@ -47,10 +47,10 @@ class TestCancellationAndTranscriptSalvage(unittest.IsolatedAsyncioTestCase):
     the partial transcript rather than falling back to an ungrounded probe.
     """
 
-    async def test_salvage_buffer_from_herdr_task_log(self):
-        """Verify salvage_buffer_from_transcript reads /tmp/herdr_tasks/<task_id>.log."""
+    async def test_salvage_buffer_from_golem_task_log(self):
+        """Verify salvage_buffer_from_transcript reads /tmp/golem_tasks/<task_id>.log."""
         task_id = "test_salvage_task_991"
-        log_dir = Path("/tmp/herdr_tasks")
+        log_dir = Path("/tmp/golem_tasks")
         log_dir.mkdir(parents=True, exist_ok=True)
         log_file = log_dir / f"{task_id}.log"
         log_file.write_text(
@@ -85,7 +85,7 @@ class TestCancellationAndTranscriptSalvage(unittest.IsolatedAsyncioTestCase):
         session.force_mouth = True
 
         # Populate a task log on disk as well as streaming events
-        log_dir = Path("/tmp/herdr_tasks")
+        log_dir = Path("/tmp/golem_tasks")
         log_dir.mkdir(parents=True, exist_ok=True)
         log_file = log_dir / f"{session.session_id}.log"
         log_file.write_text(

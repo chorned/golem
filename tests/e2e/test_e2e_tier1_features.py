@@ -28,7 +28,7 @@ PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__
 if PROJECT_DIR not in sys.path:
     sys.path.insert(0, PROJECT_DIR)
 
-LINEAGE_INVARIANT = "Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh."
+LINEAGE_INVARIANT = "Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale."
 
 # Detect golem availability
 try:
@@ -455,13 +455,13 @@ class TestTier1R5DocumentationAndRules(unittest.TestCase):
         self.assertTrue(has_ascii, "README.md must contain architectural diagrams")
 
     def test_f24_lineage_citation_in_documentation(self):
-        """F24: Project documentation credits First Mate lineage and Herdr PTY mesh."""
+        """F24: Project documentation credits First Mate lineage and ACP architecture."""
         readme_path = os.path.join(PROJECT_DIR, "README.md")
         with open(readme_path, "r", encoding="utf-8") as f:
             content = f.read()
 
         self.assertIn("First Mate", content, "README.md must cite First Mate lineage")
-        self.assertIn("Herdr", content, "README.md must cite Herdr mesh")
+        self.assertIn("Agent Client Protocol", content, "README.md must cite Agent Client Protocol")
 
     def test_f25_agents_md_operational_contract_invariants(self):
         """F25: AGENTS.md codifies pair-programming rules, backstage invariants, and fleet topology."""

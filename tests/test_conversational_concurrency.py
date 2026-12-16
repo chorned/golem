@@ -31,7 +31,7 @@ from golem.agent.protocol import (
     FinishEvent,
     AgentEvent,
 )
-from golem.execution.runner import ExecutionHandle
+from golem.process_utils import ExecutionHandle
 from golem.execution.buffer import RunnerBufferObserver
 from golem.gateway.session import (
     SessionHandle,
@@ -671,37 +671,6 @@ class TestConversationalConcurrency(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(res)
             self.assertIsNone(self.session.active_execution)
 
-    async def test_runner_pid_query_timeout_retains_last_pid(self) -> None:
-        """
-        Verify that _get_pane_foreground_pid retains last_pid on query timeout
-        instead of returning None (fixing the false-positive completion defect).
-        """
-        from golem.execution.runner import RunnerExecutor
-        executor = RunnerExecutor()
-        try:
-            with patch("asyncio.create_subprocess_exec") as mock_exec:
-                p = AsyncMock()
-                p.returncode = 0
-                # Simulate a slow query that times out
-                async def slow_communicate():
-                    await asyncio.sleep(0.5)
-                    return (b"", b"")
-                p.communicate.side_effect = slow_communicate
-                p.kill = MagicMock()
-                p.wait = AsyncMock()
-                mock_exec.return_value = p
-
-                # Query with 0.05s timeout and last_pid=8888
-                pid = await executor._get_pane_foreground_pid("runner", timeout=0.05, last_pid=8888)
-                # Must retain 8888!
-                self.assertEqual(pid, 8888)
-
-                # Query without last_pid must return -1 sentinel, NOT None
-                pid_no_last = await executor._get_pane_foreground_pid("runner", timeout=0.05, last_pid=None)
-                self.assertEqual(pid_no_last, -1)
-        finally:
-            await executor.async_close()
-
     async def test_cancellation_with_queued_turn_cancels_executing_turn_not_queued(self) -> None:
         """
         Verify that when Turn 1 is executing and Turn 2 is queued waiting for session.lock,
@@ -787,101 +756,6 @@ class TestConversationalConcurrency(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(turn2_task, timeout=1.0)
         self.assertTrue(turn2_completed)
         await test_session.close()
-
-    async def test_run_command_populates_session_active_execution_and_persists(self) -> None:
-        """
-        Verify that background commands executed via herdr_tools.run_command()
-        automatically populate session.active_execution and leave session.is_executing == True
-        after the initial turn yields.
-        """
-        from herdr_tools import run_command
-
-        class BackgroundCommandAdapter:
-            async def send_turn(self, prompt: str) -> AsyncGenerator[AgentEvent, None]:
-                with patch("golem.execution.runner.RunnerExecutor.run_command") as mock_run:
-                    mock_run.return_value = ExecutionHandle(
-                        status="running",
-                        pane="runner",
-                        command="long_build.sh",
-                        pid=65432,
-                        message="Command running in background.",
-                    )
-                    res = await run_command("long_build.sh", pane="runner")
-                    yield TextDeltaEvent(text_delta=res)
-                    yield FinishEvent(response=res, status="SUCCESS")
-
-            async def stop(self) -> None:
-                pass
-
-        bg_adapter = BackgroundCommandAdapter()
-        bg_session = SessionHandle(
-            session_id="test_channel:100.bg",
-            channel="test_channel",
-            thread_ts="100.bg",
-            adapter=bg_adapter,
-            runner_pane="runner",
-            buffer_observer=self.buffer_observer,
-        )
-        self.router.sessions[bg_session.session_id] = bg_session
-
-        # Run Turn 1 through send_user_message
-        events = []
-        async for ev in bg_session.send_user_message("Run the build"):
-            events.append(ev)
-
-        # After Turn 1 completes and releases lock:
-        self.assertFalse(bg_session.lock.locked())
-        # session.active_execution MUST be set by run_command!
-        self.assertIsNotNone(bg_session.active_execution)
-        self.assertEqual(bg_session.active_execution.pid, 65432)
-        self.assertEqual(bg_session.active_execution.status, "running")
-        self.assertTrue(bg_session.is_executing)
-        self.assertTrue(bg_session.is_busy)
-
-        # Subsequent status inquiry handled out-of-band by ingress!
-        status_client = MockSlackClient()
-        status_event = {
-            "channel": "test_channel",
-            "thread_ts": "100.bg",
-            "ts": "100.bg_status",
-            "text": "what's the status?",
-        }
-        await self.gateway.handle_message(status_event, status_client)
-
-        self.assertGreaterEqual(len(status_client.posted_messages), 1)
-        status_reply = status_client.posted_messages[-1]["text"]
-        self.assertIn("Runner In Progress", status_reply)
-        self.assertIn("PID 65432", status_reply)
-
-        await bg_session.close()
-
-    async def test_get_runner_status_detects_running_process_when_active_execution_none(self) -> None:
-        """
-        Verify that get_runner_status() detects a running process in runner pane
-        and synthesizes active_execution when active_execution is initially None.
-        """
-        detect_session = SessionHandle(
-            session_id="test_channel:100.detect",
-            channel="test_channel",
-            thread_ts="100.detect",
-            adapter=self.mock_adapter,
-            runner_pane="runner",
-            buffer_observer=self.buffer_observer,
-        )
-        self.assertIsNone(detect_session.active_execution)
-        self.assertFalse(detect_session.is_executing)
-
-        with patch("golem.execution.runner.RunnerExecutor._get_pane_foreground_pid", return_value=9876):
-            status_info = await detect_session.get_runner_status()
-
-            self.assertEqual(status_info["status"], "running")
-            self.assertEqual(status_info["pid"], 9876)
-            self.assertIsNotNone(detect_session.active_execution)
-            self.assertEqual(detect_session.active_execution.pid, 9876)
-            self.assertEqual(detect_session.active_execution.status, "running")
-            self.assertTrue(detect_session.is_executing)
-
-        await detect_session.close()
 
 
 if __name__ == "__main__":

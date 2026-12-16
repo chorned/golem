@@ -11,7 +11,7 @@ Exposes all 13 Mouth tools declared in `get_mouth_tools_declaration()`, enforces
 single-shot `check_eyes`, `compact_tool_output()`, active-Hand re-entrancy guards, and
 non-blocking 3.0s yield with ShoulderTapEventBus completion wake-ups.
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 
 from __future__ import annotations
@@ -35,7 +35,7 @@ from golem.session import CURRENT_SESSION, SessionState
 
 logger = logging.getLogger("Golem.MouthMCP")
 
-LINEAGE = "Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh."
+LINEAGE = "Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale."
 
 _SCHEMA_TYPE_MAP = {
     "OBJECT": "object",

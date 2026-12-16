@@ -3,7 +3,7 @@
 golem/agent/drivers
 Driver registry and factory for First Mate CLI agent execution engines (The Hands).
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ from golem.drivers.antigravity import AntigravityDriver, DEFAULT_AGY_BIN
 from golem.drivers.acp import AcpAgentDriver
 from golem.drivers.claude_code import ClaudeCodeDriver
 from golem.drivers.opencode import OpenCodeDriver
+from golem.drivers.hermes import HermesDriver
 from golem.config import get_active_engine, get_engine_model
 
 DRIVER_REGISTRY: Dict[str, Type[BaseAgentDriver]] = {
@@ -24,6 +25,9 @@ DRIVER_REGISTRY: Dict[str, Type[BaseAgentDriver]] = {
     "claude_code": ClaudeCodeDriver,
     "claude": ClaudeCodeDriver,
     "opencode": OpenCodeDriver,
+    "opencode-dev": OpenCodeDriver,
+    "hermes": HermesDriver,
+    "hermes-worker": HermesDriver,
 }
 
 
@@ -80,6 +84,7 @@ __all__ = [
     "AcpAgentDriver",
     "ClaudeCodeDriver",
     "OpenCodeDriver",
+    "HermesDriver",
     "DEFAULT_AGY_BIN",
     "DRIVER_REGISTRY",
     "register_driver",

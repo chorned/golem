@@ -352,29 +352,25 @@ class TestMidFlightHandSteeringAndControls(unittest.IsolatedAsyncioTestCase):
             self.assertIn("nose", data)
             self.assertIn("verdict_summary", data["nose"])
 
-    async def test_headless_agy_stream_detaches_idle_runner_pane_mirror(self) -> None:
-        """Regression for agy-* Hands stuck on 'hermes@hermes AGY %' (LIVE PANE r1):
-        streaming agent events automatically detaches any idle shell PaneMirror watch."""
+    async def test_headless_agy_stream_runs_without_pane_mirror(self) -> None:
+        """Regression for agy-* Hands stuck on 'hermes@hermes AGY %':
+        headless ACP/agy hands stream directly via hand_buffer with zero Herdr PaneMirror."""
         self.server.register_active_hand(
             pane_id="agy-826489",
             node="hermes",
             command="Rank unwatched Plex movies",
             pid=41290,
             worker="agy",
-            herdr_pane_id="w14:p2",
-            mirror=True,
         )
-        self.assertIn("agy-826489", self.server._pane_targets)
+        self.assertFalse(hasattr(self.server, "_pane_mirror"))
+        self.assertFalse(hasattr(self.server, "_hand_sync"))
 
-        # Streaming the initial headless spawn / thought event detaches idle shell PaneMirror
         self.server.update_hand_buffer(
             pane_id="agy-826489",
             delta="🚀 [21:41:50] Spawned agy on hermes: Rank unwatched Plex movies\n▸ [THOUGHT] Reading Plex plist...\n",
             node="hermes",
         )
         await asyncio.sleep(0.05)
-        self.assertNotIn("agy-826489", self.server._pane_targets)
-        self.assertNotIn("agy-826489", self.server._pane_mirror.attached)
         self.assertIn("▸ [THOUGHT] Reading Plex plist...", self.server.active_hands["agy-826489"]["buffer_tail"])
 
         async with self.http.get(f"{self.base_url}/") as resp:

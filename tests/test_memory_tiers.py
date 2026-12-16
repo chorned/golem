@@ -305,7 +305,7 @@ class TestMemoryTiersMultiUpdate(unittest.TestCase):
 
     def test_preflight_node_invariants_injection(self) -> None:
         """Verify get_preflight_node_invariants retrieves node rules and topology."""
-        from golem.harness import get_preflight_node_invariants
+        from golem.invariants import get_preflight_node_invariants
 
         # Write custom rules for desktop-pc and topology
         self.wiki.write("context/rules/desktop-pc.md", "CUDA 12.4, RTX 4090", "feat: pc rules")

@@ -6,7 +6,7 @@ Provides asynchronous sensory organs and internal event communications:
 - The Eyes Task Observer: EyesTaskObserver (buffer watcher, zero-regex classifier, SHA-256 change hashing)
 - The Nose Sentinel: NoseSentinel (24/7 fleet health watchdog, log sniffer, zero-regex evaluator)
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 
 from golem.sensory.bus import (

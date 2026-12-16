@@ -54,7 +54,7 @@ import golem.sensory
 import golem.transport
 
 
-EXPECTED_LINEAGE = "Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh."
+EXPECTED_LINEAGE = "Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale."
 
 
 class TestGolemNamespaceImports(unittest.TestCase):
@@ -62,7 +62,7 @@ class TestGolemNamespaceImports(unittest.TestCase):
 
     def test_golem_top_level_package(self):
         """Verifies golem metadata and top-level subpackage exports."""
-        self.assertEqual(golem.__version__, "2.1.0")
+        self.assertEqual(golem.__version__, "2.2.0")
         self.assertEqual(golem.LINEAGE, EXPECTED_LINEAGE)
         self.assertIn(EXPECTED_LINEAGE, golem.__doc__)
         self.assertTrue(hasattr(golem, "gateway"))
@@ -88,12 +88,13 @@ class TestGolemNamespaceImports(unittest.TestCase):
             "golem.agent.drivers.antigravity",
             "golem.agent.drivers.claude_code",
             "golem.agent.drivers.opencode",
+            "golem.drivers.hermes",
             "golem.execution",
             "golem.execution.buffer",
             "golem.execution.delegation",
-            "golem.execution.harness",
-            "golem.execution.mesh",
-            "golem.execution.runner",
+            "golem.fleet",
+            "golem.invariants",
+            "golem.process_utils",
             "golem.gateway",
             "golem.gateway.ingress",
             "golem.gateway.router",
@@ -135,11 +136,11 @@ class TestDualLayerShimIdentity(unittest.TestCase):
             "agent.drivers.claude_code",
             "agent.drivers.opencode",
             "execution",
-            "execution.harness",
-            "execution.runner",
             "execution.buffer",
             "execution.delegation",
-            "execution.mesh",
+            "fleet",
+            "invariants",
+            "process_utils",
             "sensory",
             "sensory.bus",
             "sensory.eyes",
@@ -195,14 +196,13 @@ class TestDualLayerShimIdentity(unittest.TestCase):
         from golem.agent.drivers.antigravity import AntigravityDriver as G_AGD
         self.assertIs(FM_AGD, G_AGD)
 
-        from golem.execution.harness import DualPaneHarness as FM_DPH
-        from golem.execution.harness import DualPaneHarness as G_DPH
-        self.assertIs(FM_DPH, G_DPH)
+        from golem.fleet import FleetManager as FM_FM
+        from golem.execution import FleetManager as G_FM
+        self.assertIs(FM_FM, G_FM)
 
-        from golem.execution.runner import RunnerExecutor as FM_RE, ExecutionHandle as FM_EH
-        from golem.execution.runner import RunnerExecutor as G_RE, ExecutionHandle as G_EH
-        self.assertIs(FM_RE, G_RE)
-        self.assertIs(FM_EH, G_EH)
+        from golem.delegation import WorkerDelegator as FM_WD
+        from golem.execution.delegation import WorkerDelegator as G_WD
+        self.assertIs(FM_WD, G_WD)
 
         from golem.sensory.bus import ShoulderTapEventBus as FM_EB
         from golem.sensory.bus import ShoulderTapEventBus as G_EB
@@ -243,20 +243,20 @@ class TestBidirectionalMockPatchFidelity(unittest.TestCase):
         with patch("golem.gateway.ingress.call_gemini_api", new=mock_coro):
             self.assertIs(flat_i.call_gemini_api, mock_coro)
 
-    def test_patch_runner_executor_bidirectional(self):
-        """Verifies RunnerExecutor.run_command patch intercepts both namespaces."""
-        from golem.execution.runner import RunnerExecutor as FM_Runner
-        from golem.execution.runner import RunnerExecutor as G_Runner
+    def test_patch_worker_delegator_bidirectional(self):
+        """Verifies WorkerDelegator.handoff patch intercepts both namespaces."""
+        from golem.delegation import WorkerDelegator as FM_WD
+        from golem.execution.delegation import WorkerDelegator as G_WD
 
-        mock_run = AsyncMock(return_value=MagicMock(status="completed", stdout="mock_out"))
-        with patch.object(FM_Runner, "run_command", new=mock_run):
-            g_inst = G_Runner()
-            self.assertIs(g_inst.run_command, mock_run)
+        mock_handoff = AsyncMock(return_value={"status": "completed", "output": "mock_out"})
+        with patch.object(FM_WD, "handoff", new=mock_handoff):
+            g_inst = G_WD()
+            self.assertIs(g_inst.handoff, mock_handoff)
 
-        mock_run2 = AsyncMock(return_value=MagicMock(status="completed", stdout="mock_out_2"))
-        with patch.object(G_Runner, "run_command", new=mock_run2):
-            fm_inst = FM_Runner()
-            self.assertIs(fm_inst.run_command, mock_run2)
+        mock_handoff2 = AsyncMock(return_value={"status": "completed", "output": "mock_out_2"})
+        with patch.object(G_WD, "handoff", new=mock_handoff2):
+            fm_inst = FM_WD()
+            self.assertIs(fm_inst.handoff, mock_handoff2)
 
 
 class TestLineageInvariantEnforcement(unittest.TestCase):
@@ -337,7 +337,7 @@ class TestPackagingAndLaunchdService(unittest.TestCase):
             data = tomllib.load(f)
         project = data.get("project", {})
         self.assertEqual(project.get("name"), "golem")
-        self.assertEqual(project.get("version"), "2.1.0")
+        self.assertEqual(project.get("version"), "2.2.0")
         self.assertEqual(project.get("description"), EXPECTED_LINEAGE)
         scripts = project.get("scripts", {})
         self.assertEqual(scripts.get("golem"), "golem.cli:main")

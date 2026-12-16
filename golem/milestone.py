@@ -9,7 +9,7 @@ Features:
 - Graceful fallback: handles message_not_found or cant_update_message by falling back to chat_postMessage.
 - Clean finalization: resolves milestone card into the final response and emits overflow chunks as needed.
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 
 import asyncio

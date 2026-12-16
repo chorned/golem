@@ -3,7 +3,7 @@
 golem/gateway
 Ingress gateway, thread-scoped session handles, and asynchronous session router for First Mate 2.0.
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 
 from .session import (

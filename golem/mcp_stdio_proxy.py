@@ -8,7 +8,7 @@ Reads line-delimited JSON-RPC 2.0 requests from stdin, forwards them with
 Bearer token authentication and thread/session scope headers to Golem's in-process
 LoopbackMouthMCPServer HTTP endpoint, and emits responses to stdout.
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 
 from __future__ import annotations

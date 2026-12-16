@@ -4,7 +4,7 @@
     <meta charset="utf-8"/>
     <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
     <title>STONEFORGE // Agentic Golem Terminal Matrix</title>
-    <!-- Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh. -->
+    <!-- Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale. -->
     <style>
         :root {
             /* Stoneforge Legacy Tokens for Strict Backwards Compatibility */
@@ -1801,7 +1801,7 @@
 
     <!-- Hidden metadata for test / system invariants -->
     <div style="display: none;" aria-hidden="true" data-meta="lineage">
-        Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh. Hand Agents Grid
+        Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale. Hand Agents Grid
     </div>
 
     <!-- Main Cockpit Workspace Canvas -->
@@ -3043,7 +3043,7 @@
                 btn.dataset.confirming = 'false';
                 btn.disabled = false;
                 btn.textContent = '×';
-                btn.title = 'Kill Herdr Pane';
+                btn.title = 'Kill Hand';
                 btn.classList.remove('btn-confirm-kill');
             }
 
@@ -3252,7 +3252,7 @@
                             <button type="button" class="arcade-ctrl-btn btn-pause" title="Pause / Resume Hand">⏸</button>
                             <button type="button" class="arcade-ctrl-btn btn-steer" title="Mid-Flight Steer / PTY Input">🧭</button>
                             <button type="button" class="arcade-ctrl-btn btn-expand" title="Expand to full viewport height" aria-label="Expand terminal">□</button>
-                            <button type="button" class="arcade-ctrl-btn btn-close" title="Kill Herdr Pane" aria-label="Kill Herdr Pane">×</button>
+                            <button type="button" class="arcade-ctrl-btn btn-close" title="Kill Hand" aria-label="Kill Hand">×</button>
                         </div>
                     </div>
                     <div class="hand-card-body">

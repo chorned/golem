@@ -10,7 +10,7 @@ Manages `~/.golem/mouth-workspace/` (overridable via GOLEM_MOUTH_WORKSPACE_DIR):
 - Provides a fail-closed ACP `session/request_permission` handler that only allows `golem-mouth/*`
   MCP tools and deterministically rejects rogue built-in shell or file-write attempts.
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, Union
 
 logger = logging.getLogger("Golem.MouthACP")
 
-LINEAGE = "Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh."
+LINEAGE = "Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale."
 
 _MOUTH_DENY_RULES: List[str] = [
     "command(*)",

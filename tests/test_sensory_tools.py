@@ -38,7 +38,7 @@ from golem.gateway.ingress import (
 )
 from golem.gateway.router import SessionRouter
 from golem.gateway.session import EyesStatusResult, SessionHandle
-from golem.execution.runner import ExecutionHandle
+from golem.process_utils import ExecutionHandle
 from golem.sensory.bus import ShoulderTapAlert, ShoulderTapEventBus
 from golem.sensory.nose import AnomalyVerdict, FleetSnapshot, NoseSentinel
 

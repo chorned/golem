@@ -8,7 +8,7 @@ Resolves models and execution engines strictly from environment variables
 or the project-level .env file, supporting dual-key resolution for Golem
 and legacy First Mate configurations.
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ except ImportError:
     load_dotenv = None
     dotenv_values = None
 
-LINEAGE = "Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh."
+LINEAGE = "Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale."
 
 # Locate project root .env
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -229,6 +229,9 @@ def get_engine_model(engine: Optional[str] = None) -> str:
         "claude_code": ["GOLEM_CLAUDE_CODE_MODEL", "CLAUDE_CODE_MODEL"],
         "claude": ["GOLEM_CLAUDE_CODE_MODEL", "CLAUDE_CODE_MODEL"],
         "opencode": ["GOLEM_OPENCODE_MODEL", "OPENCODE_MODEL"],
+        "opencode-dev": ["GOLEM_OPENCODE_MODEL", "OPENCODE_MODEL"],
+        "hermes": ["GOLEM_HERMES_MODEL", "HERMES_MODEL"],
+        "hermes-worker": ["GOLEM_HERMES_MODEL", "HERMES_MODEL"],
     }
     candidates = var_candidates.get(target)
     if not candidates:

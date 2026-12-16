@@ -1,53 +1,36 @@
 #!/usr/bin/env python3
 """
-golem.execution - Dual-Pane Execution Harness & Herdr Fleet Mesh.
-Decouples conversational orchestration from terminal execution across the fleet.
+golem.execution - ACP Worker Delegation, Process Management & SSH/Tailscale Fleet.
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 
 from typing import Dict, Any, Optional
 
 from golem.config import get_default_hand_worker
-from golem.execution.harness import DualPaneHarness
-from golem.execution.runner import (
-    ExecutionHandle,
-    RunnerExecutor,
+from golem.process_utils import (
     reap_process_tree,
     async_reap_process_tree,
     read_stream_with_teardown,
 )
-from golem.execution.buffer import RunnerBufferObserver
-from golem.execution.delegation import WorkerDelegator, sanitize_worker_output
-from golem.execution.mesh import (
-    FleetMesh,
+from golem.invariants import get_preflight_node_invariants
+from golem.buffer import RunnerBufferObserver
+from golem.delegation import (
+    WorkerDelegator,
+    sanitize_worker_output,
+    create_git_worktree,
+    remove_git_worktree,
+)
+from golem.fleet import (
+    FleetManager,
     TOPOLOGY_SPECS,
     NODE_ALIASES,
     wrap_windows_command,
+    format_fleet_update_report,
 )
 
 
-async def herdr_pane_run(
-    pane: str = "runner",
-    command: str = "",
-    workspace: Optional[str] = None,
-    yield_timeout: float = 3.0,
-) -> Any:
-    """Canonical runner execution delegating to RunnerExecutor."""
-    executor = RunnerExecutor()
-    return await executor.run_command(pane=pane, command=command, yield_timeout=yield_timeout)
-
-
-async def herdr_agent_read(
-    pane: str = "runner",
-    lines: int = 30,
-) -> str:
-    """Canonical buffer reading delegating to RunnerBufferObserver."""
-    observer = RunnerBufferObserver()
-    return await observer.read_buffer(pane=pane, lines=lines)
-
-
-async def herdr_handoff(
+async def delegate_worker(
     subagent: Optional[str] = None,
     task: str = "",
     cwd: Optional[str] = None,
@@ -56,7 +39,7 @@ async def herdr_handoff(
     isolate_branch: bool = True,
     worker: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Canonical worker delegation delegating to WorkerDelegator."""
+    """Canonical ACP worker delegation delegating to WorkerDelegator."""
     delegator = WorkerDelegator()
     return await delegator.handoff(
         subagent=subagent,
@@ -70,27 +53,25 @@ async def herdr_handoff(
 
 
 __all__ = [
-    # Dual-Pane Harness
-    "DualPaneHarness",
-    # Runner Execution
-    "ExecutionHandle",
-    "RunnerExecutor",
+    # Process Utilities
     "reap_process_tree",
     "async_reap_process_tree",
     "read_stream_with_teardown",
+    # Preflight Invariants
+    "get_preflight_node_invariants",
     # Buffer Observation & Blocker Detection
     "RunnerBufferObserver",
-    # Subagent Delegation Sandbox
+    # ACP Subagent Delegation & Native Git Worktrees
     "WorkerDelegator",
     "sanitize_worker_output",
-    # Fleet Mesh & Concurrency
-    "FleetMesh",
+    "create_git_worktree",
+    "remove_git_worktree",
+    "delegate_worker",
+    # Pure SSH / Tailscale Fleet Management
+    "FleetManager",
     "TOPOLOGY_SPECS",
     "NODE_ALIASES",
     "wrap_windows_command",
-    # Canonical Execution Tools
-    "herdr_pane_run",
-    "herdr_agent_read",
-    "herdr_handoff",
+    "format_fleet_update_report",
     "get_default_hand_worker",
 ]

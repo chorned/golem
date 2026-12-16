@@ -11,7 +11,7 @@ Features:
 - Strict Error Filtering: Scans newly appended bytes for Traceback, [ERROR], [CRITICAL], and unhandled exceptions,
   while safely ignoring normal [INFO], [DEBUG], and [WARNING] operational logging.
 - Fleet Telemetry Sniffer: Concurrently queries fleet nodes (hermes, desktop-pc, personal-laptop, oci-machine)
-  via HerdrFleet.probe_node(), probes Tailscale status JSON, local root disk space, and Docker container health.
+  via FleetManager.probe_node(), probes Tailscale status JSON, local root disk space, and Docker container health.
 - Status Delta Calculator: Detects state transitions between snapshots, explicitly flagging Carl's personal laptop
   workstation sleep/standby as benign (benign=True).
 - Zero-Regex Quiescent Gate: When error logs are clean and status deltas are empty or benign, bypasses LLM completely
@@ -21,7 +21,7 @@ Features:
 - Shoulder Tap Bus Emission: Emits typed ShoulderTapAlert(alert_type="health_anomaly", source="nose") to wake The Mouth.
 - Responsive Coroutine Lifecycle: Immediate wakeup and exit on SIGTERM/shutdown_event (<50ms).
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 
 from __future__ import annotations
@@ -1769,7 +1769,7 @@ def is_ticket_actively_worked(
     Deterministic Active Work Detection for Linear tickets.
     Returns True if an 'In Progress' ticket is actively being worked on
     via Signal A (Active Session / Linear Plan Binding),
-    Signal B (Active Runner / Subprocess / Herdr Process), or
+    Signal B (Active Runner / Subprocess / ACP Worker Process), or
     Signal C (Recent Activity Grace Window on In Progress).
     Returns False if the ticket is stalled/idle or not In Progress.
     """
@@ -2025,7 +2025,7 @@ def is_ticket_actively_worked(
         return False
 
     # ------------------------------------------------------------------
-    # Signal B: Active Runner / Subprocess / Herdr Process
+    # Signal B: Active Runner / Subprocess / ACP Worker Process
     # ------------------------------------------------------------------
     if eyes_observer is not None:
         if getattr(eyes_observer, "is_running", False):
@@ -2059,7 +2059,7 @@ def is_ticket_actively_worked(
                 cmd_lower = cmd.lower()
                 if "unittest" in cmd_lower and "test_nose" in cmd_lower:
                     continue
-                if any(eng in cmd_lower for eng in ("agy", "herdr", "pytest", "python", "opencode")):
+                if any(eng in cmd_lower for eng in ("agy", "hermes", "pytest", "python", "opencode", "claude")):
                     if any(k in cmd for k in related_keys):
                         has_active_runner_or_process = True
                         break
@@ -2073,7 +2073,7 @@ def is_ticket_actively_worked(
             logger.debug(f"ps inspection error in is_ticket_actively_worked: {exc}")
 
     if not has_active_runner_or_process:
-        for task_dir in ("/tmp/herdr_tasks", "/tmp/golem_tasks"):
+        for task_dir in ("/tmp/golem_tasks",):
             if os.path.isdir(task_dir):
                 try:
                     for entry in os.scandir(task_dir):

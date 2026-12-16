@@ -18,11 +18,8 @@ import time
 import unittest
 from unittest.mock import AsyncMock, MagicMock
 
-from golem.bus import ShoulderTapAlert, ShoulderTapEventBus
 from golem.drivers.antigravity import AntigravityDriver
 from golem.router import SessionRouter
-from golem.runner import RunnerExecutor, TaskHandle
-from golem.session import SessionHandle, SessionState
 
 
 class TestReaperPipeDeadlockRegression(unittest.IsolatedAsyncioTestCase):
@@ -127,88 +124,6 @@ class TestReaperPipeDeadlockRegression(unittest.IsolatedAsyncioTestCase):
         release_close.set()
         pruned = await asyncio.wait_for(reap_task, timeout=1.0)
         self.assertEqual(pruned, ["C1:t_expired"])
-
-    async def test_runner_executor_no_bus_leak_or_duplicate_settlement_storm(self) -> None:
-        """
-        Verify:
-        1. Ephemeral RunnerExecutor instances use weak references on ShoulderTapEventBus
-           and do not leak subscribers after garbage collection.
-        2. Idle RunnerExecutor instances do not settle completion alerts for panes they
-           are not actively observing/handling.
-        3. SessionHandle.get_runner_status() caches self.runner_executor and closes it
-           when SessionHandle.close() runs.
-        """
-        bus = ShoulderTapEventBus()
-        baseline_subs = len(bus._subscribers)
-
-        # Create 10 ephemeral executors without keeping a local reference
-        for _ in range(10):
-            RunnerExecutor(sensory_bus=bus)
-        gc.collect()
-        self.assertEqual(
-            len(bus._subscribers),
-            baseline_subs,
-            "Ephemeral RunnerExecutor instances must not leak onto ShoulderTapEventBus._subscribers",
-        )
-
-        # Create one idle executor and one active executor with a tracked handle on pane 'w1:p2'
-        idle_executor = RunnerExecutor(sensory_bus=bus)
-        active_executor = RunnerExecutor(sensory_bus=bus)
-        active_executor._active_handles["w1:p2"] = TaskHandle(
-            status="running",
-            pane="w1:p2",
-            opaque_coordinate="w1:p2",
-            command="pytest",
-        )
-
-        idle_settle_mock = AsyncMock(wraps=idle_executor.settle_command)
-        active_settle_mock = AsyncMock(wraps=active_executor.settle_command)
-        idle_executor.settle_command = idle_settle_mock  # type: ignore[method-assign]
-        active_executor.settle_command = active_settle_mock  # type: ignore[method-assign]
-
-        alert = ShoulderTapAlert(
-            alert_type="completion",
-            source="eyes",
-            session_id="s1",
-            summary="Done",
-            data={"pane": "w1:p2", "is_error": False},
-        )
-        bus.publish(alert)
-        await asyncio.sleep(0.05)
-
-        idle_settle_mock.assert_not_awaited()
-        active_settle_mock.assert_awaited_once_with("w1:p2", returncode=0)
-
-        # Publishing a duplicate completion alert after settlement must be a no-op
-        bus.publish(alert)
-        await asyncio.sleep(0.05)
-        self.assertEqual(active_settle_mock.await_count, 1)
-
-        idle_executor.close()
-        active_executor.close()
-
-        # Verify SessionHandle.get_runner_status() caches runner_executor and close() cleans it up
-        mock_obs = MagicMock()
-        mock_obs.read_buffer = AsyncMock(return_value="")
-        mock_obs.extract_all_blockers = MagicMock(return_value=[])
-        session = SessionHandle(
-            session_id="C1:t1",
-            channel="C1",
-            thread_ts="t1",
-            adapter=MagicMock(),
-            runner_pane="w1:p2",
-            buffer_observer=mock_obs,
-            bus=bus,
-        )
-        session.state = SessionState.IDLE
-        await session.get_runner_status()
-        first_exec = session.runner_executor
-        self.assertIsNotNone(first_exec)
-        await session.get_runner_status()
-        self.assertIs(session.runner_executor, first_exec)
-
-        await session.close()
-        self.assertIsNone(session.runner_executor)
 
 
 if __name__ == "__main__":

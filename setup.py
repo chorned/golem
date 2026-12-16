@@ -3,7 +3,7 @@
 setup.py
 Golem: Autonomous Fleet Chief of Staff.
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 try:
     from setuptools import setup, find_packages
@@ -15,9 +15,9 @@ except ImportError:
 
 setup(
     name="golem",
-    version="2.1.0",
-    description="Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.",
-    long_description="Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.",
+    version="2.2.0",
+    description="Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.",
+    long_description="Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.",
     packages=find_packages(include=["golem*"]),
     py_modules=["app"],
     entry_points={

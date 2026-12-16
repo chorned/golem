@@ -5,7 +5,7 @@ System prompt calibrations and rule extensions for Headless Chief of Staff.
 Enforces Slack mrkdwn, numbered markdown choices, broad conversational pacing,
 and suppression of unsolicited incident triage.
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 
 from typing import Optional, List, Dict, Any

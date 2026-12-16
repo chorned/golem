@@ -4,7 +4,7 @@ golem.memory.peripheral - Ambient Peripheral Vision Generator.
 Compiles a compact, high-density table-of-contents from ~/.golem/wiki/
 for injection into The Mouth's system prompt.
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 
 import os

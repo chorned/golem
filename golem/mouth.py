@@ -8,7 +8,7 @@ Ensures the Chief of Staff Mouth exists in Slack like a real human:
 always responsive, able to converse, acknowledge, answer questions, or coordinate with running work
 without being silenced by hardcoded filters or thread mutex locks.
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 
 from __future__ import annotations

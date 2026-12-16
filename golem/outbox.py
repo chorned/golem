@@ -3,7 +3,7 @@
 golem/outbox.py
 Outbox Contract, File Staging & Sandboxed Artifact Sharing.
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 
 from __future__ import annotations
@@ -391,13 +391,13 @@ class OutboxManager:
         if is_sensitive_target(clean_remote):
             raise SandboxSecurityError(f"Remote file '{clean_remote}' is a protected sensitive file.")
 
-        # Resolve node configuration via FleetMesh
+        # Resolve node configuration via FleetManager
         node_info = None
         mesh = self.fleet_mesh
         if mesh is None:
             try:
-                from golem.mesh import FleetMesh
-                mesh = FleetMesh()
+                from golem.fleet import FleetManager
+                mesh = FleetManager()
             except Exception:
                 mesh = None
 

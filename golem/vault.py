@@ -8,7 +8,7 @@ Zero OAuth tokens, refresh tokens, or PKCE code_verifiers ever enter LLM prompts
 SQLite task metadata, wiki files, or log output. Master encryption keys resolve from
 env (GOLEM_VAULT_MASTER_KEY), macOS Keychain, or a local 0600 keyfile under ~/.golem/state/.
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 
 from __future__ import annotations

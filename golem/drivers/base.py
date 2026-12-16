@@ -7,7 +7,7 @@ Defines lifecycle and streaming event contracts for headless engines
 (Antigravity, Claude Code, OpenCode). Yields strongly typed AgentEvent instances.
 Provides 100% backward compatibility shims for legacy HeadlessAgentAdapter callers.
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 
 from __future__ import annotations

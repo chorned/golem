@@ -6,7 +6,7 @@ ACP-backed driver for Claude Code CLI engine.
 Supports dynamic model resolution (`CLAUDE_CODE_MODEL`), headless ACP session lifecycle,
 SQLite ApprovalGate permission bridging, and typed AgentEvent streaming.
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 
 from __future__ import annotations

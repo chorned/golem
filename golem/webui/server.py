@@ -7,7 +7,7 @@ Provides an embedded, lightweight aiohttp HTTP & Server-Sent Events (SSE) server
 streaming live log deltas and sensory heartbeats without blocking Slack Socket Mode
 or BlueBubbles event loops.
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 
 from __future__ import annotations
@@ -27,18 +27,14 @@ import aiohttp
 from aiohttp import web
 
 try:
-    from golem.webui.pane_mirror import PaneMirror
-    from golem.webui.hand_discovery import HerdrHandSync
     from golem.webui.cdp_mirror import CDPBrowserMirror
 except ImportError:  # pragma: no cover - fallback when imported as a loose module
-    from pane_mirror import PaneMirror  # type: ignore[no-redef]
-    from hand_discovery import HerdrHandSync  # type: ignore[no-redef]
     from cdp_mirror import CDPBrowserMirror  # type: ignore[no-redef]
 
 from golem.buffer import RunnerBufferObserver
 from golem.eyes import EyesTaskObserver
 
-LINEAGE = "Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh."
+LINEAGE = "Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale."
 VERSION = "2.1.0"
 
 _STATIC_CONTENT_TYPES = {
@@ -191,7 +187,7 @@ if not DASHBOARD_HTML:
 <head>
     <meta charset="UTF-8">
     <title>Golem Command Center — Real-Time Observability</title>
-    <!-- Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh. -->
+    <!-- Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale. -->
     <style>
         body {{ background: #080c10; color: #e2e8f0; font-family: -apple-system, sans-serif; margin: 0; padding: 16px; }}
         header {{ border-bottom: 1px solid #1e2c3d; padding-bottom: 12px; margin-bottom: 16px; }}
@@ -331,15 +327,6 @@ class WebUIServer:
             "mouth": [],
         }
         self._simulator: Optional[Any] = None
-        self._pane_mirror_enabled: bool = os.environ.get("GOLEM_WEBUI_PANE_MIRROR", "1").strip().lower() not in ("0", "false", "no", "off")
-        self._pane_targets: Dict[str, str] = {}
-        self._hand_sync_enabled: bool = os.environ.get("GOLEM_WEBUI_HERDR_SYNC", "1").strip().lower() not in ("0", "false", "no", "off")
-        self._hand_sync = HerdrHandSync(self)
-        self._hand_sync_task: Optional[asyncio.Task] = None
-        self._pane_mirror = PaneMirror(
-            broadcast=self.broadcast,
-            has_subscribers=lambda: self.subscriber_count > 0,
-        )
         self._cdp_mirror = CDPBrowserMirror(
             broadcast=self.broadcast,
             has_subscribers=lambda: self.subscriber_count > 0,
@@ -564,11 +551,6 @@ class WebUIServer:
             "identity": identity,
             "input_handler": kwargs.get("input_handler") or prior_meta.get("input_handler"),
         }
-        if kwargs.get("mirror", True) and status_val not in ("PLANNED", "QUEUED", "PENDING"):
-            self._pane_targets[key] = herdr_pane
-            self._mirror_attach(key, herdr_pane)
-        else:
-            self._pane_targets.pop(key, None)
         return key
 
     def register_active_hand(
@@ -584,16 +566,6 @@ class WebUIServer:
         self._register_hand(pane_id, node, command, pid, worker, **kwargs)
         self._broadcast_hands()
         return _SyncAndAwaitableNone()
-
-    def _mirror_attach(self, pane_id: str, herdr_pane: str) -> None:
-        """Start live Herdr pane mirroring for a hand; safe to call from any thread."""
-        if not self._pane_mirror_enabled:
-            return
-        # Before the loop exists, start() attaches already-registered hands.
-        self._on_loop(self._pane_mirror.attach, pane_id, herdr_pane)
-
-    def _mirror_detach(self, pane_id: str) -> None:
-        self._on_loop(self._pane_mirror.detach, pane_id)
 
     async def register_active_hand_async(
         self,
@@ -625,13 +597,6 @@ class WebUIServer:
         hand = self._active_hands.get(key)
         if hand is not None:
             text_to_append = buffer_tail if buffer_tail is not None else delta
-            if any(
-                m in text_to_append
-                for m in ("🚀 [", "▸ [THOUGHT]", "● [TOOL", "✔ [TOOL", "✖ [TOOL", "⏳ [HEARTBEAT")
-            ):
-                if key in self._pane_targets:
-                    self._pane_targets.pop(key, None)
-                    self._mirror_detach(key)
             tail = hand.get("buffer_tail", "") + text_to_append
             if len(tail) > 4096:
                 tail = tail[-4096:]
@@ -673,7 +638,6 @@ class WebUIServer:
                     self._active_hands[key]["status"] = status_str
                     self._active_hands[key]["exit_code"] = exit_code
                     self._active_hands[key]["settled_at"] = now_ts
-                    self._mirror_detach(key)
                     self.broadcast("hand_settle", {
                         "pane_id": key,
                         "exit_code": exit_code,
@@ -774,8 +738,6 @@ class WebUIServer:
         for k in to_remove:
             self._active_hands.pop(k, None)
             self._hand_meta.pop(k, None)
-            self._pane_targets.pop(k, None)
-            self._mirror_detach(k)
         if to_remove:
             self.broadcast("parent_resolution", {"parent_key": parent_key or "", "cleared": to_remove})
             self._broadcast_hands()
@@ -795,8 +757,6 @@ class WebUIServer:
             closed_keys.append(k)
             self._active_hands.pop(k, None)
             self._hand_meta.pop(k, None)
-            self._pane_targets.pop(k, None)
-            self._mirror_detach(k)
         if closed_keys:
             self.broadcast("parent_resolution", {"parent_key": "", "cleared": closed_keys, "reason": reason})
             self._broadcast_hands()
@@ -832,8 +792,6 @@ class WebUIServer:
             for key in keys:
                 self._active_hands.pop(key, None)
                 self._hand_meta.pop(key, None)
-                self._pane_targets.pop(key, None)
-                self._mirror_detach(key)
             if not self.get_executing_hands():
                 obs = getattr(self, "_eyes_observer", None)
                 if obs is not None and getattr(obs, "_last_emitted_state", None) != "BLOCKER":
@@ -962,11 +920,10 @@ class WebUIServer:
 
     async def handle_kill_hand(self, request: web.Request) -> web.Response:
         """
-        Permanently terminate a backstage hand agent and close its Herdr pane.
-        Executes `herdr agent stop <pane>`, `herdr pane close <pane>`, and
-        `herdr workspace close <ws_id>` if applicable.
-        Unregisters the hand, marks it killed in HerdrHandSync, and broadcasts the updated registry.
+        Permanently terminate a backstage hand (local PID + active ACP/session turn)
+        and remove it from the WebUI active hands registry.
         """
+        import signal
         import urllib.parse
         pane_id = request.match_info.get("pane_id")
         if not pane_id:
@@ -984,90 +941,55 @@ class WebUIServer:
         pane_id = urllib.parse.unquote(str(pane_id)).strip()
 
         key = self._resolve_hand_key(pane_id)
-        herdr_pane = None
-        agent_name = None
-        if key is not None and key in self._active_hands:
-            hand = self._active_hands[key]
-            herdr_pane = hand.get("herdr_pane_id") or hand.get("pane_id")
-            agent_name = hand.get("worker")
+        hand = self._active_hands.get(key) if key is not None else None
+        logger.info("Terminating backstage hand: %s (resolved key: %s)", pane_id, key)
 
-        if not herdr_pane:
-            herdr_pane = self._pane_targets.get(key) if key else None
-        if not herdr_pane:
-            herdr_pane = pane_id
+        # 1. Cancel any active SessionHandle executing this hand (ACP / driver turn)
+        if key is not None and isinstance(hand, dict):
+            for sess in self._find_sessions_for_hand(key, hand):
+                try:
+                    cancel_fn = getattr(sess, "cancel_execution", None)
+                    if callable(cancel_fn):
+                        res = cancel_fn(reason="webui_kill_hand")
+                        if asyncio.iscoroutine(res):
+                            await asyncio.wait_for(res, timeout=3.0)
+                except Exception as exc:
+                    logger.debug("Session cancel_execution for hand '%s' failed: %s", key, exc)
 
-        herdr_bin = os.environ.get("GOLEM_HERDR_BIN") or os.environ.get("HERDR_BIN", "herdr")
-        logger.info("Permanently killing hand pane: %s (Herdr pane: %s) via %s", pane_id, herdr_pane, herdr_bin)
+            # 2. Best-effort local PID termination if a real local PID is attached
+            pid = hand.get("pid")
+            node = str(hand.get("node") or "localhost").lower()
+            if (
+                isinstance(pid, int)
+                and pid > 0
+                and pid != os.getpid()
+                and node in ("localhost", "local", "hermes", "")
+            ):
+                try:
+                    own_pgid = os.getpgrp() if hasattr(os, "getpgrp") else None
+                    try:
+                        pgid = os.getpgid(pid)
+                    except (ProcessLookupError, PermissionError, OSError):
+                        pgid = None
+                    if pgid and pgid > 0 and pgid != own_pgid:
+                        os.killpg(pgid, signal.SIGTERM)
+                    else:
+                        os.kill(pid, signal.SIGTERM)
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
 
-        # 1. Best-effort agent stop
-        for agent_target in {herdr_pane, pane_id, agent_name} - {None, "", "pane", "agy"}:
-            try:
-                p = await asyncio.create_subprocess_exec(
-                    herdr_bin, "agent", "stop", str(agent_target),
-                    stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.DEVNULL,
-                )
-                await asyncio.wait_for(p.communicate(), timeout=3.0)
-            except Exception as exc:
-                logger.debug("herdr agent stop %s: %s", agent_target, exc)
-
-        # 2. Permanent pane close
-        try:
-            p = await asyncio.create_subprocess_exec(
-                herdr_bin, "pane", "close", str(herdr_pane),
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-            await asyncio.wait_for(p.communicate(), timeout=3.0)
-        except Exception as exc:
-            logger.debug("herdr pane close %s: %s", herdr_pane, exc)
-
-        # 3. If workspace-backed pane (wXX:pYY), close workspace & remove worktree
-        if ":" in str(herdr_pane):
-            ws_id = str(herdr_pane).split(":")[0]
-            try:
-                p = await asyncio.create_subprocess_exec(
-                    herdr_bin, "worktree", "remove", "--workspace", ws_id, "--force",
-                    stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.DEVNULL,
-                )
-                await asyncio.wait_for(p.communicate(), timeout=3.0)
-            except Exception as exc:
-                logger.debug("herdr worktree remove %s: %s", ws_id, exc)
-
-            try:
-                p = await asyncio.create_subprocess_exec(
-                    herdr_bin, "workspace", "close", ws_id,
-                    stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.DEVNULL,
-                )
-                await asyncio.wait_for(p.communicate(), timeout=3.0)
-            except Exception as exc:
-                logger.debug("herdr workspace close %s: %s", ws_id, exc)
-
-        # 4. Unregister from active hands & detach mirror
+        # 3. Unregister from active hands
         if key is not None:
             self.unregister_active_hand(key)
         else:
             self.unregister_active_hand(pane_id)
 
-        # 5. Mark killed in HerdrHandSync discovery cache so reconciliation never resurrects it
-        if hasattr(self, "_hand_sync") and self._hand_sync is not None:
-            if hasattr(self._hand_sync, "mark_killed"):
-                self._hand_sync.mark_killed(herdr_pane, pane_id, key)
-            elif hasattr(self._hand_sync, "discovered"):
-                self._hand_sync.discovered.pop(herdr_pane, None)
-                self._hand_sync.discovered.pop(pane_id, None)
-                if key:
-                    self._hand_sync.discovered.pop(key, None)
-
-        # 6. Broadcast hands_status to all connected SSE clients
+        # 4. Broadcast hands_status to all connected SSE clients
         self._broadcast_hands()
 
         return web.json_response({
             "ok": True,
             "pane_id": pane_id,
-            "herdr_pane_id": herdr_pane,
             "status": "killed",
         })
 
@@ -1197,29 +1119,6 @@ class WebUIServer:
         out.pop("input_handler", None)
         return out
 
-    async def _deliver_herdr_pane_text(self, herdr_pane: str, text: str) -> bool:
-        """Best-effort delivery of operator text/input into a live Herdr PTY pane."""
-        if not herdr_pane:
-            return False
-        herdr_bin = os.environ.get("GOLEM_HERDR_BIN") or os.environ.get("HERDR_BIN", "herdr")
-        for subcmd in (
-            [herdr_bin, "pane", "send", str(herdr_pane), text],
-            [herdr_bin, "pane", "write", str(herdr_pane), text],
-        ):
-            try:
-                proc = await asyncio.create_subprocess_exec(
-                    *subcmd,
-                    stdin=asyncio.subprocess.DEVNULL,
-                    stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.DEVNULL,
-                )
-                await asyncio.wait_for(proc.communicate(), timeout=2.5)
-                if proc.returncode == 0:
-                    return True
-            except Exception as exc:
-                logger.debug("Herdr PTY input command %s skipped: %s", subcmd[:3], exc)
-        return False
-
     async def handle_steer_hand(self, request: web.Request) -> web.Response:
         """
         Queue a mid-flight steering note for an active Hand (`POST /api/hands/{pane_id}/steer`).
@@ -1261,15 +1160,11 @@ class WebUIServer:
 
         pty_delivered = False
         custom_handler = self._hand_meta.get(key, {}).get("input_handler")
-        if deliver_pty:
-            if callable(custom_handler):
-                res = custom_handler(clean_note + "\n")
-                if asyncio.iscoroutine(res):
-                    await res
-                pty_delivered = True
-            else:
-                target_pane = str(hand.get("herdr_pane_id") or key)
-                pty_delivered = await self._deliver_herdr_pane_text(target_pane, clean_note + "\n")
+        if deliver_pty and callable(custom_handler):
+            res = custom_handler(clean_note + "\n")
+            if asyncio.iscoroutine(res):
+                await res
+            pty_delivered = True
 
         entry = {
             "note": clean_note,
@@ -1339,9 +1234,6 @@ class WebUIServer:
             if asyncio.iscoroutine(res):
                 await res
             delivered = True
-        else:
-            target_pane = str(hand.get("herdr_pane_id") or key)
-            delivered = await self._deliver_herdr_pane_text(target_pane, wire_text)
 
         display_input = raw_input.strip() or "<ENTER>"
         trace_line = f"\r\n\x1b[1;36m[OPERATOR PTY INPUT]\x1b[0m {display_input}\r\n"
@@ -2161,8 +2053,6 @@ class WebUIServer:
             if self._active_hands:
                 init_hands = format_sse_event("hands_status", [self._serialize_hand_public(h) for h in list(self._active_hands.values())])
                 await response.write(init_hands.encode("utf-8"))
-            for snap in self._pane_mirror.snapshots():
-                await response.write(format_sse_event("pane_frame", snap).encode("utf-8"))
             for ev_name, ev_payload in self._cdp_mirror.initial_sse_frames():
                 await response.write(format_sse_event(ev_name, ev_payload).encode("utf-8"))
             self._cdp_mirror.ensure_polling()
@@ -2314,10 +2204,6 @@ class WebUIServer:
                 except Exception:
                     pass
                 self._telemetry_task = asyncio.create_task(self._telemetry_loop())
-                if self._hand_sync_enabled and self._hand_sync_task is None:
-                    self._hand_sync_task = asyncio.create_task(self._hand_sync.run())
-                for _pid, _target in list(self._pane_targets.items()):
-                    self._mirror_attach(_pid, _target)
                 # Auto-start simulated hands if requested via environment variable
                 sim_env = os.environ.get("GOLEM_SIMULATE_HANDS")
                 if sim_env:
@@ -2369,13 +2255,6 @@ class WebUIServer:
                     pass
                 self._telemetry_task = None
 
-            if self._hand_sync_task is not None:
-                self._hand_sync_task.cancel()
-                try:
-                    await self._hand_sync_task
-                except (asyncio.CancelledError, Exception):
-                    pass
-                self._hand_sync_task = None
             if self._eyes_observer is not None:
                 try:
                     await self._eyes_observer.stop_monitoring()
@@ -2384,7 +2263,6 @@ class WebUIServer:
                 self._eyes_observer = None
                 self.eyes_observer = None
 
-            await self._pane_mirror.shutdown()
             await self._cdp_mirror.shutdown()
 
             # Notify and flush active subscriber queues with shutdown sentinel
@@ -2465,8 +2343,6 @@ class WebUIServer:
                     for k in prune_keys:
                         self._active_hands.pop(k, None)
                         self._hand_meta.pop(k, None)
-                        self._pane_targets.pop(k, None)
-                        self._mirror_detach(k)
                     if prune_keys:
                         self._broadcast_hands()
 

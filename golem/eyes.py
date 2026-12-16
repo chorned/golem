@@ -11,7 +11,7 @@ Features:
 - Emits ShoulderTapAlert ("blocker", "completion") over ShoulderTapEventBus to wake The Mouth.
 - Resilient offline fallback and mock-environment detection preserving test compatibility.
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 
 from __future__ import annotations
@@ -316,7 +316,7 @@ class EyesTaskObserver:
         self.bound_buffer = buffer_source
 
     def bind_task_log(self, log_path: str) -> None:
-        """Bind a specific active task log file path in /tmp/herdr_tasks/ or filesystem."""
+        """Bind a specific active task log file path in /tmp/golem_tasks/ or filesystem."""
         self.bound_task_log = log_path
 
     def _publish_eye_event(self, alert_type: str, summary: str, data: Dict[str, Any]) -> None:
@@ -397,7 +397,7 @@ class EyesTaskObserver:
     async def read_buffer(self, pane: Optional[str] = None, lines: Optional[int] = None) -> str:
         """
         Fetch latest buffer text from bound source, buffer_observer,
-        /tmp/herdr_tasks/ active task log, or webui_server active hands buffer.
+        /tmp/golem_tasks/ active task log, or webui_server active hands buffer.
         """
         target_pane = pane or self.pane
         target_lines = lines or self.buffer_lines
@@ -435,7 +435,7 @@ class EyesTaskObserver:
             except Exception as e:
                 logger.debug(f"Error reading bound_task_log ({self.bound_task_log}): {e}")
 
-        # 3. Read from buffer_observer (herdr client / runner observer)
+        # 3. Read from buffer_observer (runner observer)
         if self.buffer_observer is not None:
             if hasattr(self.buffer_observer, "read_buffer"):
                 try:
@@ -451,7 +451,7 @@ class EyesTaskObserver:
                 except Exception as e:
                     logger.warning(f"Error reading buffer from observer for pane '{target_pane}': {e}")
 
-        # 4. Check active task logs in /tmp/herdr_tasks/ or /tmp/golem_tasks/
+        # 4. Check active task logs in /tmp/golem_tasks/
         try:
             active_log = RunnerBufferObserver.get_active_task_log(target_pane)
             if active_log:
@@ -461,7 +461,7 @@ class EyesTaskObserver:
                     self._last_read_sources[target_pane] = "task_log"
                     return out
         except Exception as e:
-            logger.debug(f"Error reading active task log in /tmp/herdr_tasks: {e}")
+            logger.debug(f"Error reading active task log in /tmp/golem_tasks: {e}")
 
         # 5. Check WebUI server active hands buffer tail
         server = self.webui_server
