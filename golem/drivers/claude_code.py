@@ -44,7 +44,7 @@ class ClaudeCodeDriver(AcpAgentDriver):
             extra_args=extra_args,
             env=env,
             engine="claude_code",
-            acp_bin=resolved_bin,
+            acp_bin=claude_bin,
             **kwargs,
         )
         self.claude_bin: str = resolved_bin or "/usr/local/bin/claude"

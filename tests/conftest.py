@@ -2,7 +2,7 @@
 tests/conftest.py
 Global pytest configuration and fixtures for Golem test suite.
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 import os
 import pytest
@@ -59,9 +59,12 @@ _ACP_AND_BACKEND_ENV_KEYS = (
 @pytest.fixture(autouse=True)
 def clean_engine_env():
     """Ensure engine, ACP backend, and baseline test API key env vars stay isolated across tests."""
+    from golem.config import clear_env_cache
+
     saved_keys = {k: os.environ.get(k) for k in ("GEMINI_API_KEY", "LLM_API_KEY")}
     for key in _ACP_AND_BACKEND_ENV_KEYS:
         os.environ.pop(key, None)
+    clear_env_cache()
     yield
     for key in _ACP_AND_BACKEND_ENV_KEYS:
         os.environ.pop(key, None)
@@ -70,6 +73,7 @@ def clean_engine_env():
             os.environ.pop(key, None)
         else:
             os.environ[key] = val
+    clear_env_cache()
 
 
 @pytest.fixture(autouse=True)

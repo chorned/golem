@@ -200,12 +200,56 @@ class TestConfigModule(unittest.TestCase):
             self.assertEqual(get_mouth_model(), "legacy-gemini-model")
 
     def test_disk_fallback_when_environ_cleared(self) -> None:
+        import tempfile
+        from pathlib import Path
+        import golem.config as g_cfg
+
+        # 1. Hermetic default in test mode falls back to .env.example (never live developer .env)
+        g_cfg.clear_env_cache()
         with patch.dict(os.environ, {}, clear=True):
             self.assertIn(get_mouth_model(), ("gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.8-flash-high"))
             self.assertIn(get_eyes_model(), ("gemini-3.5-flash-lite", "gemini-flash-lite-latest"))
             self.assertIn(get_nose_model(), ("gemini-3.5-flash-lite", "gemini-flash-lite-latest"))
             self.assertIn(get_engine_model("antigravity"), ("gemini-4-neon", "gemini-4-hydrogen-high", "gemini-3.8-flash-high"))
             self.assertEqual(get_active_engine(), "antigravity")
+
+        # 2. Explicit temporary _ENV_PATH override is still read from disk cleanly
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_env = Path(tmpdir) / ".env"
+            tmp_env.write_text(
+                "GOLEM_ENGINE=claude_code\nMOUTH_MODEL=temp-mouth-model\n",
+                encoding="utf-8",
+            )
+            with patch.object(g_cfg, "_ENV_PATH", tmp_env):
+                g_cfg.clear_env_cache()
+                with patch.dict(os.environ, {}, clear=True):
+                    self.assertEqual(get_active_engine(), "claude_code")
+                    self.assertEqual(get_mouth_model(), "temp-mouth-model")
+        g_cfg.clear_env_cache()
+
+    def test_resolve_acp_command_prefers_mock_in_test_mode_over_host_binaries(self) -> None:
+        from golem.acp_client import resolve_acp_command
+
+        with patch("shutil.which", return_value="/usr/local/bin/fake-host-cli"), \
+             patch("os.path.exists", return_value=True), \
+             patch.dict(os.environ, {"GOLEM_TEST_MODE": "1"}, clear=False):
+            for eng in ("opencode", "claude_code", "hermes", "acp"):
+                cmd = resolve_acp_command(eng)
+                self.assertTrue(
+                    any("mock_acp_server.py" in part for part in cmd),
+                    f"Expected mock_acp_server.py in test mode for {eng}, got {cmd}",
+                )
+
+        # Still honors explicit env override even in test mode
+        with patch.dict(os.environ, {"GOLEM_TEST_MODE": "1", "GOLEM_OPENCODE_ACP_CMD": "custom-oc acp"}, clear=False):
+            self.assertEqual(resolve_acp_command("opencode"), ["custom-oc", "acp"])
+
+        # Falls back to host binary when _is_test_mode is False
+        with patch("golem.acp_client._is_test_mode", return_value=False), \
+             patch("shutil.which", return_value="/usr/local/bin/opencode"), \
+             patch("os.path.exists", return_value=True), \
+             patch.dict(os.environ, {"GOLEM_OPENCODE_ACP_CMD": "", "OPENCODE_ACP_CMD": "", "OPENCODE_BIN": ""}, clear=False):
+            self.assertEqual(resolve_acp_command("opencode"), ["/usr/local/bin/opencode", "acp"])
 
     def test_zero_hardcoding_when_env_file_missing(self) -> None:
         with patch("golem.config._get_file_env", return_value={}):

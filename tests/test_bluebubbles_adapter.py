@@ -3,7 +3,7 @@ Unit tests for BlueBubbles iMessage Transport Adapter and unified Chief of Staff
 Tests webhook authorization, sender whitelist, message routing, outbound chunking,
 preflight alignment ("Grill-Me") over iMessage, and executive command execution.
 
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 
 import asyncio
@@ -16,7 +16,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import quote
 
 from aiohttp import web
-from aiohttp.test_utils import AioHTTPTestCase, unittest_run_loop
+from aiohttp.test_utils import AioHTTPTestCase
 
 import app
 import golem  # noqa: F401
@@ -222,8 +222,11 @@ class TestBlueBubblesWebhookServer(AioHTTPTestCase):
         self.transport.send_reaction = AsyncMock(return_value=None)
         self.transport.set_typing_indicator = AsyncMock(return_value=None)
 
+        async def _health(_request):
+            return web.Response(text="ok")
+
         app_instance = web.Application()
-        app_instance.router.add_get("/health", lambda _: web.Response(text="ok"))
+        app_instance.router.add_get("/health", _health)
         app_instance.router.add_post(self.transport.webhook_path, self.transport._handle_webhook)
         return app_instance
 
@@ -233,13 +236,11 @@ class TestBlueBubblesWebhookServer(AioHTTPTestCase):
                 self.loop.run_until_complete(self.transport.stop())
         super().tearDown()
 
-    @unittest_run_loop
     async def test_health_check(self):
         resp = await self.client.get("/health")
         self.assertEqual(resp.status, 200)
         self.assertEqual(await resp.text(), "ok")
 
-    @unittest_run_loop
     async def test_webhook_unauthorized_missing_password(self):
         payload = {"type": "new-message", "data": {"text": "hello"}}
         resp = await self.client.post("/bluebubbles-webhook", json=payload)
@@ -247,13 +248,11 @@ class TestBlueBubblesWebhookServer(AioHTTPTestCase):
         res_json = await resp.json()
         self.assertEqual(res_json.get("error"), "unauthorized")
 
-    @unittest_run_loop
     async def test_webhook_unauthorized_wrong_password(self):
         payload = {"type": "new-message", "data": {"text": "hello"}}
         resp = await self.client.post("/bluebubbles-webhook?password=wrong_pass", json=payload)
         self.assertEqual(resp.status, 401)
 
-    @unittest_run_loop
     async def test_webhook_whitelist_rejection(self):
         payload = {
             "type": "new-message",
@@ -269,7 +268,6 @@ class TestBlueBubblesWebhookServer(AioHTTPTestCase):
         self.assertEqual(res_json.get("reason"), "unauthorized_sender")
         self.assertEqual(len(self.dispatched_messages), 0)
 
-    @unittest_run_loop
     async def test_webhook_whitelist_allowed(self):
         payload = {
             "type": "new-message",
@@ -292,7 +290,6 @@ class TestBlueBubblesWebhookServer(AioHTTPTestCase):
         self.assertEqual(dispatched["chat_guid"], "iMessage;-;k.horned@gmail.com")
         self.assertEqual(dispatched["text"], "Hello AGY from authorized handle")
 
-    @unittest_run_loop
     async def test_webhook_whitelist_allowed_phone_number(self):
         payload = {
             "type": "new-message",
@@ -332,7 +329,6 @@ class TestBlueBubblesWebhookServer(AioHTTPTestCase):
         self.assertEqual(dispatched["chat_guid"], "iMessage;-;+15550199999")
         self.assertEqual(dispatched["text"], "Order salmon from HEB")
 
-    @unittest_run_loop
     async def test_webhook_ignore_from_me(self):
         payload = {
             "type": "new-message",
@@ -350,7 +346,6 @@ class TestBlueBubblesWebhookServer(AioHTTPTestCase):
         await asyncio.sleep(0.05)
         self.assertEqual(len(self.dispatched_messages), 0)
 
-    @unittest_run_loop
     async def test_webhook_chat_guid_prefers_chats_over_message_guid(self):
         """Verify chat_guid is extracted from chats[0]['guid'] rather than message data['guid']."""
         payload = {
@@ -375,7 +370,6 @@ class TestBlueBubblesWebhookServer(AioHTTPTestCase):
         self.assertEqual(dispatched["chat_guid"], "iMessage;-;k.horned@gmail.com")
         self.assertNotEqual(dispatched["chat_guid"], "EA4CA9CA-4886-480A-B21E-ACF2FAA68DB8")
 
-    @unittest_run_loop
     async def test_webhook_chat_guid_fallback_to_handle(self):
         """Verify chat_guid properly falls back to direct handle GUID when chats list is omitted."""
         payload = {
@@ -393,7 +387,6 @@ class TestBlueBubblesWebhookServer(AioHTTPTestCase):
         dispatched = self.dispatched_messages[0]
         self.assertEqual(dispatched["chat_guid"], "iMessage;-;k.horned@gmail.com")
 
-    @unittest_run_loop
     async def test_webhook_message_coalescing(self):
         """Verify rapid-fire split share-sheet messages are coalesced into a single dispatch."""
         self.transport.coalesce_seconds = 0.1

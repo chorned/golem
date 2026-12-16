@@ -47,15 +47,7 @@ class TestTier3WebUIAndAGYExecution(unittest.IsolatedAsyncioTestCase):
     """
 
     def _get_webui_mod(self):
-        for name in ["golem.webui.server", "golem.webui", "golem.webui.server"]:
-            try:
-                return importlib.import_module(name)
-            except ImportError:
-                pass
-        return None
-
-    def _get_runner_mod(self):
-        for name in ["golem.execution.runner", "golem.execution.runner"]:
+        for name in ["golem.webui.server", "golem.webui"]:
             try:
                 return importlib.import_module(name)
             except ImportError:
@@ -63,79 +55,75 @@ class TestTier3WebUIAndAGYExecution(unittest.IsolatedAsyncioTestCase):
         return None
 
     async def test_webui_broadcast_during_runner_yield(self):
-        """C01: WebUI broadcasts task yield events when runner yields running handle in 3.0s."""
+        """C01: WebUI broadcasts task start and live hand buffer events during async Hand execution."""
         webui_mod = self._get_webui_mod()
-        runner_mod = self._get_runner_mod()
-
-        if webui_mod is None:
-            self.skipTest("Milestone M3 pending: webui server module not yet created")
-        if runner_mod is None:
-            self.skipTest("Runner executor module not available")
+        self.assertIsNotNone(webui_mod, "golem.webui.server must be importable")
 
         broadcast_fn = getattr(webui_mod, "webui_broadcast", None)
-        if broadcast_fn is None:
-            self.skipTest("Milestone M3 pending: webui_broadcast not yet implemented")
+        self.assertIsNotNone(broadcast_fn, "webui_broadcast must be exported by golem.webui.server")
 
-        # Simulate execution yielding running handle
+        server = webui_mod.WebUIServer(port=18799)
+        server.loop = asyncio.get_running_loop()
         events_captured = []
 
         def mock_broadcast(event_type, data):
             events_captured.append((event_type, data))
-            return asyncio.sleep(0)
 
-        with patch.object(webui_mod, "webui_broadcast", side_effect=mock_broadcast):
-            # Emit task start and task yield events
-            await webui_mod.webui_broadcast("task_start", {"task": "build_service", "worker": "agy"})
-            await webui_mod.webui_broadcast("task_yield", {"status": "running", "pane": "p2", "pid": 12345})
+        dummy_sub: asyncio.Queue = asyncio.Queue()
+        server._subscribers.add(dummy_sub)
+        try:
+            with patch.object(server, "broadcast", side_effect=mock_broadcast):
+                server.register_active_hand(
+                    pane_id="hand-c01",
+                    node="hermes",
+                    command="build_service",
+                    pid=12345,
+                    worker="agy",
+                )
+                server.update_hand_buffer(pane_id="hand-c01", delta="Building service...\n", node="hermes")
+                await asyncio.sleep(0)
+        finally:
+            server._subscribers.discard(dummy_sub)
 
-        self.assertEqual(len(events_captured), 2)
-        self.assertEqual(events_captured[0][0], "task_start")
-        self.assertEqual(events_captured[1][0], "task_yield")
-        self.assertEqual(events_captured[1][1]["status"], "running")
+        event_types = [ev[0] for ev in events_captured]
+        self.assertIn("hands_status", event_types)
+        self.assertIn("hand-c01", server.active_hands)
+        self.assertIn("Building service...", server.active_hands["hand-c01"]["buffer_tail"])
 
 
 # ===========================================================================
-# 2. Combination 2 (R1 + R1/R2): Dual-Layer Shim Nested Imports & Mocks
+# 2. Combination 2 (R1 + R1/R2): Flattened Facade & Subpackage Identity
 # ===========================================================================
 class TestTier3DualLayerShimNestedImports(unittest.TestCase):
     """
-    Tier 3 tests: Dual-layer compatibility shim with nested dynamic imports
-    and bidirectional unittest.mock.patch propagation.
+    Tier 3 tests: Flattened `golem.<mod>` facades and subpackage `golem.<pkg>.<mod>`
+    imports preserve object identity and bidirectional unittest.mock.patch propagation.
     """
 
     def test_bidirectional_mock_patch_propagation(self):
-        """C02: Patching via golem directly mutates golem submodule and vice versa."""
-        if not GOLEM_AVAILABLE:
-            self.skipTest("Milestone M1 pending: dual-layer shim not yet active")
+        """C02: Patching via golem.gateway.ingress directly mutates flattened golem.ingress and vice versa."""
+        import golem.ingress as flat_ingress
+        import golem.gateway.ingress as sub_ingress
 
-        # Patch via golem namespace
-        try:
-            with patch("golem.config.get_default_hand_worker", return_value="custom-worker"):
-                import golem.config
-                val = golem.config.get_default_hand_worker()
-                self.assertEqual(val, "custom-worker", "Patching golem must mutate golem object")
-        except (ModuleNotFoundError, AttributeError):
-            self.skipTest("Shim mock propagation pending M1 shim completion")
+        sentinel = AsyncMock(return_value={"text": "patched"})
+        with patch("golem.gateway.ingress.call_gemini_api", new=sentinel):
+            self.assertIs(flat_ingress.call_gemini_api, sentinel)
+        with patch("golem.ingress.call_gemini_api", new=sentinel):
+            self.assertIs(sub_ingress.call_gemini_api, sentinel)
 
     def test_nested_submodule_object_identity(self):
-        """C02: Deeply nested submodules preserve exact object identity across namespaces."""
-        if not GOLEM_AVAILABLE:
-            self.skipTest("Milestone M1 pending: dual-layer shim not yet active")
-
+        """C02: Flattened and subpackage modules preserve exact object identity."""
         submodules_to_test = [
-            ("golem.sensory.bus", "golem.sensory.bus"),
-            ("golem.execution.runner", "golem.execution.runner"),
-            ("golem.transport.normalizer", "golem.transport.normalizer"),
+            ("golem.bus", "golem.sensory.bus"),
+            ("golem.delegation", "golem.execution.delegation"),
+            ("golem.normalizer", "golem.transport.normalizer"),
+            ("golem.ingress", "golem.gateway.ingress"),
         ]
 
-        for fm_name, g_name in submodules_to_test:
-            try:
-                mod_fm = importlib.import_module(fm_name)
-                mod_g = importlib.import_module(g_name)
-                self.assertIs(mod_fm, mod_g, f"{fm_name} must be identical object to {g_name}")
-            except ImportError:
-                # If particular submodule not yet migrated, continue
-                pass
+        for flat_name, sub_name in submodules_to_test:
+            mod_flat = importlib.import_module(flat_name)
+            mod_sub = importlib.import_module(sub_name)
+            self.assertIs(mod_flat, mod_sub, f"{flat_name} must be identical object to {sub_name}")
 
 
 # ===========================================================================
@@ -148,7 +136,7 @@ class TestTier3WebUITelemetryAndNoseSniffer(unittest.IsolatedAsyncioTestCase):
     """
 
     def _get_webui_mod(self):
-        for name in ["golem.webui.server", "golem.webui", "golem.webui.server"]:
+        for name in ["golem.webui.server", "golem.webui"]:
             try:
                 return importlib.import_module(name)
             except ImportError:

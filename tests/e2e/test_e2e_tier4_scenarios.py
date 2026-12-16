@@ -141,7 +141,7 @@ class TestTier4WebUILiveObservabilityScenario(unittest.IsolatedAsyncioTestCase):
     """
 
     def _get_webui_mod(self):
-        for name in ["golem.webui.server", "golem.webui", "golem.webui.server"]:
+        for name in ["golem.webui.server", "golem.webui"]:
             try:
                 return importlib.import_module(name)
             except ImportError:
@@ -151,19 +151,19 @@ class TestTier4WebUILiveObservabilityScenario(unittest.IsolatedAsyncioTestCase):
     async def test_webui_sse_and_rest_status_harmony(self):
         """S03: SSE broadcast stream and REST /api/status provide synchronized observability."""
         webui_mod = self._get_webui_mod()
-        if webui_mod is None:
-            self.skipTest("Milestone M3 pending: webui server module not yet created")
+        self.assertIsNotNone(webui_mod, "golem.webui.server must be importable")
 
         get_status = getattr(webui_mod, "get_system_status", None)
         format_sse = getattr(webui_mod, "format_sse_event", None)
+        self.assertIsNotNone(get_status, "get_system_status must be exported")
+        self.assertIsNotNone(format_sse, "format_sse_event must be exported")
 
-        if get_status and format_sse:
-            status = get_status()
-            sse_frame = format_sse("status_update", status)
+        status = get_status()
+        sse_frame = format_sse("status_update", status)
 
-            self.assertIn("event: status_update", sse_frame)
-            self.assertIn("data:", sse_frame)
-            self.assertTrue(sse_frame.endswith("\n\n"))
+        self.assertIn("event: status_update", sse_frame)
+        self.assertIn("data:", sse_frame)
+        self.assertTrue(sse_frame.endswith("\n\n"))
 
 
 # ===========================================================================
@@ -171,25 +171,21 @@ class TestTier4WebUILiveObservabilityScenario(unittest.IsolatedAsyncioTestCase):
 # ===========================================================================
 class TestTier4LegacyInvariantAndBackwardCompatibilityScenario(unittest.TestCase):
     """
-    Scenario 4: Legacy imports through golem continue to function identically,
-    and all project documentation and banners preserve the Lineage Invariant.
+    Scenario 4: Flattened and subpackage golem imports preserve identity,
+    and project documentation preserves the Lineage Invariant.
     """
 
     def test_lineage_invariant_preservation_and_legacy_shims(self):
-        """S04: Lineage invariant is codified and legacy imports resolve transparently."""
-        # Check lineage invariant in AGENTS.md
+        """S04: Lineage invariant is codified and flattened/subpackage facades share identity."""
         agents_md = os.path.join(PROJECT_DIR, "AGENTS.md")
         self.assertTrue(os.path.exists(agents_md))
         with open(agents_md, "r", encoding="utf-8") as f:
             content = f.read()
         self.assertIn(LINEAGE_INVARIANT, content)
 
-        # Check backward-compatible import of config and gateway
-        try:
-            import golem.config as fm_cfg
-            self.assertIsNotNone(fm_cfg)
-        except ImportError:
-            self.skipTest("golem shim not importable")
+        import golem.ingress as flat_ingress
+        import golem.gateway.ingress as sub_ingress
+        self.assertIs(flat_ingress, sub_ingress)
 
 
 if __name__ == "__main__":

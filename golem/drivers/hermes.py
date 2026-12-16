@@ -44,7 +44,7 @@ class HermesDriver(AcpAgentDriver):
             extra_args=extra_args,
             env=env,
             engine="hermes",
-            acp_bin=resolved_bin,
+            acp_bin=hermes_bin,
             **kwargs,
         )
         self.hermes_bin: str = resolved_bin

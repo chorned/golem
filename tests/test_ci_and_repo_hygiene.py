@@ -4,7 +4,7 @@ tests/test_ci_and_repo_hygiene.py
 Unit tests for Milestone 4: CI/CD Release Pipeline & Repository Hygiene.
 
 Lineage Invariant:
-Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh.
+Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale.
 """
 
 import os
@@ -14,7 +14,7 @@ import unittest
 import yaml
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-LINEAGE_INVARIANT = "Golem is the open-source evolution of First Mate, powered by Herdr's distributed PTY mesh."
+LINEAGE_INVARIANT = "Golem is the open-source evolution of First Mate, powered by ACP and SSH/Tailscale."
 
 
 class TestGithubActionsCIWorkflow(unittest.TestCase):

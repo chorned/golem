@@ -788,6 +788,10 @@ class TestThinIngressGateway(unittest.IsolatedAsyncioTestCase):
             posted_text = mock_post.call_args[0][3]
             self.assertIn("Update:", posted_text)
             mock_task.assert_called_once()
+            # Close the unawaited reload coroutine passed to the mocked create_task
+            coro = mock_task.call_args[0][0]
+            if hasattr(coro, "close"):
+                coro.close()
 
 
 if __name__ == "__main__":

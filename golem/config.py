@@ -30,7 +30,8 @@ LINEAGE = "Golem is the open-source evolution of First Mate, powered by ACP and 
 
 # Locate project root .env
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
-_ENV_PATH = _PROJECT_ROOT / ".env"
+_DEFAULT_ENV_PATH = _PROJECT_ROOT / ".env"
+_ENV_PATH = _DEFAULT_ENV_PATH
 _EXAMPLE_ENV_PATH = _PROJECT_ROOT / ".env.example"
 
 
@@ -86,12 +87,21 @@ def clear_env_cache() -> None:
     _get_raw_file_env.cache_clear()
 
 
+def _in_test_mode() -> bool:
+    return (
+        _is_test
+        or os.environ.get("GOLEM_TEST_MODE") == "1"
+        or os.environ.get("FIRSTMATE_TEST_MODE") == "1"
+    )
+
+
 def _get_file_env() -> Dict[str, str]:
     """
     Read key-value pairs directly from .env file on disk without modifying os.environ.
     Provides safe fallback when os.environ is cleared (e.g. in unit test fixtures).
-    If .env does not exist on disk (e.g. on a fresh clone or GitHub Actions runner),
-    falls back to reading .env.example while filtering placeholder secrets.
+    In test mode, ignores the live developer `.env` (unless `_ENV_PATH` was explicitly
+    overridden by a test or `GOLEM_ALLOW_LIVE_DOTENV_IN_TESTS=1`) and reads `.env.example`
+    while filtering placeholder secrets so tests stay hermetic and match CI.
     Backed by an in-memory mtime-validated cache with a lightweight TTL to eliminate
     synchronous disk I/O and stat() syscalls during high-frequency REST polling.
     Zero hardcoded strings in Python code.
@@ -109,14 +119,20 @@ def _get_file_env() -> Dict[str, str]:
         _FILE_ENV_CACHE_MTIME = None
         return {}
 
-    # Check _ENV_PATH first
-    try:
-        mtime = _ENV_PATH.stat().st_mtime
-        _FILE_ENV_CACHE_MTIME = mtime
-        _FILE_ENV_CACHE = dict(_get_raw_file_env(mtime, _ENV_PATH))
-        return dict(_FILE_ENV_CACHE)
-    except (OSError, ValueError):
-        pass
+    # Check _ENV_PATH first unless running hermetically in test mode against the live repo .env
+    allow_env_path = (
+        not _in_test_mode()
+        or _ENV_PATH != _DEFAULT_ENV_PATH
+        or os.environ.get("GOLEM_ALLOW_LIVE_DOTENV_IN_TESTS") == "1"
+    )
+    if allow_env_path:
+        try:
+            mtime = _ENV_PATH.stat().st_mtime
+            _FILE_ENV_CACHE_MTIME = mtime
+            _FILE_ENV_CACHE = dict(_get_raw_file_env(mtime, _ENV_PATH))
+            return dict(_FILE_ENV_CACHE)
+        except (OSError, ValueError):
+            pass
 
     # Fall back to _EXAMPLE_ENV_PATH if _ENV_PATH does not exist
     try:

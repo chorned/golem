@@ -47,7 +47,6 @@ class TestWebUIIdentityCollisionFix(unittest.TestCase):
         self.webui._active_hands[k1] = {
             "pane_id": "hand_CHO-155",
             "node": "oci-machine",
-            "herdr_pane": "hand_CHO-155",
             "status": "RUNNING",
         }
 
@@ -55,7 +54,6 @@ class TestWebUIIdentityCollisionFix(unittest.TestCase):
         self.webui._active_hands[k2] = {
             "pane_id": "hand_CHO-156",
             "node": "oci-machine",
-            "herdr_pane": "hand_CHO-156",
             "status": "RUNNING",
         }
 

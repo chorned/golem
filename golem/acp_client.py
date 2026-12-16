@@ -167,19 +167,19 @@ def resolve_acp_command(
         env_cmd = (os.environ.get("GOLEM_CLAUDE_CODE_ACP_CMD") or os.environ.get("CLAUDE_CODE_ACP_CMD") or "").strip()
         if env_cmd:
             return shlex.split(env_cmd)
-        bin_path = (
-            explicit_bin
-            or os.environ.get("CLAUDE_CODE_BIN")
-            or shutil.which("claude-code-acp")
-            or shutil.which("claude")
-        )
+        explicit_bin_path = (explicit_bin or os.environ.get("CLAUDE_CODE_BIN") or "").strip()
+        if explicit_bin_path and os.path.exists(explicit_bin_path):
+            if os.path.basename(explicit_bin_path).endswith(".py") or "mock_acp_server" in explicit_bin_path:
+                return [sys.executable, explicit_bin_path]
+            return [explicit_bin_path, "acp"] if os.path.basename(explicit_bin_path) == "claude" else [explicit_bin_path]
+        mock_srv = _mock_acp_server_path()
+        if _is_test_mode() and mock_srv.is_file():
+            return [sys.executable, str(mock_srv)]
+        bin_path = shutil.which("claude-code-acp") or shutil.which("claude")
         if bin_path and os.path.exists(bin_path):
             if os.path.basename(bin_path).endswith(".py") or "mock_acp_server" in bin_path:
                 return [sys.executable, bin_path]
             return [bin_path, "acp"] if os.path.basename(bin_path) == "claude" else [bin_path]
-        mock_srv = _mock_acp_server_path()
-        if _is_test_mode() and mock_srv.is_file():
-            return [sys.executable, str(mock_srv)]
         raise FileNotFoundError(
             "Claude Code ACP binary not found (set CLAUDE_CODE_ACP_CMD or CLAUDE_CODE_BIN)."
         )
@@ -188,19 +188,19 @@ def resolve_acp_command(
         env_cmd = (os.environ.get("GOLEM_OPENCODE_ACP_CMD") or os.environ.get("OPENCODE_ACP_CMD") or "").strip()
         if env_cmd:
             return shlex.split(env_cmd)
-        bin_path = (
-            explicit_bin
-            or os.environ.get("OPENCODE_BIN")
-            or shutil.which("opencode")
-            or os.path.expanduser("~/.local/bin/opencode")
-        )
+        explicit_bin_path = (explicit_bin or os.environ.get("OPENCODE_BIN") or "").strip()
+        if explicit_bin_path and os.path.exists(explicit_bin_path):
+            if os.path.basename(explicit_bin_path).endswith(".py") or "mock_acp_server" in explicit_bin_path:
+                return [sys.executable, explicit_bin_path]
+            return [explicit_bin_path, "acp"]
+        mock_srv = _mock_acp_server_path()
+        if _is_test_mode() and mock_srv.is_file():
+            return [sys.executable, str(mock_srv)]
+        bin_path = shutil.which("opencode") or os.path.expanduser("~/.local/bin/opencode")
         if bin_path and os.path.exists(bin_path):
             if os.path.basename(bin_path).endswith(".py") or "mock_acp_server" in bin_path:
                 return [sys.executable, bin_path]
             return [bin_path, "acp"]
-        mock_srv = _mock_acp_server_path()
-        if _is_test_mode() and mock_srv.is_file():
-            return [sys.executable, str(mock_srv)]
         raise FileNotFoundError(
             "OpenCode ACP binary not found (set OPENCODE_ACP_CMD or OPENCODE_BIN)."
         )
@@ -209,19 +209,19 @@ def resolve_acp_command(
         env_cmd = (os.environ.get("GOLEM_HERMES_ACP_CMD") or os.environ.get("HERMES_ACP_CMD") or "").strip()
         if env_cmd:
             return shlex.split(env_cmd)
-        bin_path = (
-            explicit_bin
-            or os.environ.get("HERMES_BIN")
-            or shutil.which("hermes")
-            or os.path.expanduser("~/.local/bin/hermes")
-        )
+        explicit_bin_path = (explicit_bin or os.environ.get("HERMES_BIN") or "").strip()
+        if explicit_bin_path and os.path.exists(explicit_bin_path):
+            if os.path.basename(explicit_bin_path).endswith(".py") or "mock_acp_server" in explicit_bin_path:
+                return [sys.executable, explicit_bin_path]
+            return [explicit_bin_path, "acp"]
+        mock_srv = _mock_acp_server_path()
+        if _is_test_mode() and mock_srv.is_file():
+            return [sys.executable, str(mock_srv)]
+        bin_path = shutil.which("hermes") or os.path.expanduser("~/.local/bin/hermes")
         if bin_path and os.path.exists(bin_path):
             if os.path.basename(bin_path).endswith(".py") or "mock_acp_server" in bin_path:
                 return [sys.executable, bin_path]
             return [bin_path, "acp"]
-        mock_srv = _mock_acp_server_path()
-        if _is_test_mode() and mock_srv.is_file():
-            return [sys.executable, str(mock_srv)]
         raise FileNotFoundError(
             "Hermes ACP binary not found (set HERMES_ACP_CMD or HERMES_BIN)."
         )

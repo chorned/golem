@@ -44,7 +44,7 @@ class OpenCodeDriver(AcpAgentDriver):
             extra_args=extra_args,
             env=env,
             engine="opencode",
-            acp_bin=resolved_bin,
+            acp_bin=opencode_bin,
             **kwargs,
         )
         self.opencode_bin: str = resolved_bin
