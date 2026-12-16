@@ -685,8 +685,20 @@ class MockAcpServer:
                     },
                 )
 
-        mcp_calls = re.findall(r"\[MCP_CALL:([a-zA-Z0-9_]+):(\{[^\n]*?\})\]", prompt_text)
+        mcp_calls = (
+            []
+            if prompt_text.lstrip().startswith("[Backstage Hand Completed]")
+            else re.findall(r"\[MCP_CALL:([a-zA-Z0-9_]+):(\{[^\n]*?\})\]", prompt_text)
+        )
         if mcp_calls:
+            pre_tool_match = re.search(r"\[PRE_TOOL_TEXT:([^\]]+)\]", prompt_text)
+            if pre_tool_match:
+                pre_txt = pre_tool_match.group(1).strip()
+                if pre_txt:
+                    await self._send_update(
+                        sid,
+                        {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": pre_txt}},
+                    )
             outputs: List[Dict[str, Any]] = []
             for t_name, raw_args in mcp_calls:
                 try:
@@ -722,20 +734,31 @@ class MockAcpServer:
             history_user_turns = [h["text"] for h in sess.history if h["role"] == "user"]
             last_res = outputs[-1]["result"]
             if isinstance(last_res, dict) and last_res.get("yielded"):
-                reply = (
-                    f"Heads up — running `{outputs[-1]['tool']}` in the background now "
-                    f"(session `{sid}` unlocked). I'll brief you as soon as it settles."
-                )
+                already_posted = str(last_res.get("already_posted_to_user") or "").strip()
+                if "[EMPTY_POST_YIELD]" in prompt_text:
+                    reply = ""
+                elif already_posted:
+                    node_lbl = str(last_res.get("target_node") or "hermes")
+                    reply = (
+                        f"Follow-up on `{node_lbl}` (received already_posted_to_user={already_posted!r}): "
+                        f"background runner active in session `{sid}` — I'll brief you when it finishes."
+                    )
+                else:
+                    reply = (
+                        f"Heads up — running `{outputs[-1]['tool']}` in the background now "
+                        f"(session `{sid}` unlocked). I'll brief you as soon as it settles."
+                    )
             else:
                 reply = (
                     f"Completed MCP turn ({len(outputs)} call(s), session `{sid}`, "
                     f"turns={len(history_user_turns)}): {json.dumps(outputs, default=str)[:24000]}"
                 )
-            await self._send_update(
-                sid,
-                {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}},
-            )
-            sess.history.append({"role": "assistant", "text": reply})
+            if reply:
+                await self._send_update(
+                    sid,
+                    {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}},
+                )
+                sess.history.append({"role": "assistant", "text": reply})
             await self._send_result(
                 req_id,
                 {"stopReason": "end_turn", "usage": {"inputTokens": 120, "outputTokens": 45}},
