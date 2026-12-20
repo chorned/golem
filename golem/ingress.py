@@ -522,7 +522,21 @@ def compact_tool_output(tool_name: str, result: Any) -> Any:
                     else:
                         compact_tasks.append(t)
                 compacted["tasks"] = compact_tasks
-            for keep_key in ("status", "mode", "query", "success", "error", "message", "is_error", "timed_out", "cancelled"):
+            for keep_key in (
+                "status",
+                "mode",
+                "query",
+                "success",
+                "error",
+                "error_type",
+                "message",
+                "is_error",
+                "timed_out",
+                "cancelled",
+                "parent_key",
+                "parent_url",
+                "related_issue_key",
+            ):
                 if keep_key in result:
                     compacted[keep_key] = result[keep_key]
             return compacted if compacted else result
@@ -1413,6 +1427,251 @@ def _format_hand_event_for_webui(event_item: Any) -> Optional[str]:
         return None
 
     return None
+
+
+def _tool_error(message: str, *, error_type: str = "ValueError", **extra: Any) -> Dict[str, Any]:
+    """Construct a uniform structured ERROR dictionary for Mouth tool handlers."""
+    payload: Dict[str, Any] = {
+        "status": "ERROR",
+        "is_error": True,
+        "error": str(message),
+        "error_type": error_type,
+    }
+    payload.update(extra)
+    return payload
+
+
+def _require_optional_str(value: Any, field_name: str) -> Optional[str]:
+    """Validate an optional string argument; raises TypeError on non-string values."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value
+    raise TypeError(f"Invalid '{field_name}' argument: expected string, got {type(value).__name__}.")
+
+
+def _pick_str_alias(
+    args: Dict[str, Any],
+    *names: str,
+    required: bool = False,
+    canonical: Optional[str] = None,
+) -> Optional[str]:
+    """
+    Resolve the first non-empty string value across canonical and alias parameter names.
+    Raises TypeError if any present non-None candidate is not a string, or ValueError if required and absent.
+    """
+    for name in names:
+        if name in args and args[name] is not None:
+            val = args[name]
+            if not isinstance(val, str):
+                raise TypeError(f"Invalid '{name}' argument: expected string, got {type(val).__name__}.")
+            if val.strip():
+                return val
+    if required:
+        raise ValueError(f"Missing required argument '{canonical or names[0]}'.")
+    return None
+
+
+def _coerce_bool_arg(value: Any, field_name: str, default: bool = False) -> bool:
+    """Safely coerce a boolean tool argument (bool, 0/1, or 'true'/'false' string)."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("true", "1", "yes"):
+            return True
+        if low in ("false", "0", "no", ""):
+            return False
+        raise ValueError(f"Invalid boolean for '{field_name}': {value!r}.")
+    raise TypeError(f"Invalid '{field_name}' argument: expected boolean, got {type(value).__name__}.")
+
+
+def _normalize_str_list_arg(
+    args: Dict[str, Any],
+    *names: str,
+    field_name: str,
+) -> Optional[List[str]]:
+    """
+    Normalize a list-of-strings argument across aliases, coercing a single string
+    (or comma-separated string) into a list of stripped non-empty strings.
+    Returns None if none of the keys are provided (or all are None).
+    Raises TypeError on invalid container or element types.
+    """
+    saw_empty = False
+    for name in names:
+        if name not in args or args[name] is None:
+            continue
+        raw = args[name]
+        if isinstance(raw, str):
+            parsed = [part.strip() for part in raw.split(",") if part.strip()]
+            if parsed:
+                return parsed
+            saw_empty = True
+        elif isinstance(raw, (list, tuple)):
+            parsed_list: List[str] = []
+            for idx, item in enumerate(raw):
+                if not isinstance(item, str):
+                    raise TypeError(
+                        f"Invalid item at '{field_name}[{idx}]': expected string, got {type(item).__name__}."
+                    )
+                clean = item.strip()
+                if clean:
+                    parsed_list.append(clean)
+            if parsed_list:
+                return parsed_list
+            saw_empty = True
+        else:
+            raise TypeError(
+                f"Invalid '{name}' argument: expected list of strings or string, got {type(raw).__name__}."
+            )
+    return [] if saw_empty else None
+
+
+def _normalize_memory_changes(raw_changes: Any) -> List[Any]:
+    """
+    Validate and normalize `propose_memory_update` changes list, aliasing `path` -> `rel_path`.
+    Raises TypeError or ValueError on malformed inputs.
+    """
+    from golem.wiki import StagedChange
+
+    if raw_changes is None:
+        raise ValueError("'changes' must be a non-empty list of staged memory updates.")
+    if not isinstance(raw_changes, (list, tuple)):
+        raise TypeError(f"Invalid 'changes' argument: expected list, got {type(raw_changes).__name__}.")
+    if not raw_changes:
+        raise ValueError("'changes' must be a non-empty list of staged memory updates.")
+
+    normalized: List[Any] = []
+    for idx, item in enumerate(raw_changes):
+        if isinstance(item, StagedChange):
+            normalized.append(item)
+            continue
+        if not isinstance(item, dict):
+            raise TypeError(
+                f"Invalid change at 'changes[{idx}]': expected object, got {type(item).__name__}."
+            )
+        rel_path = _pick_str_alias(
+            item,
+            "rel_path",
+            "path",
+            required=True,
+            canonical=f"changes[{idx}].rel_path",
+        )
+        assert rel_path is not None
+        clean_rel_path = rel_path.strip()
+        if not clean_rel_path:
+            raise ValueError(f"'changes[{idx}].rel_path' must be a non-empty string.")
+        if "\x00" in clean_rel_path:
+            raise ValueError(f"Invalid null byte in 'changes[{idx}].rel_path'.")
+
+        if "content" not in item or item["content"] is None:
+            raise ValueError(f"Missing required argument 'changes[{idx}].content'.")
+        if not isinstance(item["content"], str):
+            raise TypeError(
+                f"Invalid 'changes[{idx}].content': expected string, got {type(item['content']).__name__}."
+            )
+
+        raw_tier = item.get("tier")
+        if raw_tier is None:
+            tier = "fact"
+        elif isinstance(raw_tier, str):
+            tier = raw_tier.strip().lower() or "fact"
+        else:
+            raise TypeError(
+                f"Invalid 'changes[{idx}].tier': expected string, got {type(raw_tier).__name__}."
+            )
+
+        normalized.append({
+            "tier": tier,
+            "rel_path": clean_rel_path,
+            "content": item["content"],
+        })
+    return normalized
+
+
+def _normalize_dispatch_subtasks_args(tool_args: Dict[str, Any]) -> Tuple[Optional[str], str, List[Dict[str, Any]]]:
+    """
+    Validate and normalize `dispatch_subtasks` inputs:
+      - parent_issue_key (or parent_key alias)
+      - execution_mode ('parallel' | 'sequential', default 'parallel')
+      - subtasks list with string subtask_index coercion and field type validation
+    """
+    parent_key = _pick_str_alias(tool_args, "parent_issue_key", "parent_key")
+    if parent_key is not None:
+        parent_key = parent_key.strip() or None
+
+    raw_mode = tool_args.get("execution_mode")
+    if raw_mode is None:
+        mode = "parallel"
+    elif not isinstance(raw_mode, str):
+        raise TypeError(f"Invalid 'execution_mode' argument: expected string, got {type(raw_mode).__name__}.")
+    else:
+        mode = raw_mode.strip().lower() or "parallel"
+        if mode not in ("parallel", "sequential"):
+            raise ValueError(
+                f"Invalid 'execution_mode' '{raw_mode}': expected 'parallel' or 'sequential'."
+            )
+
+    raw_subtasks = tool_args.get("subtasks")
+    if raw_subtasks is None:
+        raw_items: List[Any] = []
+    elif isinstance(raw_subtasks, (list, tuple)):
+        raw_items = list(raw_subtasks)
+    else:
+        raise TypeError(
+            f"Invalid 'subtasks' argument: expected list of subtask objects, got {type(raw_subtasks).__name__}."
+        )
+
+    normalized_subtasks: List[Dict[str, Any]] = []
+    for idx, item in enumerate(raw_items):
+        if not isinstance(item, dict):
+            raise TypeError(
+                f"Invalid subtask at 'subtasks[{idx}]': expected object, got {type(item).__name__}."
+            )
+        st = dict(item)
+        if "subtask_index" in st and st["subtask_index"] is not None:
+            raw_idx = st["subtask_index"]
+            if isinstance(raw_idx, bool):
+                raise ValueError(
+                    f"Invalid 'subtasks[{idx}].subtask_index': expected positive integer, got bool."
+                )
+            if isinstance(raw_idx, int):
+                coerced_idx = raw_idx
+            elif isinstance(raw_idx, str):
+                try:
+                    coerced_idx = int(raw_idx.strip())
+                except ValueError:
+                    raise ValueError(
+                        f"Invalid 'subtasks[{idx}].subtask_index': {raw_idx!r} is not a valid integer."
+                    )
+            else:
+                raise TypeError(
+                    f"Invalid 'subtasks[{idx}].subtask_index': expected integer or numeric string, got {type(raw_idx).__name__}."
+                )
+            if coerced_idx < 1:
+                raise ValueError(
+                    f"Invalid 'subtasks[{idx}].subtask_index': must be >= 1, got {coerced_idx}."
+                )
+            st["subtask_index"] = coerced_idx
+
+        for str_field in ("issue_key", "target_node", "role_name", "parent_key"):
+            if str_field in st and st[str_field] is not None:
+                _require_optional_str(st[str_field], f"subtasks[{idx}].{str_field}")
+
+        brief = _pick_str_alias(st, "task_brief", "task_description", "description", "command")
+        if brief is not None:
+            st["task_brief"] = brief
+
+        if "read_only" in st and st["read_only"] is not None:
+            st["read_only"] = _coerce_bool_arg(st["read_only"], f"subtasks[{idx}].read_only", default=False)
+
+        normalized_subtasks.append(st)
+
+    return parent_key, mode, normalized_subtasks
 
 
 class IngressGateway:
@@ -5564,9 +5823,15 @@ class IngressGateway:
         if not tickets_ctx or not isinstance(tickets_ctx, list):
             return parent_key, subtasks_list
 
-        existing_keys = {str(st.get("issue_key")).strip() for st in subtasks_list if st.get("issue_key")}
+        existing_keys = {
+            str(st.get("issue_key")).strip()
+            for st in subtasks_list
+            if isinstance(st, dict) and st.get("issue_key")
+        }
 
         for st_item in subtasks_list:
+            if not isinstance(st_item, dict):
+                continue
             if not st_item.get("parent_key"):
                 s_key = str(st_item.get("issue_key") or "").strip()
                 for pt in tickets_ctx:
@@ -5614,7 +5879,7 @@ class IngressGateway:
         try:
             from golem.linear_bridge import LinearBridge
             bridge = self._get_linear_bridge()
-            if not bridge.api_key or _linear_disabled_for_tests():
+            if bridge is None or not getattr(bridge, "api_key", None) or _linear_disabled_for_tests():
                 return
         except Exception:
             return
@@ -5816,24 +6081,73 @@ class IngressGateway:
 
     async def _execute_consult_memory(
         self,
-        path: str,
+        path: Any,
     ) -> Dict[str, Any]:
         """
         Execute consult_memory tool by reading a wiki runbook or context file.
         Returns full markdown content in the function response.
         """
-        from golem.wiki import DEFAULT_WIKI_DIR, read_wiki_document
-        clean_path = (path or "").strip().lstrip("/")
-        if not clean_path:
-            return {
-                "status": "ERROR",
-                "path": clean_path,
-                "error": "A relative wiki path is required for consult_memory.",
-            }
+        from golem.wiki import DEFAULT_WIKI_DIR, WikiError, read_wiki_document
 
-        wiki_root = Path(os.environ.get("GOLEM_WIKI_DIR") or DEFAULT_WIKI_DIR).resolve()
-        target_file = (wiki_root / clean_path).resolve()
-        if not target_file.is_file() or not str(target_file).startswith(str(wiki_root)):
+        if path is None:
+            return _tool_error(
+                "A relative wiki path is required for consult_memory.",
+                error_type="ValueError",
+                path="",
+            )
+        if not isinstance(path, str):
+            return _tool_error(
+                f"Invalid 'path' argument for consult_memory: expected string, got {type(path).__name__}.",
+                error_type="TypeError",
+                path="",
+            )
+
+        clean_path = path.strip().lstrip("/")
+        if not clean_path:
+            return _tool_error(
+                "A relative wiki path is required for consult_memory.",
+                error_type="ValueError",
+                path=clean_path,
+            )
+        if "\x00" in clean_path:
+            return _tool_error(
+                f"Invalid null byte in wiki path '{clean_path}'.",
+                error_type="ValueError",
+                path=clean_path,
+            )
+
+        try:
+            wiki_root = Path(os.environ.get("GOLEM_WIKI_DIR") or DEFAULT_WIKI_DIR).resolve()
+            target_file = (wiki_root / clean_path).resolve()
+        except (ValueError, PermissionError, OSError, RuntimeError) as exc:
+            return _tool_error(
+                f"Invalid wiki path '{clean_path}': {exc}",
+                error_type=type(exc).__name__,
+                path=clean_path,
+            )
+
+        try:
+            within_root = target_file.is_relative_to(wiki_root)
+        except AttributeError:
+            within_root = os.path.commonpath([str(wiki_root), str(target_file)]) == str(wiki_root)
+
+        if not within_root:
+            return _tool_error(
+                f"Wiki path '{clean_path}' escapes ~/.golem/wiki/ and is not allowed.",
+                error_type="PermissionError",
+                path=clean_path,
+            )
+
+        try:
+            exists_file = target_file.is_file()
+        except (ValueError, PermissionError, OSError) as exc:
+            return _tool_error(
+                f"Failed to access wiki path '{clean_path}': {exc}",
+                error_type=type(exc).__name__,
+                path=clean_path,
+            )
+
+        if not exists_file:
             return {
                 "status": "NOT_FOUND",
                 "path": clean_path,
@@ -5847,12 +6161,18 @@ class IngressGateway:
                 "path": clean_path,
                 "content": content,
             }
+        except (WikiError, ValueError, FileNotFoundError, PermissionError, OSError) as e:
+            return _tool_error(
+                f"Failed to read wiki document '{clean_path}': {e}",
+                error_type=type(e).__name__,
+                path=clean_path,
+            )
         except Exception as e:
-            return {
-                "status": "ERROR",
-                "path": clean_path,
-                "error": f"Failed to read wiki document '{clean_path}': {e}",
-            }
+            return _tool_error(
+                f"Failed to read wiki document '{clean_path}': {e}",
+                error_type=type(e).__name__,
+                path=clean_path,
+            )
 
     async def _execute_share_artifact(
         self,
@@ -5911,118 +6231,176 @@ class IngressGateway:
         Stages updates across the 4 memory tiers and attaches pending proposal to session.
         """
         from golem.wiki import GolemWiki
+
+        clean_summary = _require_optional_str(summary, "summary")
+        effective_summary = (clean_summary or "").strip() or "Operational memory update"
+        normalized_changes = _normalize_memory_changes(changes)
         wiki = GolemWiki()
-        proposal = wiki.propose_multi_update(changes=changes, summary=summary)
+        proposal = wiki.propose_multi_update(changes=normalized_changes, summary=effective_summary)
         if session is not None:
             session.pending_memory_proposal = proposal
         return proposal
 
     async def _execute_check_linear_task_status(
         self,
-        query: Optional[str] = None,
+        query: Optional[Any] = None,
         include_runtime_telemetry: bool = False,
+        issue_key: Optional[Any] = None,
+        ticket_key: Optional[Any] = None,
+        id: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """
         Unified handler for the Mouth `check_linear_task_status` tool.
-        Routes `query`:
+        Routes `query` (with safe alias normalization for `issue_key`/`ticket_key`/`id`):
           - Exact Linear issue identifier (`^[A-Za-z]+-\\d+$`) or UUID -> `bridge.get_issue(query)`
           - Non-empty free-text keyword string -> `bridge.search_issues(query, limit=10)`
           - Empty / None -> `bridge.get_project_task_tree(limit=10)`
         """
-        bridge = self._get_linear_bridge()
-        clean_query = str(query or "").strip()
-
-        if clean_query:
-            is_issue_identifier = bool(re.match(r"^[A-Za-z]+-\d+$", clean_query))
-            is_uuid = bool(
-                re.match(
-                    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
-                    clean_query,
-                )
+        try:
+            resolved_query = _pick_str_alias(
+                {
+                    "query": query,
+                    "issue_key": issue_key,
+                    "ticket_key": ticket_key,
+                    "id": id,
+                },
+                "query",
+                "issue_key",
+                "ticket_key",
+                "id",
             )
-            if is_issue_identifier or is_uuid:
-                issue = await bridge.get_issue(clean_query)
-                if isinstance(issue, dict) and issue.get("ok") is False:
-                    err_code = issue.get("error") or "NOT_FOUND"
-                    return {
-                        "status": err_code,
+            include_telemetry_flag = _coerce_bool_arg(
+                include_runtime_telemetry,
+                "include_runtime_telemetry",
+                default=False,
+            )
+        except (ValueError, TypeError) as exc:
+            return _tool_error(str(exc), error_type=type(exc).__name__)
+
+        bridge = self._get_linear_bridge()
+        if bridge is None:
+            return _tool_error(
+                "LinearBridge is unavailable or not configured.",
+                error_type="RuntimeError",
+            )
+
+        clean_query = (resolved_query or "").strip()
+
+        try:
+            if clean_query:
+                is_issue_identifier = bool(re.match(r"^[A-Za-z]+-\d+$", clean_query))
+                is_uuid = bool(
+                    re.match(
+                        r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+                        clean_query,
+                    )
+                )
+                if is_issue_identifier or is_uuid:
+                    issue = await bridge.get_issue(clean_query)
+                    if isinstance(issue, dict) and issue.get("ok") is False:
+                        err_code = issue.get("error") or "NOT_FOUND"
+                        return {
+                            "status": err_code,
+                            "mode": "issue",
+                            "query": clean_query,
+                            "error": err_code,
+                            "message": issue.get("message") or f"Linear issue '{clean_query}' was not found.",
+                        }
+                    res: Dict[str, Any] = {
+                        "status": "SUCCESS",
                         "mode": "issue",
                         "query": clean_query,
-                        "error": err_code,
-                        "message": issue.get("message") or f"Linear issue '{clean_query}' was not found.",
+                        "issue": issue,
                     }
-                res: Dict[str, Any] = {
+                    if include_telemetry_flag and isinstance(issue, dict):
+                        res["runtime_telemetry"] = self._build_ticket_runtime_telemetry(issue)
+                    return res
+
+                matches = await bridge.search_issues(clean_query, limit=10)
+                formatted_matches: List[Dict[str, Any]] = []
+                for item in (matches or []):
+                    if not isinstance(item, dict):
+                        continue
+                    raw_state = item.get("state")
+                    state_name = (
+                        raw_state.get("name", "Unknown")
+                        if isinstance(raw_state, dict)
+                        else (str(raw_state) if raw_state else "Unknown")
+                    )
+                    entry: Dict[str, Any] = {
+                        "identifier": item.get("identifier", ""),
+                        "title": item.get("title", ""),
+                        "state": state_name,
+                        "url": item.get("url", ""),
+                    }
+                    if isinstance(item.get("project"), dict) and item["project"].get("name"):
+                        entry["project"] = item["project"]["name"]
+                    elif isinstance(item.get("project"), str) and item["project"]:
+                        entry["project"] = item["project"]
+                    if isinstance(item.get("team"), dict) and item["team"].get("key"):
+                        entry["team"] = item["team"]["key"]
+                    elif isinstance(item.get("team"), str) and item["team"]:
+                        entry["team"] = item["team"]
+                    if isinstance(item.get("assignee"), dict) and item["assignee"].get("name"):
+                        entry["assignee"] = item["assignee"]["name"]
+                    elif isinstance(item.get("assignee"), str) and item["assignee"]:
+                        entry["assignee"] = item["assignee"]
+                    if item.get("labels"):
+                        entry["labels"] = item["labels"]
+                    if item.get("parent"):
+                        entry["parent"] = item["parent"]
+                    if item.get("description"):
+                        entry["description"] = item["description"]
+                    if include_telemetry_flag:
+                        entry["runtime_telemetry"] = self._build_ticket_runtime_telemetry(item)
+                    formatted_matches.append(entry)
+                return {
                     "status": "SUCCESS",
-                    "mode": "issue",
+                    "mode": "search",
                     "query": clean_query,
-                    "issue": issue,
+                    "tasks": formatted_matches,
                 }
-                if include_runtime_telemetry and isinstance(issue, dict):
-                    res["runtime_telemetry"] = self._build_ticket_runtime_telemetry(issue)
-                return res
 
-            matches = await bridge.search_issues(clean_query, limit=10)
-            formatted_matches: List[Dict[str, Any]] = []
-            for item in (matches or []):
-                if not isinstance(item, dict):
+            trees = await bridge.get_project_task_tree(limit=10)
+            formatted: List[Dict[str, Any]] = []
+            for parent in (trees or []):
+                if not isinstance(parent, dict):
                     continue
-                raw_state = item.get("state")
-                state_name = (
-                    raw_state.get("name", "Unknown")
-                    if isinstance(raw_state, dict)
-                    else (str(raw_state) if raw_state else "Unknown")
+                children_obj = parent.get("children")
+                children_nodes = children_obj.get("nodes", []) if isinstance(children_obj, dict) else []
+                subtasks_status = []
+                for c in (children_nodes or []):
+                    if not isinstance(c, dict):
+                        continue
+                    c_state = c.get("state")
+                    c_state_name = (
+                        c_state.get("name", "Unknown")
+                        if isinstance(c_state, dict)
+                        else (str(c_state) if c_state else "Unknown")
+                    )
+                    subtasks_status.append(
+                        f"[{c.get('identifier', '')}] {c.get('title', '')} -> {c_state_name}"
+                    )
+                p_state = parent.get("state")
+                p_state_name = (
+                    p_state.get("name", "Unknown")
+                    if isinstance(p_state, dict)
+                    else (str(p_state) if p_state else "Unknown")
                 )
-                entry: Dict[str, Any] = {
-                    "identifier": item.get("identifier", ""),
-                    "title": item.get("title", ""),
-                    "state": state_name,
-                    "url": item.get("url", ""),
+                entry = {
+                    "parent_key": parent.get("identifier", ""),
+                    "title": parent.get("title", ""),
+                    "state": p_state_name,
+                    "subtasks": subtasks_status,
                 }
-                if isinstance(item.get("project"), dict) and item["project"].get("name"):
-                    entry["project"] = item["project"]["name"]
-                elif isinstance(item.get("project"), str) and item["project"]:
-                    entry["project"] = item["project"]
-                if isinstance(item.get("team"), dict) and item["team"].get("key"):
-                    entry["team"] = item["team"]["key"]
-                elif isinstance(item.get("team"), str) and item["team"]:
-                    entry["team"] = item["team"]
-                if isinstance(item.get("assignee"), dict) and item["assignee"].get("name"):
-                    entry["assignee"] = item["assignee"]["name"]
-                elif isinstance(item.get("assignee"), str) and item["assignee"]:
-                    entry["assignee"] = item["assignee"]
-                if item.get("labels"):
-                    entry["labels"] = item["labels"]
-                if item.get("parent"):
-                    entry["parent"] = item["parent"]
-                if item.get("description"):
-                    entry["description"] = item["description"]
-                if include_runtime_telemetry:
-                    entry["runtime_telemetry"] = self._build_ticket_runtime_telemetry(item)
-                formatted_matches.append(entry)
-            return {
-                "status": "SUCCESS",
-                "mode": "search",
-                "query": clean_query,
-                "tasks": formatted_matches,
-            }
-
-        trees = await bridge.get_project_task_tree(limit=10)
-        formatted: List[Dict[str, Any]] = []
-        for parent in trees:
-            subtasks_status = [
-                f"[{c.get('identifier', '')}] {c.get('title', '')} -> {c.get('state', {}).get('name', 'Unknown')}"
-                for c in parent.get("children", {}).get("nodes", [])
-            ]
-            entry = {
-                "parent_key": parent.get("identifier", ""),
-                "title": parent.get("title", ""),
-                "state": parent.get("state", {}).get("name", "Unknown"),
-                "subtasks": subtasks_status,
-            }
-            if include_runtime_telemetry:
-                entry["runtime_telemetry"] = self._build_ticket_runtime_telemetry(parent)
-            formatted.append(entry)
-        return {"status": "SUCCESS", "tasks": formatted}
+                if include_telemetry_flag:
+                    entry["runtime_telemetry"] = self._build_ticket_runtime_telemetry(parent)
+                formatted.append(entry)
+            return {"status": "SUCCESS", "tasks": formatted}
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            return _tool_error(str(exc), error_type=type(exc).__name__)
 
     async def _execute_tool_call(
         self,
@@ -6034,232 +6412,344 @@ class IngressGateway:
         thread_ts: Optional[str] = None,
         **kwargs: Any,
     ) -> Dict[str, Any]:
-        """Dispatch a front-of-house Mouth tool call."""
-        if tool_name == "read_project_file":
-            return await _handle_read_project_file(tool_args)
-        elif tool_name == "check_eyes":
-            pane = tool_args.get("pane")
-            return await self._execute_check_eyes(session=session, pane=pane)
-        elif tool_name == "check_nose":
-            trigger_fresh_sniff = bool(tool_args.get("trigger_fresh_sniff", False))
-            return await self._execute_check_nose(trigger_fresh_sniff=trigger_fresh_sniff)
-        elif tool_name == "consult_memory":
-            path_arg = tool_args.get("path") or ""
-            return await self._execute_consult_memory(path=path_arg)
-        elif tool_name == "share_artifact":
-            path_arg = tool_args.get("path")
-            title_arg = tool_args.get("title")
-            art_id_arg = tool_args.get("artifact_id")
-            return await self._execute_share_artifact(
-                path=path_arg,
-                title=title_arg,
-                artifact_id=art_id_arg,
-                session=session,
-                client=client,
-                channel=channel,
-                thread_ts=thread_ts,
+        """Dispatch a front-of-house Mouth tool call with defensive validation and structured ERROR returns."""
+        if not isinstance(tool_name, str) or not tool_name.strip():
+            return _tool_error("Tool name must be a non-empty string.", error_type="ValueError")
+        if tool_args is None:
+            tool_args = {}
+        elif not isinstance(tool_args, dict):
+            return _tool_error(
+                f"Invalid arguments for tool '{tool_name}': expected object, got {type(tool_args).__name__}.",
+                error_type="TypeError",
             )
-        elif tool_name == "propose_memory_update":
-            summary = tool_args.get("summary") or "Operational memory update"
-            changes_arg = tool_args.get("changes") or []
-            proposal = await self._execute_propose_memory_update(
-                summary=summary,
-                changes=changes_arg,
-                session=session,
-            )
-            return {
-                "status": "SUCCESS",
-                "token": proposal.token,
-                "summary": proposal.summary,
-                "changes_count": len(proposal.changes),
-                "card": proposal.to_slack_card(),
-            }
-        elif tool_name == "plan_task_with_subtasks":
-            from golem.linear_bridge import LinearBridge
-            bridge = self._get_linear_bridge()
-            parent_title = tool_args.get("parent_title") or ""
-            parent_desc = tool_args.get("parent_description") or ""
-            thread_ref = _THREAD_REF.get() or (f"{channel}:{thread_ts}" if channel and thread_ts else "")
-            if thread_ref:
-                parent_desc = f"Thread: {thread_ref}\n{parent_desc}"
-            subtasks = tool_args.get("subtasks") or []
-            parent_key = (tool_args.get("parent_key") or "").strip()
-            related_issue_key = (tool_args.get("related_issue_key") or "").strip()
-            if not related_issue_key and not parent_key:
-                prior_cached = (
-                    (getattr(session, "linear_plan_cache", None) if session else None)
-                    or (_THREAD_PLAN_CACHE.get(thread_ref) if thread_ref else None)
+
+        try:
+            if tool_name == "read_project_file":
+                return await _handle_read_project_file(tool_args)
+            elif tool_name == "check_eyes":
+                pane = _require_optional_str(tool_args.get("pane"), "pane")
+                return await self._execute_check_eyes(session=session, pane=pane)
+            elif tool_name == "check_nose":
+                trigger_fresh_sniff = _coerce_bool_arg(
+                    tool_args.get("trigger_fresh_sniff", False),
+                    "trigger_fresh_sniff",
+                    default=False,
                 )
-                prior_parent_key = (
-                    (prior_cached.get("parent", {}).get("identifier") if isinstance(prior_cached, dict) else None)
-                    or (getattr(session, "active_linear_parent_key", None) if session else None)
-                    or (getattr(session, "linear_issue_key", None) if session else None)
+                return await self._execute_check_nose(trigger_fresh_sniff=trigger_fresh_sniff)
+            elif tool_name == "consult_memory":
+                path_arg = _pick_str_alias(tool_args, "path", "rel_path")
+                return await self._execute_consult_memory(path=path_arg if path_arg is not None else "")
+            elif tool_name == "share_artifact":
+                path_arg = _pick_str_alias(tool_args, "path", "rel_path")
+                title_arg = _require_optional_str(tool_args.get("title"), "title")
+                art_id_arg = _require_optional_str(tool_args.get("artifact_id"), "artifact_id")
+                return await self._execute_share_artifact(
+                    path=path_arg,
+                    title=title_arg,
+                    artifact_id=art_id_arg,
+                    session=session,
+                    client=client,
+                    channel=channel,
+                    thread_ts=thread_ts,
                 )
-                if prior_parent_key and str(prior_parent_key).strip():
-                    related_issue_key = str(prior_parent_key).strip()
-            plan_kwargs: Dict[str, Any] = {}
-            if parent_key:
-                plan_kwargs["parent_key"] = parent_key
-            if related_issue_key:
-                plan_kwargs["related_issue_key"] = related_issue_key
-            plan = await bridge.create_plan_with_subtasks(
-                parent_title,
-                parent_desc,
-                subtasks,
-                **plan_kwargs,
-            )
-            cached_plan = {
-                "parent": plan.get("parent", {}),
-                "subtasks": plan.get("subtasks", []),
-                "comments": [],
-            }
-            if session is not None:
-                session.linear_plan_cache = cached_plan
-                session.active_linear_parent_key = plan.get("parent", {}).get("identifier", "")
-                session.pending_subtasks = [
-                    st.get("identifier") or st.get("id") or str(idx)
-                    for idx, st in enumerate(plan.get("subtasks", []))
-                ]
-            if thread_ref:
-                _THREAD_PLAN_CACHE[thread_ref] = cached_plan
-            await self._register_planned_subtasks_on_webui(
-                plan.get("subtasks", []),
-                parent_key=plan.get("parent", {}).get("identifier", ""),
-                channel=channel,
-                thread_ts=thread_ts,
-                status="PLANNED",
-            )
-            res_payload: Dict[str, Any] = {
-                "status": "PLAN_CREATED",
-                "parent_key": plan.get("parent", {}).get("identifier", ""),
-                "parent_url": plan.get("parent", {}).get("url", ""),
-                "subtasks": plan.get("subtasks", []),
-            }
-            if plan.get("parent", {}).get("related_issue_key") or related_issue_key:
-                res_payload["related_issue_key"] = plan.get("parent", {}).get("related_issue_key") or related_issue_key
-            return res_payload
-        elif tool_name == "check_linear_task_status":
-            return await self._execute_check_linear_task_status(
-                query=tool_args.get("query"),
-                include_runtime_telemetry=bool(tool_args.get("include_runtime_telemetry", False)),
-            )
-        elif tool_name == "settle_linear_subtasks":
-            return await self._execute_settle_linear_subtasks(
-                tool_args=tool_args,
-                session=session,
-                channel=channel,
-                thread_ts=thread_ts,
-            )
-        elif tool_name == "approve_linear_task":
-            from golem.linear_bridge import LinearBridge
-            bridge = self._get_linear_bridge()
-            thread_ref = _THREAD_REF.get() or (f"{channel}:{thread_ts}" if channel and thread_ts else "")
-            cached = (getattr(session, "linear_plan_cache", None) if session else None) or _THREAD_PLAN_CACHE.get(thread_ref)
-            issue_key = tool_args.get("issue_key") or ""
-            if not issue_key and cached:
-                issue_key = cached.get("parent", {}).get("identifier", "")
-            if cached:
-                if isinstance(cached.get("parent"), dict):
-                    cached["parent"]["state"] = "Completed"
-                for st in cached.get("subtasks", []):
-                    if isinstance(st, dict):
-                        st["state"] = "Completed"
-            signoff = tool_args.get("signoff_comment") or "Approved by Carl."
-            await bridge.approve_and_complete_tree(issue_key, signoff)
-            webui = getattr(self, "webui_server", None)
-            if webui is not None and hasattr(webui, "clear_settled_hands"):
-                res = webui.clear_settled_hands(parent_key=issue_key)
-                if inspect.isawaitable(res):
-                    await res
-            return {
-                "status": "SUCCESS",
-                "message": f"Parent issue {issue_key} and all subtasks marked Completed.",
-            }
-        elif tool_name == "cancel_active_task":
-            if session is not None and hasattr(session, "cancel_execution"):
-                await session.cancel_execution()
-            return {"status": "CANCELLED", "message": "Active backstage execution stopped."}
-        elif tool_name == "dispatch_subtasks":
-            thread_ref = _THREAD_REF.get() or (f"{channel}:{thread_ts}" if channel and thread_ts else "")
-            cached = (getattr(session, "linear_plan_cache", None) if session else None) or _THREAD_PLAN_CACHE.get(thread_ref)
-            parent_key = tool_args.get("parent_issue_key")
-            if not parent_key and cached:
-                parent_key = cached.get("parent", {}).get("identifier")
-            mode = tool_args.get("execution_mode", "parallel")
-            subtasks_list = tool_args.get("subtasks", [])
-            parent_key, subtasks_list = self._hydrate_subtasks_from_linear_context(
-                thread_ref=thread_ref,
-                channel=channel or "",
-                parent_key=parent_key,
-                subtasks_list=subtasks_list,
-            )
-            cached_subs = cached.get("subtasks", []) if cached else []
-            for idx, st_item in enumerate(subtasks_list):
-                st_key = st_item.get("issue_key")
-                subtask_idx = st_item.get("subtask_index")
-                if not st_key or (subtask_idx is not None and not str(st_key).startswith("CHO-")):
-                    target_i = (subtask_idx - 1) if (subtask_idx is not None and 1 <= subtask_idx <= len(cached_subs)) else idx
-                    if 0 <= target_i < len(cached_subs):
-                        st_item["issue_key"] = cached_subs[target_i].get("identifier", "")
-            sub_kwargs = {k: v for k, v in tool_args.items() if k not in ("parent_issue_key", "execution_mode", "subtasks")}
-            acc = await self._execute_backstage_task(
-                parent_issue_key=parent_key,
-                execution_mode=mode,
-                subtasks=subtasks_list,
-                session=session,
-                client=client,
-                channel=channel,
-                thread_ts=thread_ts,
-                **sub_kwargs,
-            )
-            if isinstance(acc, dict):
-                acc = dict(acc)
-                acc.setdefault("target_node", tool_args.get("target_node") or "hermes")
-                acc.setdefault("cwd", tool_args.get("cwd"))
-                acc.setdefault("status", "SUCCESS")
-                acc.setdefault(
-                    "summary",
-                    str(acc.get("output_tail") or acc.get("output") or acc.get("error") or acc["status"])[-500:],
+            elif tool_name == "propose_memory_update":
+                summary = _require_optional_str(tool_args.get("summary"), "summary") or "Operational memory update"
+                changes_arg = _normalize_memory_changes(tool_args.get("changes"))
+                proposal = await self._execute_propose_memory_update(
+                    summary=summary,
+                    changes=changes_arg,
+                    session=session,
                 )
-                return acc
-            return acc.get_structured_summary()
-        elif tool_name == "dispatch_task":
-            cmd = tool_args.get("command") or tool_args.get("task_description") or ""
-            target_node = tool_args.get("target_node") or "hermes"
-            explicit_cwd = tool_args.get("cwd")
-            is_local = target_node.lower() in ("hermes", "localhost", "127.0.0.1", "fleet-control", "homelab-ops")
-            target_cwd = explicit_cwd if not is_local else (explicit_cwd or getattr(session, "target_cwd", None) or os.getcwd())
-            worker = tool_args.get("worker") or get_default_hand_worker() or "agy"
-            extra_args = {
-                k: v
-                for k, v in tool_args.items()
-                if k not in ("command", "task_desc", "task_description", "target_node", "target_cwd", "cwd", "worker")
-            }
-            acc = await self._execute_backstage_task(
-                command=cmd,
-                task_desc=cmd,
-                task_description=cmd,
-                target_node=target_node,
-                target_cwd=target_cwd,
-                session=session,
-                client=client,
-                channel=channel,
-                thread_ts=thread_ts,
-                worker=worker,
-                **extra_args,
-            )
-            if isinstance(acc, dict):
-                acc = dict(acc)
-                acc.setdefault("target_node", target_node)
-                acc["cwd"] = explicit_cwd if not is_local else acc.get("cwd", target_cwd)
-                acc.setdefault("status", "SUCCESS")
-                acc.setdefault(
-                    "summary",
-                    str(acc.get("output_tail") or acc.get("output") or acc.get("error") or acc["status"])[-500:],
+                return {
+                    "status": "SUCCESS",
+                    "token": proposal.token,
+                    "summary": proposal.summary,
+                    "changes_count": len(proposal.changes),
+                    "card": proposal.to_slack_card(),
+                }
+            elif tool_name == "plan_task_with_subtasks":
+                from golem.linear_bridge import normalize_plan_subtasks
+
+                bridge = self._get_linear_bridge()
+                if bridge is None:
+                    return _tool_error(
+                        "LinearBridge is unavailable or not configured.",
+                        error_type="RuntimeError",
+                    )
+                parent_title = _pick_str_alias(tool_args, "parent_title", "title") or ""
+                parent_desc = _pick_str_alias(tool_args, "parent_description", "description") or ""
+                parent_key_raw = _require_optional_str(tool_args.get("parent_key"), "parent_key")
+                related_key_raw = _require_optional_str(tool_args.get("related_issue_key"), "related_issue_key")
+                parent_key = (parent_key_raw or "").strip()
+                related_issue_key = (related_key_raw or "").strip()
+                if not parent_title.strip() and not parent_key:
+                    return _tool_error(
+                        "Missing required argument 'parent_title' (or 'title') for plan_task_with_subtasks.",
+                        error_type="ValueError",
+                    )
+                subtasks = normalize_plan_subtasks(tool_args.get("subtasks"))
+
+                thread_ref = _THREAD_REF.get() or (f"{channel}:{thread_ts}" if channel and thread_ts else "")
+                if thread_ref:
+                    parent_desc = f"Thread: {thread_ref}\n{parent_desc}"
+                if not related_issue_key and not parent_key:
+                    prior_cached = (
+                        (getattr(session, "linear_plan_cache", None) if session else None)
+                        or (_THREAD_PLAN_CACHE.get(thread_ref) if thread_ref else None)
+                    )
+                    prior_parent_key = (
+                        (prior_cached.get("parent", {}).get("identifier") if isinstance(prior_cached, dict) else None)
+                        or (getattr(session, "active_linear_parent_key", None) if session else None)
+                        or (getattr(session, "linear_issue_key", None) if session else None)
+                    )
+                    if prior_parent_key and str(prior_parent_key).strip():
+                        related_issue_key = str(prior_parent_key).strip()
+                plan_kwargs: Dict[str, Any] = {}
+                if parent_key:
+                    plan_kwargs["parent_key"] = parent_key
+                if related_issue_key:
+                    plan_kwargs["related_issue_key"] = related_issue_key
+                plan = await bridge.create_plan_with_subtasks(
+                    parent_title,
+                    parent_desc,
+                    subtasks,
+                    **plan_kwargs,
                 )
-                return acc
-            return acc.get_structured_summary()
-        return {"status": "ERROR", "error": f"Tool '{tool_name}' not dispatched via _execute_tool_call"}
+                if not isinstance(plan, dict):
+                    return _tool_error(
+                        "LinearBridge.create_plan_with_subtasks returned an invalid response.",
+                        error_type="RuntimeError",
+                    )
+                parent_obj = plan.get("parent") if isinstance(plan.get("parent"), dict) else {}
+                subtasks_out = plan.get("subtasks") if isinstance(plan.get("subtasks"), list) else []
+                cached_plan = {
+                    "parent": parent_obj,
+                    "subtasks": subtasks_out,
+                    "comments": [],
+                }
+                if session is not None:
+                    session.linear_plan_cache = cached_plan
+                    session.active_linear_parent_key = parent_obj.get("identifier", "")
+                    session.pending_subtasks = [
+                        (st.get("identifier") or st.get("id") or str(idx)) if isinstance(st, dict) else str(st)
+                        for idx, st in enumerate(subtasks_out)
+                    ]
+                if thread_ref:
+                    _THREAD_PLAN_CACHE[thread_ref] = cached_plan
+                await self._register_planned_subtasks_on_webui(
+                    subtasks_out,
+                    parent_key=parent_obj.get("identifier", ""),
+                    channel=channel,
+                    thread_ts=thread_ts,
+                    status="PLANNED",
+                )
+                res_payload: Dict[str, Any] = {
+                    "status": "PLAN_CREATED",
+                    "parent_key": parent_obj.get("identifier", ""),
+                    "parent_url": parent_obj.get("url", ""),
+                    "subtasks": subtasks_out,
+                }
+                if parent_obj.get("related_issue_key") or related_issue_key:
+                    res_payload["related_issue_key"] = parent_obj.get("related_issue_key") or related_issue_key
+                return res_payload
+            elif tool_name == "check_linear_task_status":
+                return await self._execute_check_linear_task_status(
+                    query=tool_args.get("query"),
+                    include_runtime_telemetry=tool_args.get("include_runtime_telemetry", False),
+                    issue_key=tool_args.get("issue_key"),
+                    ticket_key=tool_args.get("ticket_key"),
+                    id=tool_args.get("id"),
+                )
+            elif tool_name == "settle_linear_subtasks":
+                return await self._execute_settle_linear_subtasks(
+                    tool_args=tool_args,
+                    session=session,
+                    channel=channel,
+                    thread_ts=thread_ts,
+                )
+            elif tool_name == "approve_linear_task":
+                bridge = self._get_linear_bridge()
+                if bridge is None:
+                    return _tool_error(
+                        "LinearBridge is unavailable or not configured.",
+                        error_type="RuntimeError",
+                    )
+                thread_ref = _THREAD_REF.get() or (f"{channel}:{thread_ts}" if channel and thread_ts else "")
+                cached = (getattr(session, "linear_plan_cache", None) if session else None) or _THREAD_PLAN_CACHE.get(thread_ref)
+                issue_key = (
+                    _pick_str_alias(tool_args, "issue_key", "parent_key", "parent_issue_key", "ticket_key")
+                    or ""
+                ).strip()
+                if not issue_key and isinstance(cached, dict):
+                    parent_cached = cached.get("parent")
+                    if isinstance(parent_cached, dict):
+                        issue_key = str(parent_cached.get("identifier") or "").strip()
+                if not issue_key:
+                    return _tool_error(
+                        "No Linear issue_key specified and no active parent issue found in thread cache.",
+                        error_type="ValueError",
+                    )
+                signoff = (
+                    _pick_str_alias(tool_args, "signoff_comment", "comment")
+                    or "Approved by Carl."
+                )
+                approved = await bridge.approve_and_complete_tree(issue_key, signoff)
+                if approved is False:
+                    return _tool_error(
+                        f"LinearBridge did not approve issue '{issue_key}'.",
+                        error_type="RuntimeError",
+                    )
+                if isinstance(cached, dict):
+                    if isinstance(cached.get("parent"), dict):
+                        cached["parent"]["state"] = "Completed"
+                    for st in cached.get("subtasks", []):
+                        if isinstance(st, dict):
+                            st["state"] = "Completed"
+                webui = getattr(self, "webui_server", None)
+                if webui is not None and hasattr(webui, "clear_settled_hands"):
+                    try:
+                        res = webui.clear_settled_hands(parent_key=issue_key)
+                        if inspect.isawaitable(res):
+                            await res
+                    except Exception as webui_exc:
+                        logger.debug(f"WebUI clear_settled_hands warning: {webui_exc}")
+                return {
+                    "status": "SUCCESS",
+                    "issue_key": issue_key,
+                    "message": f"Parent issue {issue_key} and all subtasks marked Completed.",
+                }
+            elif tool_name == "cancel_active_task":
+                _require_optional_str(tool_args.get("reason"), "reason")
+                if session is not None and hasattr(session, "cancel_execution"):
+                    await session.cancel_execution()
+                return {"status": "CANCELLED", "message": "Active backstage execution stopped."}
+            elif tool_name == "dispatch_subtasks":
+                thread_ref = _THREAD_REF.get() or (f"{channel}:{thread_ts}" if channel and thread_ts else "")
+                cached = (getattr(session, "linear_plan_cache", None) if session else None) or _THREAD_PLAN_CACHE.get(thread_ref)
+                parent_key, mode, subtasks_list = _normalize_dispatch_subtasks_args(tool_args)
+                if not parent_key and isinstance(cached, dict):
+                    parent_key = cached.get("parent", {}).get("identifier") if isinstance(cached.get("parent"), dict) else None
+                parent_key, subtasks_list = self._hydrate_subtasks_from_linear_context(
+                    thread_ref=thread_ref,
+                    channel=channel or "",
+                    parent_key=parent_key,
+                    subtasks_list=subtasks_list,
+                )
+                if not subtasks_list:
+                    return _tool_error(
+                        "dispatch_subtasks requires at least one subtask specification.",
+                        error_type="ValueError",
+                    )
+                cached_subs = cached.get("subtasks", []) if isinstance(cached, dict) else []
+                for idx, st_item in enumerate(subtasks_list):
+                    if not isinstance(st_item, dict):
+                        continue
+                    st_key = st_item.get("issue_key")
+                    subtask_idx = st_item.get("subtask_index")
+                    if not st_key or (subtask_idx is not None and not str(st_key).startswith("CHO-")):
+                        target_i = (
+                            (subtask_idx - 1)
+                            if (isinstance(subtask_idx, int) and 1 <= subtask_idx <= len(cached_subs))
+                            else idx
+                        )
+                        if 0 <= target_i < len(cached_subs) and isinstance(cached_subs[target_i], dict):
+                            st_item["issue_key"] = cached_subs[target_i].get("identifier", "")
+                sub_kwargs = {
+                    k: v
+                    for k, v in tool_args.items()
+                    if k not in ("parent_issue_key", "parent_key", "execution_mode", "subtasks")
+                }
+                acc = await self._execute_backstage_task(
+                    parent_issue_key=parent_key,
+                    execution_mode=mode,
+                    subtasks=subtasks_list,
+                    session=session,
+                    client=client,
+                    channel=channel,
+                    thread_ts=thread_ts,
+                    **sub_kwargs,
+                )
+                if acc is None:
+                    return _tool_error("Backstage subtask execution returned no result.", error_type="RuntimeError")
+                if isinstance(acc, dict):
+                    acc = dict(acc)
+                    acc.setdefault("target_node", tool_args.get("target_node") or "hermes")
+                    acc.setdefault("cwd", tool_args.get("cwd"))
+                    acc.setdefault("status", "SUCCESS")
+                    acc.setdefault(
+                        "summary",
+                        str(acc.get("output_tail") or acc.get("output") or acc.get("error") or acc["status"])[-500:],
+                    )
+                    return acc
+                return acc.get_structured_summary()
+            elif tool_name == "dispatch_task":
+                raw_cmd = _require_optional_str(tool_args.get("command"), "command")
+                raw_desc = _require_optional_str(tool_args.get("task_description"), "task_description")
+                cmd = (raw_cmd if (raw_cmd and raw_cmd.strip()) else None) or (
+                    raw_desc if (raw_desc and raw_desc.strip()) else ""
+                )
+                if not cmd.strip():
+                    return _tool_error(
+                        "dispatch_task requires a non-empty 'task_description' (or 'command').",
+                        error_type="ValueError",
+                    )
+                raw_target_node = _require_optional_str(tool_args.get("target_node"), "target_node")
+                target_node = (raw_target_node or "").strip() or "hermes"
+                explicit_cwd = _require_optional_str(tool_args.get("cwd"), "cwd")
+                is_local = target_node.lower() in ("hermes", "localhost", "127.0.0.1", "fleet-control", "homelab-ops")
+                target_cwd = (
+                    explicit_cwd
+                    if not is_local
+                    else (explicit_cwd or getattr(session, "target_cwd", None) or os.getcwd())
+                )
+                raw_worker = _require_optional_str(tool_args.get("worker"), "worker")
+                worker = (raw_worker or "").strip() or get_default_hand_worker() or "agy"
+                _require_optional_str(tool_args.get("subtask_issue_id"), "subtask_issue_id")
+                extra_args: Dict[str, Any] = {
+                    k: v
+                    for k, v in tool_args.items()
+                    if k not in ("command", "task_desc", "task_description", "target_node", "target_cwd", "cwd", "worker")
+                }
+                if "read_only" in extra_args:
+                    extra_args["read_only"] = _coerce_bool_arg(extra_args["read_only"], "read_only", default=False)
+                if "subtask_issue_ids" in extra_args and extra_args["subtask_issue_ids"] is not None:
+                    extra_args["subtask_issue_ids"] = (
+                        _normalize_str_list_arg(extra_args, "subtask_issue_ids", field_name="subtask_issue_ids") or []
+                    )
+                acc = await self._execute_backstage_task(
+                    command=cmd,
+                    task_desc=cmd,
+                    task_description=cmd,
+                    target_node=target_node,
+                    target_cwd=target_cwd,
+                    session=session,
+                    client=client,
+                    channel=channel,
+                    thread_ts=thread_ts,
+                    worker=worker,
+                    **extra_args,
+                )
+                if acc is None:
+                    return _tool_error("Backstage task execution returned no result.", error_type="RuntimeError")
+                if isinstance(acc, dict):
+                    acc = dict(acc)
+                    acc.setdefault("target_node", target_node)
+                    acc["cwd"] = explicit_cwd if not is_local else acc.get("cwd", target_cwd)
+                    acc.setdefault("status", "SUCCESS")
+                    acc.setdefault(
+                        "summary",
+                        str(acc.get("output_tail") or acc.get("output") or acc.get("error") or acc["status"])[-500:],
+                    )
+                    return acc
+                return acc.get_structured_summary()
+            return _tool_error(
+                f"Tool '{tool_name}' not dispatched via _execute_tool_call",
+                error_type="ValueError",
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            return _tool_error(str(exc), error_type=type(exc).__name__)
 
     async def _handle_mouth_turn(
         self,
@@ -6302,16 +6792,49 @@ class IngressGateway:
         settled_in_turn_subtasks: Optional[Set[str]] = None,
     ) -> Dict[str, Any]:
         """Execute `settle_linear_subtasks` uniformly across REST and MCP Mouth backends."""
+        if tool_args is None:
+            tool_args = {}
+        elif not isinstance(tool_args, dict):
+            return _tool_error(
+                f"Invalid arguments for settle_linear_subtasks: expected object, got {type(tool_args).__name__}.",
+                error_type="TypeError",
+            )
+
         bridge = self._get_linear_bridge()
+        if bridge is None:
+            return _tool_error(
+                "LinearBridge is unavailable or not configured.",
+                error_type="RuntimeError",
+            )
+
         thread_ref = _THREAD_REF.get() or (f"{channel}:{thread_ts}" if channel and thread_ts else "")
-        raw_keys = tool_args.get("issue_keys") or []
-        issue_keys = [str(k).strip() for k in raw_keys if str(k).strip()]
+        try:
+            normalized_keys = _normalize_str_list_arg(
+                tool_args,
+                "issue_keys",
+                "subtask_keys",
+                "keys",
+                "issue_key",
+                "subtask_key",
+                field_name="issue_keys",
+            )
+            summary_val = _pick_str_alias(tool_args, "completion_summary", "summary")
+        except (ValueError, TypeError) as exc:
+            return _tool_error(str(exc), error_type=type(exc).__name__)
+
+        issue_keys = list(normalized_keys or [])
         if not issue_keys:
             if pending_subtasks:
                 issue_keys = list(pending_subtasks)
             else:
                 issue_keys = _get_initial_pending_subtasks(session, thread_ref)
-        summary_str = str(tool_args.get("completion_summary") or "Completed and verified by Golem.")
+        if not issue_keys:
+            return _tool_error(
+                "No Linear subtask issue_keys provided and no pending subtasks found for this thread.",
+                error_type="ValueError",
+            )
+
+        summary_str = summary_val or "Completed and verified by Golem."
         coord = getattr(session, "runner_pane", None) or "hermes"
         receipt = (
             f"### Subtask Settled (`{coord}`)\n"
@@ -6320,22 +6843,32 @@ class IngressGateway:
         )
         settled_keys: List[str] = []
         parent_settled_any = False
-        for s_id in issue_keys:
-            res = await bridge.settle_subtask_and_evaluate_parent(
-                subtask_id=s_id,
-                settlement_receipt=receipt,
-                subtask_issue_id=s_id,
-                exit_code=0,
-                output_tail=summary_str,
-                pane_coordinate=coord,
+        try:
+            for s_id in issue_keys:
+                res = await bridge.settle_subtask_and_evaluate_parent(
+                    subtask_id=s_id,
+                    settlement_receipt=receipt,
+                    subtask_issue_id=s_id,
+                    exit_code=0,
+                    output_tail=summary_str,
+                    pane_coordinate=coord,
+                )
+                settled_keys.append(s_id)
+                if settled_in_turn_subtasks is not None:
+                    settled_in_turn_subtasks.add(s_id)
+                if pending_subtasks is not None and s_id in pending_subtasks:
+                    pending_subtasks.remove(s_id)
+                if isinstance(res, dict) and res.get("parent_settled"):
+                    parent_settled_any = True
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            return _tool_error(
+                str(exc),
+                error_type=type(exc).__name__,
+                settled_keys=settled_keys,
             )
-            settled_keys.append(s_id)
-            if settled_in_turn_subtasks is not None:
-                settled_in_turn_subtasks.add(s_id)
-            if pending_subtasks is not None and s_id in pending_subtasks:
-                pending_subtasks.remove(s_id)
-            if isinstance(res, dict) and res.get("parent_settled"):
-                parent_settled_any = True
+
         if session is not None and pending_subtasks is not None and (
             "pending_subtasks" in getattr(session, "__dict__", {}) or not hasattr(session, "_mock_name")
         ):
@@ -7395,7 +7928,17 @@ class IngressGateway:
             )
 
             try:
-                if fn_name == "read_project_file":
+                dispatched_backstage = False
+                if fn_args is None:
+                    fn_args = {}
+                elif not isinstance(fn_args, dict):
+                    tool_result = _tool_error(
+                        f"Invalid arguments for tool '{fn_name}': expected object, got {type(fn_args).__name__}.",
+                        error_type="TypeError",
+                    )
+                    turn_status = "ERROR"
+                    error_msg = tool_result["error"]
+                elif fn_name == "read_project_file":
                     tool_result = await self._execute_tool_call(
                         tool_name=fn_name,
                         tool_args=fn_args,
@@ -7405,7 +7948,7 @@ class IngressGateway:
                         thread_ts=thread_ts,
                     )
                 elif fn_name == "check_eyes":
-                    pane = fn_args.get("pane")
+                    pane = _require_optional_str(fn_args.get("pane"), "pane")
                     tool_result = await self._execute_check_eyes(session=session, pane=pane)
                     check_eyes_called_since_dispatch = True
                     if isinstance(tool_result, dict) and str(tool_result.get("state", "")).upper() == "RUNNING":
@@ -7414,15 +7957,19 @@ class IngressGateway:
                             "synthesize a concise live progress update for Carl immediately."
                         )
                 elif fn_name == "check_nose":
-                    trigger_fresh_sniff = bool(fn_args.get("trigger_fresh_sniff", False))
+                    trigger_fresh_sniff = _coerce_bool_arg(
+                        fn_args.get("trigger_fresh_sniff", False),
+                        "trigger_fresh_sniff",
+                        default=False,
+                    )
                     tool_result = await self._execute_check_nose(trigger_fresh_sniff=trigger_fresh_sniff)
                 elif fn_name == "consult_memory":
-                    path_arg = fn_args.get("path") or ""
-                    tool_result = await self._execute_consult_memory(path=path_arg)
+                    path_arg = _pick_str_alias(fn_args, "path", "rel_path")
+                    tool_result = await self._execute_consult_memory(path=path_arg if path_arg is not None else "")
                 elif fn_name == "share_artifact":
-                    path_arg = fn_args.get("path")
-                    title_arg = fn_args.get("title")
-                    art_id_arg = fn_args.get("artifact_id")
+                    path_arg = _pick_str_alias(fn_args, "path", "rel_path")
+                    title_arg = _require_optional_str(fn_args.get("title"), "title")
+                    art_id_arg = _require_optional_str(fn_args.get("artifact_id"), "artifact_id")
                     tool_result = await self._execute_share_artifact(
                         path=path_arg,
                         title=title_arg,
@@ -7433,8 +7980,8 @@ class IngressGateway:
                         thread_ts=thread_ts,
                     )
                 elif fn_name == "propose_memory_update":
-                    summary = fn_args.get("summary") or "Operational memory update"
-                    changes_arg = fn_args.get("changes") or []
+                    summary = _require_optional_str(fn_args.get("summary"), "summary") or "Operational memory update"
+                    changes_arg = _normalize_memory_changes(fn_args.get("changes"))
                     proposal = await self._execute_propose_memory_update(
                         summary=summary,
                         changes=changes_arg,
@@ -7448,78 +7995,108 @@ class IngressGateway:
                         "card": proposal.to_slack_card(),
                     }
                 elif fn_name == "plan_task_with_subtasks":
-                    from golem.linear_bridge import LinearBridge
+                    from golem.linear_bridge import normalize_plan_subtasks
+
                     bridge = self._get_linear_bridge()
-                    parent_title = fn_args.get("parent_title") or ""
-                    parent_desc = fn_args.get("parent_description") or ""
-                    thread_ref = _THREAD_REF.get() or (f"{channel}:{thread_ts}" if channel and thread_ts else "")
-                    if thread_ref:
-                        parent_desc = f"Thread: `{thread_ref}`\n{parent_desc}"
-                    subtasks = fn_args.get("subtasks") or []
-                    parent_key = (fn_args.get("parent_key") or "").strip()
-                    related_issue_key = (fn_args.get("related_issue_key") or "").strip()
-                    if not related_issue_key and not parent_key:
-                        prior_cached = (
-                            (getattr(session, "linear_plan_cache", None) if session else None)
-                            or (_THREAD_PLAN_CACHE.get(thread_ref) if thread_ref else None)
+                    if bridge is None:
+                        tool_result = _tool_error(
+                            "LinearBridge is unavailable or not configured.",
+                            error_type="RuntimeError",
                         )
-                        prior_parent_key = (
-                            (prior_cached.get("parent", {}).get("identifier") if isinstance(prior_cached, dict) else None)
-                            or (getattr(session, "active_linear_parent_key", None) if session else None)
-                            or (getattr(session, "linear_issue_key", None) if session else None)
-                        )
-                        if prior_parent_key and str(prior_parent_key).strip():
-                            related_issue_key = str(prior_parent_key).strip()
-                    plan_kwargs: Dict[str, Any] = {}
-                    if parent_key:
-                        plan_kwargs["parent_key"] = parent_key
-                    if related_issue_key:
-                        plan_kwargs["related_issue_key"] = related_issue_key
-                    plan = await bridge.create_plan_with_subtasks(
-                        parent_title,
-                        parent_desc,
-                        subtasks,
-                        **plan_kwargs,
-                    )
-                    subtasks_data = plan.get("subtasks", [])
-                    pending_subtasks = [
-                        st.get("identifier") or st.get("id") or str(idx)
-                        for idx, st in enumerate(subtasks_data)
-                    ]
-                    cached_plan = {
-                        "parent": plan.get("parent", {}),
-                        "subtasks": subtasks_data,
-                        "comments": [],
-                    }
-                    if session is not None:
-                        session.linear_plan_cache = cached_plan
-                        session.active_linear_parent_key = plan.get("parent", {}).get("identifier", "")
-                        session.pending_subtasks = list(pending_subtasks)
-                    if thread_ref:
-                        _THREAD_PLAN_CACHE[thread_ref] = cached_plan
-                        from golem.linear_bridge import _THREAD_ISSUE_CACHE
-                        parent_val = plan.get("parent")
-                        if isinstance(parent_val, dict) and (parent_val.get("id") or parent_val.get("identifier")):
-                            _THREAD_ISSUE_CACHE[thread_ref] = parent_val
-                    await self._register_planned_subtasks_on_webui(
-                        subtasks_data,
-                        parent_key=plan.get("parent", {}).get("identifier", ""),
-                        channel=channel,
-                        thread_ts=thread_ts,
-                        status="PLANNED",
-                    )
-                    tool_result = {
-                        "status": "PLAN_CREATED",
-                        "parent_key": plan.get("parent", {}).get("identifier", ""),
-                        "parent_url": plan.get("parent", {}).get("url", ""),
-                        "subtasks": subtasks_data,
-                    }
-                    if plan.get("parent", {}).get("related_issue_key") or related_issue_key:
-                        tool_result["related_issue_key"] = plan.get("parent", {}).get("related_issue_key") or related_issue_key
+                        turn_status = "ERROR"
+                        error_msg = tool_result["error"]
+                    else:
+                        parent_title = _pick_str_alias(fn_args, "parent_title", "title") or ""
+                        parent_desc = _pick_str_alias(fn_args, "parent_description", "description") or ""
+                        parent_key_raw = _require_optional_str(fn_args.get("parent_key"), "parent_key")
+                        related_key_raw = _require_optional_str(fn_args.get("related_issue_key"), "related_issue_key")
+                        parent_key = (parent_key_raw or "").strip()
+                        related_issue_key = (related_key_raw or "").strip()
+                        if not parent_title.strip() and not parent_key:
+                            tool_result = _tool_error(
+                                "Missing required argument 'parent_title' (or 'title') for plan_task_with_subtasks.",
+                                error_type="ValueError",
+                            )
+                            turn_status = "ERROR"
+                            error_msg = tool_result["error"]
+                        else:
+                            subtasks = normalize_plan_subtasks(fn_args.get("subtasks"))
+                            thread_ref = _THREAD_REF.get() or (f"{channel}:{thread_ts}" if channel and thread_ts else "")
+                            if thread_ref:
+                                parent_desc = f"Thread: `{thread_ref}`\n{parent_desc}"
+                            if not related_issue_key and not parent_key:
+                                prior_cached = (
+                                    (getattr(session, "linear_plan_cache", None) if session else None)
+                                    or (_THREAD_PLAN_CACHE.get(thread_ref) if thread_ref else None)
+                                )
+                                prior_parent_key = (
+                                    (prior_cached.get("parent", {}).get("identifier") if isinstance(prior_cached, dict) else None)
+                                    or (getattr(session, "active_linear_parent_key", None) if session else None)
+                                    or (getattr(session, "linear_issue_key", None) if session else None)
+                                )
+                                if prior_parent_key and str(prior_parent_key).strip():
+                                    related_issue_key = str(prior_parent_key).strip()
+                            plan_kwargs: Dict[str, Any] = {}
+                            if parent_key:
+                                plan_kwargs["parent_key"] = parent_key
+                            if related_issue_key:
+                                plan_kwargs["related_issue_key"] = related_issue_key
+                            plan = await bridge.create_plan_with_subtasks(
+                                parent_title,
+                                parent_desc,
+                                subtasks,
+                                **plan_kwargs,
+                            )
+                            if not isinstance(plan, dict):
+                                tool_result = _tool_error(
+                                    "LinearBridge.create_plan_with_subtasks returned an invalid response.",
+                                    error_type="RuntimeError",
+                                )
+                                turn_status = "ERROR"
+                                error_msg = tool_result["error"]
+                            else:
+                                parent_obj = plan.get("parent") if isinstance(plan.get("parent"), dict) else {}
+                                subtasks_data = plan.get("subtasks") if isinstance(plan.get("subtasks"), list) else []
+                                pending_subtasks = [
+                                    (st.get("identifier") or st.get("id") or str(idx)) if isinstance(st, dict) else str(st)
+                                    for idx, st in enumerate(subtasks_data)
+                                ]
+                                cached_plan = {
+                                    "parent": parent_obj,
+                                    "subtasks": subtasks_data,
+                                    "comments": [],
+                                }
+                                if session is not None:
+                                    session.linear_plan_cache = cached_plan
+                                    session.active_linear_parent_key = parent_obj.get("identifier", "")
+                                    session.pending_subtasks = list(pending_subtasks)
+                                if thread_ref:
+                                    _THREAD_PLAN_CACHE[thread_ref] = cached_plan
+                                    from golem.linear_bridge import _THREAD_ISSUE_CACHE
+                                    if parent_obj.get("id") or parent_obj.get("identifier"):
+                                        _THREAD_ISSUE_CACHE[thread_ref] = parent_obj
+                                await self._register_planned_subtasks_on_webui(
+                                    subtasks_data,
+                                    parent_key=parent_obj.get("identifier", ""),
+                                    channel=channel,
+                                    thread_ts=thread_ts,
+                                    status="PLANNED",
+                                )
+                                tool_result = {
+                                    "status": "PLAN_CREATED",
+                                    "parent_key": parent_obj.get("identifier", ""),
+                                    "parent_url": parent_obj.get("url", ""),
+                                    "subtasks": subtasks_data,
+                                }
+                                if parent_obj.get("related_issue_key") or related_issue_key:
+                                    tool_result["related_issue_key"] = parent_obj.get("related_issue_key") or related_issue_key
                 elif fn_name == "check_linear_task_status":
                     tool_result = await self._execute_check_linear_task_status(
                         query=fn_args.get("query"),
                         include_runtime_telemetry=True,
+                        issue_key=fn_args.get("issue_key"),
+                        ticket_key=fn_args.get("ticket_key"),
+                        id=fn_args.get("id"),
                     )
                 elif fn_name == "settle_linear_subtasks":
                     tool_result = await self._execute_settle_linear_subtasks(
@@ -7531,109 +8108,168 @@ class IngressGateway:
                         settled_in_turn_subtasks=settled_in_turn_subtasks,
                     )
                 elif fn_name == "approve_linear_task":
-                    from golem.linear_bridge import LinearBridge
                     bridge = self._get_linear_bridge()
-                    thread_ref = _THREAD_REF.get() or (f"{channel}:{thread_ts}" if channel and thread_ts else "")
-                    cached = (getattr(session, "linear_plan_cache", None) if session else None) or _THREAD_PLAN_CACHE.get(thread_ref)
-                    issue_key = fn_args.get("issue_key") or ""
-                    if not issue_key and cached:
-                        issue_key = cached.get("parent", {}).get("identifier", "")
-                    if cached:
-                        if isinstance(cached.get("parent"), dict):
-                            cached["parent"]["state"] = "Completed"
-                        for st in cached.get("subtasks", []):
-                            if isinstance(st, dict):
-                                st["state"] = "Completed"
-                    signoff = fn_args.get("signoff_comment") or "Approved by Carl."
-                    await bridge.approve_and_complete_tree(issue_key, signoff)
-                    webui = getattr(self, "webui_server", None)
-                    if webui is not None and hasattr(webui, "clear_settled_hands"):
-                        res = webui.clear_settled_hands(parent_key=issue_key)
-                        if inspect.isawaitable(res):
-                            await res
-                    tool_result = {
-                        "status": "SUCCESS",
-                        "message": f"Parent issue {issue_key} and all subtasks marked Completed.",
-                    }
+                    if bridge is None:
+                        tool_result = _tool_error(
+                            "LinearBridge is unavailable or not configured.",
+                            error_type="RuntimeError",
+                        )
+                        turn_status = "ERROR"
+                        error_msg = tool_result["error"]
+                    else:
+                        thread_ref = _THREAD_REF.get() or (f"{channel}:{thread_ts}" if channel and thread_ts else "")
+                        cached = (getattr(session, "linear_plan_cache", None) if session else None) or _THREAD_PLAN_CACHE.get(thread_ref)
+                        issue_key = (
+                            _pick_str_alias(fn_args, "issue_key", "parent_key", "parent_issue_key", "ticket_key")
+                            or ""
+                        ).strip()
+                        if not issue_key and isinstance(cached, dict):
+                            parent_cached = cached.get("parent")
+                            if isinstance(parent_cached, dict):
+                                issue_key = str(parent_cached.get("identifier") or "").strip()
+                        if not issue_key:
+                            tool_result = _tool_error(
+                                "No Linear issue_key specified and no active parent issue found in thread cache.",
+                                error_type="ValueError",
+                            )
+                            turn_status = "ERROR"
+                            error_msg = tool_result["error"]
+                        else:
+                            signoff = (
+                                _pick_str_alias(fn_args, "signoff_comment", "comment")
+                                or "Approved by Carl."
+                            )
+                            approved = await bridge.approve_and_complete_tree(issue_key, signoff)
+                            if approved is False:
+                                tool_result = _tool_error(
+                                    f"LinearBridge did not approve issue '{issue_key}'.",
+                                    error_type="RuntimeError",
+                                )
+                                turn_status = "ERROR"
+                                error_msg = tool_result["error"]
+                            else:
+                                if isinstance(cached, dict):
+                                    if isinstance(cached.get("parent"), dict):
+                                        cached["parent"]["state"] = "Completed"
+                                    for st in cached.get("subtasks", []):
+                                        if isinstance(st, dict):
+                                            st["state"] = "Completed"
+                                webui = getattr(self, "webui_server", None)
+                                if webui is not None and hasattr(webui, "clear_settled_hands"):
+                                    try:
+                                        res = webui.clear_settled_hands(parent_key=issue_key)
+                                        if inspect.isawaitable(res):
+                                            await res
+                                    except Exception as webui_exc:
+                                        logger.debug(f"WebUI clear_settled_hands warning: {webui_exc}")
+                                tool_result = {
+                                    "status": "SUCCESS",
+                                    "issue_key": issue_key,
+                                    "message": f"Parent issue {issue_key} and all subtasks marked Completed.",
+                                }
                 elif fn_name == "cancel_active_task":
+                    _require_optional_str(fn_args.get("reason"), "reason")
                     if session is not None and hasattr(session, "cancel_execution"):
                         await session.cancel_execution()
                     tool_result = {"status": "CANCELLED", "message": "Active backstage execution stopped."}
                 elif fn_name == "dispatch_subtasks":
                     thread_ref = _THREAD_REF.get() or (f"{channel}:{thread_ts}" if channel and thread_ts else "")
                     cached = (getattr(session, "linear_plan_cache", None) if session else None) or _THREAD_PLAN_CACHE.get(thread_ref)
-                    parent_key = fn_args.get("parent_issue_key")
-                    if not parent_key and cached:
-                        parent_key = cached.get("parent", {}).get("identifier")
-                    mode = fn_args.get("execution_mode", "parallel")
-                    subtasks_list = fn_args.get("subtasks", [])
+                    parent_key, mode, subtasks_list = _normalize_dispatch_subtasks_args(fn_args)
+                    if not parent_key and isinstance(cached, dict):
+                        parent_key = cached.get("parent", {}).get("identifier") if isinstance(cached.get("parent"), dict) else None
                     parent_key, subtasks_list = self._hydrate_subtasks_from_linear_context(
                         thread_ref=thread_ref,
                         channel=channel or "",
                         parent_key=parent_key,
                         subtasks_list=subtasks_list,
                     )
-                    cached_subs = cached.get("subtasks", []) if cached else []
-                    for idx, st_item in enumerate(subtasks_list):
-                        st_key = st_item.get("issue_key")
-                        subtask_idx = st_item.get("subtask_index")
-                        if not st_key or (subtask_idx is not None and not str(st_key).startswith("CHO-")):
-                            target_i = (subtask_idx - 1) if (subtask_idx is not None and 1 <= subtask_idx <= len(cached_subs)) else idx
-                            if 0 <= target_i < len(cached_subs):
-                                st_item["issue_key"] = cached_subs[target_i].get("identifier", "")
-                    logger.info(
-                        f"Mouth dispatched subtasks to backstage: parent={parent_key}, "
-                        f"mode={mode}, count={len(subtasks_list)}"
-                    )
-                    for st_item in subtasks_list:
-                        if isinstance(st_item, dict):
-                            if st_item.get("issue_key"):
-                                settled_in_turn_subtasks.add(str(st_item["issue_key"]).strip())
-                                if st_item["issue_key"] in pending_subtasks:
-                                    pending_subtasks.remove(st_item["issue_key"])
-                            if st_item.get("task_brief"):
-                                dispatched_task_descriptions.append(str(st_item["task_brief"]))
-                    if session is not None and (
-                        "pending_subtasks" in getattr(session, "__dict__", {}) or not hasattr(session, "_mock_name")
-                    ):
-                        session.pending_subtasks = list(pending_subtasks)
-                    sub_kwargs = {k: v for k, v in fn_args.items() if k not in ("parent_issue_key", "execution_mode", "subtasks")}
-                    natural_ack = "\n".join(text_parts).strip()
-                    accumulator = await self._execute_backstage_task(
-                        parent_issue_key=parent_key,
-                        execution_mode=mode,
-                        subtasks=subtasks_list,
-                        session=session,
-                        client=client,
-                        channel=channel,
-                        thread_ts=thread_ts,
-                        ts=ts,
-                        is_imessage=is_imessage,
-                        natural_ack_text=natural_ack,
-                        **sub_kwargs,
-                    )
-                else:
-                    task_desc = compose_hand_brief(fn_args.get("task_description"), fn_args.get("command")) or prompt
+                    if not subtasks_list:
+                        tool_result = _tool_error(
+                            "dispatch_subtasks requires at least one subtask specification.",
+                            error_type="ValueError",
+                        )
+                        turn_status = "ERROR"
+                        error_msg = tool_result["error"]
+                    else:
+                        cached_subs = cached.get("subtasks", []) if isinstance(cached, dict) else []
+                        for idx, st_item in enumerate(subtasks_list):
+                            if not isinstance(st_item, dict):
+                                continue
+                            st_key = st_item.get("issue_key")
+                            subtask_idx = st_item.get("subtask_index")
+                            if not st_key or (subtask_idx is not None and not str(st_key).startswith("CHO-")):
+                                target_i = (
+                                    (subtask_idx - 1)
+                                    if (isinstance(subtask_idx, int) and 1 <= subtask_idx <= len(cached_subs))
+                                    else idx
+                                )
+                                if 0 <= target_i < len(cached_subs) and isinstance(cached_subs[target_i], dict):
+                                    st_item["issue_key"] = cached_subs[target_i].get("identifier", "")
+                        logger.info(
+                            f"Mouth dispatched subtasks to backstage: parent={parent_key}, "
+                            f"mode={mode}, count={len(subtasks_list)}"
+                        )
+                        for st_item in subtasks_list:
+                            if isinstance(st_item, dict):
+                                if st_item.get("issue_key"):
+                                    settled_in_turn_subtasks.add(str(st_item["issue_key"]).strip())
+                                    if st_item["issue_key"] in pending_subtasks:
+                                        pending_subtasks.remove(st_item["issue_key"])
+                                if st_item.get("task_brief"):
+                                    dispatched_task_descriptions.append(str(st_item["task_brief"]))
+                        if session is not None and (
+                            "pending_subtasks" in getattr(session, "__dict__", {}) or not hasattr(session, "_mock_name")
+                        ):
+                            session.pending_subtasks = list(pending_subtasks)
+                        sub_kwargs = {
+                            k: v
+                            for k, v in fn_args.items()
+                            if k not in ("parent_issue_key", "parent_key", "execution_mode", "subtasks")
+                        }
+                        natural_ack = "\n".join(text_parts).strip()
+                        accumulator = await self._execute_backstage_task(
+                            parent_issue_key=parent_key,
+                            execution_mode=mode,
+                            subtasks=subtasks_list,
+                            session=session,
+                            client=client,
+                            channel=channel,
+                            thread_ts=thread_ts,
+                            ts=ts,
+                            is_imessage=is_imessage,
+                            natural_ack_text=natural_ack,
+                            **sub_kwargs,
+                        )
+                        dispatched_backstage = True
+                elif fn_name == "dispatch_task":
+                    raw_desc = _require_optional_str(fn_args.get("task_description"), "task_description")
+                    raw_cmd = _require_optional_str(fn_args.get("command"), "command")
+                    task_desc = compose_hand_brief(raw_desc, raw_cmd) or prompt
                     if task_desc:
                         dispatched_task_descriptions.append(str(task_desc))
-                    worker = fn_args.get("worker") or get_default_hand_worker() or "agy"
-                    raw_target = fn_args.get("target_node")
-                    target_node = raw_target or "hermes"
-                    explicit_cwd = fn_args.get("cwd")
+                    raw_worker = _require_optional_str(fn_args.get("worker"), "worker")
+                    worker = (raw_worker or "").strip() or get_default_hand_worker() or "agy"
+                    raw_target = _require_optional_str(fn_args.get("target_node"), "target_node")
+                    target_node = (raw_target or "").strip() or "hermes"
+                    explicit_cwd = _require_optional_str(fn_args.get("cwd"), "cwd")
                     is_local_node = target_node.lower() in ("hermes", "localhost", "127.0.0.1", "fleet-control", "homelab-ops")
                     target_cwd = explicit_cwd if not is_local_node else (explicit_cwd or getattr(session, "target_cwd", None) or os.getcwd())
-                    precedent_status = fn_args.get("precedent_status")
-                    precedent_source = fn_args.get("precedent_source")
-                    subtask_issue_id = fn_args.get("subtask_issue_id")
-                    raw_subtask_ids = fn_args.get("subtask_issue_ids")
+                    precedent_status = _require_optional_str(fn_args.get("precedent_status"), "precedent_status")
+                    precedent_source = _require_optional_str(fn_args.get("precedent_source"), "precedent_source")
+                    subtask_issue_id = _require_optional_str(fn_args.get("subtask_issue_id"), "subtask_issue_id")
+                    normalized_subtask_ids = _normalize_str_list_arg(
+                        fn_args,
+                        "subtask_issue_ids",
+                        field_name="subtask_issue_ids",
+                    )
                     bound_subtask_ids: List[str] = []
-                    if isinstance(raw_subtask_ids, list):
-                        for item_id in raw_subtask_ids:
-                            clean_id = str(item_id).strip()
-                            if clean_id and clean_id not in bound_subtask_ids:
+                    if normalized_subtask_ids:
+                        for clean_id in normalized_subtask_ids:
+                            if clean_id not in bound_subtask_ids:
                                 bound_subtask_ids.append(clean_id)
-                    if subtask_issue_id and str(subtask_issue_id).strip():
-                        clean_single = str(subtask_issue_id).strip()
+                    if subtask_issue_id and subtask_issue_id.strip():
+                        clean_single = subtask_issue_id.strip()
                         if clean_single not in bound_subtask_ids:
                             bound_subtask_ids.insert(0, clean_single)
                     elif bound_subtask_ids:
@@ -7684,8 +8320,16 @@ class IngressGateway:
                         natural_ack_text=natural_ack,
                         **extra_dispatch_kwargs,
                     )
+                    dispatched_backstage = True
+                else:
+                    tool_result = _tool_error(
+                        f"Unknown Mouth tool '{fn_name}'.",
+                        error_type="ValueError",
+                    )
+                    turn_status = "ERROR"
+                    error_msg = tool_result["error"]
 
-                if fn_name in ("dispatch_task", "dispatch_subtasks"):
+                if dispatched_backstage and fn_name in ("dispatch_task", "dispatch_subtasks"):
                     if not getattr(accumulator, "already_running_reentrant", False):
                         check_eyes_called_since_dispatch = False
                     acc_interim_val = (
@@ -8708,36 +9352,85 @@ async def _execute_backstage_task(
 
 async def _handle_read_project_file(tool_args: Dict[str, Any]) -> Dict[str, Any]:
     """Execute read_project_file for direct read-only project inspection."""
-    raw_path = str(tool_args.get("path", "") or "").strip()
+    if tool_args is None:
+        tool_args = {}
+    elif not isinstance(tool_args, dict):
+        return _tool_error(
+            f"Invalid arguments for read_project_file: expected object, got {type(tool_args).__name__}.",
+            error_type="TypeError",
+        )
+
     try:
-        max_lines = int(tool_args.get("max_lines", 200))
-    except (ValueError, TypeError):
-        max_lines = 200
-    pattern = tool_args.get("pattern", None)
-    if pattern is not None and not str(pattern).strip():
-        pattern = None
+        raw_path_val = _pick_str_alias(tool_args, "path", "rel_path")
+    except (ValueError, TypeError) as exc:
+        return _tool_error(str(exc), error_type=type(exc).__name__)
 
+    raw_path = (raw_path_val or "").strip()
     if not raw_path:
-        return {"status": "ERROR", "error": "Path argument is required."}
+        return _tool_error("Path argument is required.", error_type="ValueError")
+    if "\x00" in raw_path:
+        return _tool_error("Path argument contains an invalid null byte.", error_type="ValueError")
 
-    target = Path(raw_path).expanduser().resolve()
+    raw_max_lines = tool_args.get("max_lines", 200)
+    if raw_max_lines is None:
+        max_lines = 200
+    elif isinstance(raw_max_lines, bool):
+        return _tool_error(
+            "Invalid 'max_lines' argument: expected positive integer, got bool.",
+            error_type="TypeError",
+        )
+    else:
+        try:
+            max_lines = int(raw_max_lines)
+        except (ValueError, TypeError):
+            return _tool_error(
+                f"Invalid 'max_lines' argument: {raw_max_lines!r} must be a positive integer.",
+                error_type="ValueError",
+            )
+        if max_lines < 1:
+            return _tool_error(
+                f"Invalid 'max_lines' argument: must be >= 1, got {max_lines}.",
+                error_type="ValueError",
+            )
 
-    if not target.exists():
+    raw_pattern = tool_args.get("pattern", None)
+    if raw_pattern is not None and not isinstance(raw_pattern, str):
+        return _tool_error(
+            f"Invalid 'pattern' argument: expected string, got {type(raw_pattern).__name__}.",
+            error_type="TypeError",
+        )
+    pattern = raw_pattern.strip() if isinstance(raw_pattern, str) and raw_pattern.strip() else None
+
+    try:
+        target = Path(raw_path).expanduser().resolve()
+        exists = target.exists()
+    except (ValueError, PermissionError, OSError, RuntimeError) as exc:
+        return _tool_error(f"Failed to resolve path '{raw_path}': {exc}", error_type=type(exc).__name__)
+
+    if not exists:
         # Check if parent exists and suggest matching files
-        parent = target.parent
-        if parent.exists() and parent.is_dir():
-            candidates = [p.name for p in parent.glob(f"*{target.name}*")][:10]
-            if candidates:
-                return {
-                    "status": "NOT_FOUND",
-                    "error": f"Path '{target}' does not exist.",
-                    "suggested_matches": candidates,
-                    "parent_dir": str(parent),
-                }
+        try:
+            parent = target.parent
+            if parent.exists() and parent.is_dir():
+                candidates = [p.name for p in parent.glob(f"*{target.name}*")][:10]
+                if candidates:
+                    return {
+                        "status": "NOT_FOUND",
+                        "error": f"Path '{target}' does not exist.",
+                        "suggested_matches": candidates,
+                        "parent_dir": str(parent),
+                    }
+        except (ValueError, PermissionError, OSError):
+            pass
         return {"status": "NOT_FOUND", "error": f"Path '{target}' does not exist on disk."}
 
     # Handle Directory Listing
-    if target.is_dir():
+    try:
+        is_dir = target.is_dir()
+    except (ValueError, PermissionError, OSError) as exc:
+        return _tool_error(f"Failed to inspect path '{target}': {exc}", error_type=type(exc).__name__)
+
+    if is_dir:
         entries = []
         try:
             for item in sorted(target.iterdir()):
@@ -8755,8 +9448,10 @@ async def _handle_read_project_file(tool_args: Dict[str, Any]) -> Dict[str, Any]
                 "total_entries": len(entries),
                 "entries": entries[:150],
             }
+        except (PermissionError, FileNotFoundError, OSError, ValueError) as exc:
+            return _tool_error(f"Failed to list directory '{target}': {exc}", error_type=type(exc).__name__)
         except Exception as exc:
-            return {"status": "ERROR", "error": f"Failed to list directory '{target}': {str(exc)}"}
+            return _tool_error(f"Failed to list directory '{target}': {exc}", error_type=type(exc).__name__)
 
     # Handle File Read
     try:
@@ -8771,8 +9466,10 @@ async def _handle_read_project_file(tool_args: Dict[str, Any]) -> Dict[str, Any]
             "content": "\n".join(lines[:max_lines]),
             "truncated": truncated,
         }
+    except (PermissionError, FileNotFoundError, OSError, ValueError) as exc:
+        return _tool_error(f"Failed to read file '{target}': {exc}", error_type=type(exc).__name__)
     except Exception as exc:
-        return {"status": "ERROR", "error": f"Failed to read file '{target}': {str(exc)}"}
+        return _tool_error(f"Failed to read file '{target}': {exc}", error_type=type(exc).__name__)
 
 
 async def execute_tool(
@@ -8783,97 +9480,142 @@ async def execute_tool(
     **kwargs: Any,
 ) -> Dict[str, Any]:
     """Execute a tool call emitted during a ReAct turn."""
-    if tool_name == "read_project_file":
-        return await _handle_read_project_file(tool_args)
-    if tool_name == "consult_memory":
-        from golem.wiki import DEFAULT_WIKI_DIR, read_wiki_document
-        path = str(tool_args.get("path", "") or "").strip().lstrip("/")
-        if not path:
-            return {"status": "ERROR", "path": path, "error": "A relative wiki path is required for consult_memory."}
-        wiki_root = Path(os.environ.get("GOLEM_WIKI_DIR") or DEFAULT_WIKI_DIR).resolve()
-        target_file = (wiki_root / path).resolve()
-        if not target_file.is_file() or not str(target_file).startswith(str(wiki_root)):
-            return {"status": "NOT_FOUND", "path": path, "error": f"Wiki document '{path}' does not exist in ~/.golem/wiki/."}
-        try:
-            content = read_wiki_document(path, wiki_dir=wiki_root)
-            return {"status": "SUCCESS", "path": path, "content": content}
-        except Exception as e:
-            return {"status": "ERROR", "path": path, "error": f"Failed to read wiki document '{path}': {e}"}
-    if tool_name == "dispatch_task":
-        command = tool_args.get("command")
-        task_description = tool_args.get("task_description") or command or ""
-        target_node = tool_args.get("target_node", "hermes")
-        cwd = tool_args.get("cwd")
-        worker = tool_args.get("worker", "agy")
-        res = await _execute_backstage_task(
-            command=command,
-            task_description=task_description,
-            target_node=target_node,
-            worker=worker,
-            cwd=cwd,
-            session_id=session_id,
-            gateway=gateway,
-            **kwargs,
+    if tool_args is None:
+        tool_args = {}
+    elif not isinstance(tool_args, dict):
+        return _tool_error(
+            f"Invalid arguments for tool '{tool_name}': expected object, got {type(tool_args).__name__}.",
+            error_type="TypeError",
         )
-        if isinstance(res, BackstageExecutionAccumulator):
-            raw_out = getattr(res, "raw_output", None) or res.get_full_output()
-            tail_str = raw_out[-500:] if raw_out else "Process spawned in background."
-            res_status = getattr(res, "status", None) or getattr(res, "turn_status", "SUCCESS")
-            norm_status = "RUNNING" if str(res_status).lower() == "running" else (res_status if res_status in ("SUCCESS", "ERROR", "CANCELLED", "TIMED_OUT") else "SUCCESS")
-            return {
-                "target_node": target_node,
-                "cwd": cwd,
-                "status": norm_status,
-                "summary": tail_str,
-                "task_id": getattr(res, "task_id", ""),
-                "pane": getattr(res, "pane", ""),
-                "output_tail": tail_str,
-                "is_error": bool(getattr(res, "is_error", False)),
-                "timed_out": bool(getattr(res, "timed_out", False)),
-                "cancelled": bool(getattr(res, "cancelled", False)),
-            }
-        if isinstance(res, dict):
-            res = dict(res)
-            res.setdefault("target_node", target_node)
-            res.setdefault("cwd", cwd)
-            res.setdefault("status", "SUCCESS")
-            res.setdefault(
-                "summary",
-                str(res.get("output_tail") or res.get("output") or res.get("message") or res.get("error") or res["status"])[-500:],
+    try:
+        if tool_name == "read_project_file":
+            return await _handle_read_project_file(tool_args)
+        if tool_name == "consult_memory":
+            from golem.wiki import DEFAULT_WIKI_DIR, WikiError, read_wiki_document
+            raw_path = _pick_str_alias(tool_args, "path", "rel_path")
+            path = (raw_path or "").strip().lstrip("/")
+            if not path:
+                return _tool_error(
+                    "A relative wiki path is required for consult_memory.",
+                    error_type="ValueError",
+                    path=path,
+                )
+            if "\x00" in path:
+                return _tool_error(
+                    f"Invalid null byte in wiki path '{path}'.",
+                    error_type="ValueError",
+                    path=path,
+                )
+            wiki_root = Path(os.environ.get("GOLEM_WIKI_DIR") or DEFAULT_WIKI_DIR).resolve()
+            target_file = (wiki_root / path).resolve()
+            try:
+                within_root = target_file.is_relative_to(wiki_root)
+            except AttributeError:
+                within_root = os.path.commonpath([str(wiki_root), str(target_file)]) == str(wiki_root)
+            if not within_root:
+                return _tool_error(
+                    f"Wiki path '{path}' escapes ~/.golem/wiki/ and is not allowed.",
+                    error_type="PermissionError",
+                    path=path,
+                )
+            if not target_file.is_file():
+                return {"status": "NOT_FOUND", "path": path, "error": f"Wiki document '{path}' does not exist in ~/.golem/wiki/."}
+            try:
+                content = read_wiki_document(path, wiki_dir=wiki_root)
+                return {"status": "SUCCESS", "path": path, "content": content}
+            except (WikiError, ValueError, FileNotFoundError, PermissionError, OSError) as e:
+                return _tool_error(f"Failed to read wiki document '{path}': {e}", error_type=type(e).__name__, path=path)
+        if tool_name == "dispatch_task":
+            command = _require_optional_str(tool_args.get("command"), "command")
+            raw_desc = _require_optional_str(tool_args.get("task_description"), "task_description")
+            task_description = raw_desc or command or ""
+            if not task_description.strip():
+                return _tool_error(
+                    "dispatch_task requires a non-empty 'task_description' (or 'command').",
+                    error_type="ValueError",
+                )
+            target_node = (_require_optional_str(tool_args.get("target_node"), "target_node") or "").strip() or "hermes"
+            cwd = _require_optional_str(tool_args.get("cwd"), "cwd")
+            worker = (_require_optional_str(tool_args.get("worker"), "worker") or "").strip() or "agy"
+            res = await _execute_backstage_task(
+                command=command,
+                task_description=task_description,
+                target_node=target_node,
+                worker=worker,
+                cwd=cwd,
+                session_id=session_id,
+                gateway=gateway,
+                **kwargs,
             )
-        return res
-    if tool_name == "dispatch_subtasks":
-        parent_key = tool_args.get("parent_issue_key")
-        mode = tool_args.get("execution_mode", "parallel")
-        subtasks_list = tool_args.get("subtasks", [])
-        res = await _execute_backstage_task(
-            parent_issue_key=parent_key,
-            execution_mode=mode,
-            subtasks=subtasks_list,
-            session_id=session_id,
-            gateway=gateway,
-            **kwargs,
-        )
-        if isinstance(res, BackstageExecutionAccumulator):
-            return res.get_structured_summary()
-        if isinstance(res, dict):
-            res = dict(res)
-            res.setdefault("target_node", tool_args.get("target_node") or "hermes")
-            res.setdefault("cwd", tool_args.get("cwd"))
-            res.setdefault("status", "SUCCESS")
-            res.setdefault(
-                "summary",
-                str(res.get("output_tail") or res.get("output") or res.get("message") or res.get("error") or res["status"])[-500:],
+            if isinstance(res, BackstageExecutionAccumulator):
+                raw_out = getattr(res, "raw_output", None) or res.get_full_output()
+                tail_str = raw_out[-500:] if raw_out else "Process spawned in background."
+                res_status = getattr(res, "status", None) or getattr(res, "turn_status", "SUCCESS")
+                norm_status = "RUNNING" if str(res_status).lower() == "running" else (res_status if res_status in ("SUCCESS", "ERROR", "CANCELLED", "TIMED_OUT") else "SUCCESS")
+                return {
+                    "target_node": target_node,
+                    "cwd": cwd,
+                    "status": norm_status,
+                    "summary": tail_str,
+                    "task_id": getattr(res, "task_id", ""),
+                    "pane": getattr(res, "pane", ""),
+                    "output_tail": tail_str,
+                    "is_error": bool(getattr(res, "is_error", False)),
+                    "timed_out": bool(getattr(res, "timed_out", False)),
+                    "cancelled": bool(getattr(res, "cancelled", False)),
+                }
+            if isinstance(res, dict):
+                res = dict(res)
+                res.setdefault("target_node", target_node)
+                res.setdefault("cwd", cwd)
+                res.setdefault("status", "SUCCESS")
+                res.setdefault(
+                    "summary",
+                    str(res.get("output_tail") or res.get("output") or res.get("message") or res.get("error") or res["status"])[-500:],
+                )
+            return res
+        if tool_name == "dispatch_subtasks":
+            parent_key, mode, subtasks_list = _normalize_dispatch_subtasks_args(tool_args)
+            if not subtasks_list:
+                return _tool_error(
+                    "dispatch_subtasks requires at least one subtask specification.",
+                    error_type="ValueError",
+                )
+            res = await _execute_backstage_task(
+                parent_issue_key=parent_key,
+                execution_mode=mode,
+                subtasks=subtasks_list,
+                session_id=session_id,
+                gateway=gateway,
+                **kwargs,
             )
-        return res
-    if gateway is not None and hasattr(gateway, "_execute_tool_call"):
-        return await gateway._execute_tool_call(
-            tool_name=tool_name,
-            tool_args=tool_args,
-            session_id=session_id,
-            **kwargs,
+            if isinstance(res, BackstageExecutionAccumulator):
+                return res.get_structured_summary()
+            if isinstance(res, dict):
+                res = dict(res)
+                res.setdefault("target_node", tool_args.get("target_node") or "hermes")
+                res.setdefault("cwd", tool_args.get("cwd"))
+                res.setdefault("status", "SUCCESS")
+                res.setdefault(
+                    "summary",
+                    str(res.get("output_tail") or res.get("output") or res.get("message") or res.get("error") or res["status"])[-500:],
+                )
+            return res
+        if gateway is not None and hasattr(gateway, "_execute_tool_call"):
+            return await gateway._execute_tool_call(
+                tool_name=tool_name,
+                tool_args=tool_args,
+                session_id=session_id,
+                **kwargs,
+            )
+        return _tool_error(
+            f"Tool '{tool_name}' not dispatched via standalone execute_tool",
+            error_type="ValueError",
         )
-    return {"status": "ERROR", "error": f"Tool '{tool_name}' not dispatched via standalone execute_tool"}
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        return _tool_error(str(exc), error_type=type(exc).__name__)
 
 
 _execute_tool_call = execute_tool

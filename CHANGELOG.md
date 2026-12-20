@@ -22,9 +22,11 @@ Complete removal of the legacy Herdr PTY multiplexer layer, standardizing all lo
 - **Pure SSH/Tailscale Fleet Manager & Extracted Runtime Utilities (`golem/fleet.py`, `golem/invariants.py`, `golem/process_utils.py`):**
   - Added `FleetManager` for 5-node topology resolution, OS-aware SSH/local `/bearings` probes (including Tailscale logged-out detection), concurrent fleet `agy` audits (`/update`), Windows `cmd.exe /c` command wrapping, and executive update report formatting with zero external multiplexer dependencies.
   - Extracted preflight node invariants (`get_preflight_node_invariants`) into `golem/invariants.py` and process-group reaping / pipe-deadlock teardown (`reap_process_tree`, `async_reap_process_tree`, `read_stream_with_teardown`, `ExecutionHandle`) into `golem/process_utils.py`.
-- **Test Coverage:** Added `tests/test_hermes_acp_and_worktree_delegation.py` and `tests/test_fleet_manager_ssh.py`, and updated active regression suites to target the pure ACP/SSH runtime.
+- **Test Coverage:** Added `tests/test_hermes_acp_and_worktree_delegation.py`, `tests/test_fleet_manager_ssh.py`, `tests/test_cho1130_mcp_tool_hardening.py`, and `tests/test_cho1132_mouth_mcp_contract_and_handlers.py`, and updated active regression suites to target the pure ACP/SSH runtime and hardened `golem-mouth` MCP tool contract.
 
 ### Changed
+- **Mouth ACP MCP Tool Contract Signatures (`golem/mouth_acp.py`, `CHO-1129`):**
+  - Embedded exact parameter signatures (with `?` optionality markers, nested object fields, and enum literals) for all 13 `golem-mouth` MCP tools directly into `_ACP_LIAISON_MCP_CONTRACT` and prohibited calling built-in `read_file` on MCP schema JSONs, while keeping generated workspace rule files strictly under the 22,000-byte truncation ceiling.
 - **Direct ACP & Session Lifecycle (`app.py`, `golem/router.py`, `golem/session.py`, `golem/ingress.py`, `golem/buffer.py`):**
   - Removed eager per-thread `DualPaneHarness` provisioning, legacy `app.py` PTY relay loops, and `herdr pane read` / `send-keys` subprocess calls.
   - Updated `RunnerBufferObserver` and transcript salvage to read directly from WebUI active Hand buffers and `/tmp/golem_tasks/`.
@@ -36,6 +38,13 @@ Complete removal of the legacy Herdr PTY multiplexer layer, standardizing all lo
 
 ### Security
 - Added strict `..` path-traversal rejection on delegated worker working directories in `WorkerDelegator.handoff()`.
+
+### Fixed
+- **Hardened All 13 `golem-mouth` Tool Handlers, MCP Boundary & Linear Plan Normalization (`golem/ingress.py`, `golem/linear_bridge.py`, `golem/mouth_mcp.py`, `CHO-1129`):**
+  - Added defensive argument validation, guessed-alias fallbacks (`title`/`description`, `issue_key`/`ticket_key`/`id`, `subtask_keys`/`keys`, `parent_key`/`parent_issue_key`, `rel_path`/`path`, `summary`/`comment`), single-string/comma-separated `issue_keys` & `subtask_issue_ids` coercion, and `bridge is None` guards across all 4 Linear tools (`plan_task_with_subtasks`, `check_linear_task_status`, `settle_linear_subtasks`, `approve_linear_task`).
+  - Added `normalize_plan_subtasks()` and pre-GraphQL argument validation in `LinearBridge.create_plan_with_subtasks()` to normalize dict subtasks, single-string/single-dict subtasks, and reject malformed inputs cleanly.
+  - Hardened `IngressGateway._execute_tool_call()`, standalone `execute_tool()`, the REST branch in `_run_mouth_turn()`, and `LoopbackMouthMCPServer` to return uniform structured `ERROR` payloads (`status="ERROR"`, `is_error=True`, `error`, `error_type`) with HTTP `200` + `isError=True` (never HTTP `500` on invalid/malformed tool arguments or handler exceptions, and HTTP `400` on malformed `Content-Length`).
+  - Fixed `approve_linear_task` (both MCP and REST paths) to mutate cached thread/session parent and subtask states to `Completed` only after `LinearBridge.approve_and_complete_tree()` succeeds.
 
 ---
 

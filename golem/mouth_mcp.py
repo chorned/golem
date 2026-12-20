@@ -273,7 +273,19 @@ class LoopbackMouthMCPServer:
                 await self._send_http_response(writer, 404, "Not Found", {"error": f"Unknown endpoint {method} {path}"})
                 return
 
-            content_len = int(headers.get("content-length", "0") or "0")
+            try:
+                content_len = int(headers.get("content-length", "0") or "0")
+                if content_len < 0:
+                    raise ValueError("Negative Content-Length")
+            except ValueError as exc:
+                await self._send_http_response(
+                    writer,
+                    400,
+                    "Bad Request",
+                    {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": f"Invalid Content-Length: {exc}"}},
+                )
+                return
+
             body_bytes = await asyncio.wait_for(reader.readexactly(content_len), timeout=15.0) if content_len > 0 else b""
             rpc = json.loads(body_bytes.decode("utf-8")) if body_bytes else {}
             resp_obj = await self._handle_rpc(rpc, headers)
@@ -328,10 +340,84 @@ class LoopbackMouthMCPServer:
         if method == "tools/list":
             return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": get_mcp_tools_definitions()}}
         if method == "tools/call":
-            tool_name = str(params.get("name") or "")
-            tool_args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+            raw_name = params.get("name")
+            if not isinstance(raw_name, str) or not raw_name.strip():
+                err_payload = {
+                    "status": "ERROR",
+                    "is_error": True,
+                    "error": "Tool 'name' must be a non-empty string.",
+                    "error_type": "ValueError",
+                }
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": json.dumps(err_payload, default=str)}],
+                        "isError": True,
+                    },
+                }
+            tool_name = raw_name.strip()
+            raw_arguments = params.get("arguments")
+            tool_args: Optional[Dict[str, Any]] = None
+            arg_err: Optional[Dict[str, Any]] = None
+            if raw_arguments is None:
+                tool_args = {}
+            elif isinstance(raw_arguments, dict):
+                tool_args = dict(raw_arguments)
+            elif isinstance(raw_arguments, str):
+                stripped = raw_arguments.strip()
+                if not stripped:
+                    tool_args = {}
+                else:
+                    try:
+                        parsed = json.loads(stripped)
+                        if isinstance(parsed, dict):
+                            tool_args = parsed
+                        else:
+                            arg_err = {
+                                "status": "ERROR",
+                                "is_error": True,
+                                "error": f"Invalid arguments for tool '{tool_name}': expected JSON object, got {type(parsed).__name__}.",
+                                "error_type": "TypeError",
+                            }
+                    except json.JSONDecodeError as exc:
+                        arg_err = {
+                            "status": "ERROR",
+                            "is_error": True,
+                            "error": f"Invalid JSON arguments for tool '{tool_name}': {exc}",
+                            "error_type": "ValueError",
+                        }
+            else:
+                arg_err = {
+                    "status": "ERROR",
+                    "is_error": True,
+                    "error": f"Invalid arguments for tool '{tool_name}': expected object, got {type(raw_arguments).__name__}.",
+                    "error_type": "TypeError",
+                }
+
+            if arg_err is not None:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": json.dumps(arg_err, default=str)}],
+                        "isError": True,
+                    },
+                }
+
             ctx = self._resolve_turn_context(headers)
-            result = await self._dispatch_tool_call(tool_name, tool_args, headers, ctx)
+            try:
+                result = await self._dispatch_tool_call(tool_name, tool_args or {}, headers, ctx)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("LoopbackMouthMCPServer tool '%s' raised unhandled error: %s", tool_name, exc, exc_info=True)
+                result = {
+                    "status": "ERROR",
+                    "is_error": True,
+                    "error": str(exc),
+                    "error_type": type(exc).__name__,
+                }
             is_err = bool(
                 isinstance(result, dict)
                 and (
@@ -422,26 +508,48 @@ class LoopbackMouthMCPServer:
 
             # 3. Non-blocking dispatch_task / dispatch_subtasks with active-Hand re-entrancy guard & 3.0s yield
             if tool_name in ("dispatch_task", "dispatch_subtasks"):
-                res = await self._execute_dispatch_with_yield(
-                    tool_name=tool_name,
-                    tool_args=tool_args,
-                    ctx=ctx,
-                    session=session,
-                    channel=channel,
-                    thread_ts=thread_ts,
-                    thread_ref=thread_ref,
-                )
+                try:
+                    res = await self._execute_dispatch_with_yield(
+                        tool_name=tool_name,
+                        tool_args=tool_args,
+                        ctx=ctx,
+                        session=session,
+                        channel=channel,
+                        thread_ts=thread_ts,
+                        thread_ref=thread_ref,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning("MCP dispatch '%s' failed: %s", tool_name, exc, exc_info=True)
+                    res = {
+                        "status": "ERROR",
+                        "is_error": True,
+                        "error": str(exc),
+                        "error_type": type(exc).__name__,
+                    }
             else:
-                raw_res = await self.gateway._execute_tool_call(
-                    tool_name=tool_name,
-                    tool_args=dict(tool_args),
-                    session=session,
-                    client=ctx.client if ctx is not None else None,
-                    channel=channel or None,
-                    thread_ts=thread_ts or None,
-                )
-                norm = _normalize_tool_result(raw_res, tool_name, tool_args)
-                res = compact_tool_output(tool_name, norm)
+                try:
+                    raw_res = await self.gateway._execute_tool_call(
+                        tool_name=tool_name,
+                        tool_args=dict(tool_args),
+                        session=session,
+                        client=ctx.client if ctx is not None else None,
+                        channel=channel or None,
+                        thread_ts=thread_ts or None,
+                    )
+                    norm = _normalize_tool_result(raw_res, tool_name, tool_args)
+                    res = compact_tool_output(tool_name, norm)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning("MCP tool '%s' raised exception: %s", tool_name, exc, exc_info=True)
+                    res = {
+                        "status": "ERROR",
+                        "is_error": True,
+                        "error": str(exc),
+                        "error_type": type(exc).__name__,
+                    }
                 if ctx is not None:
                     ctx.executed_tools.append(tool_name)
                     ctx.last_tool_name = tool_name

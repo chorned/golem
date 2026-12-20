@@ -32,6 +32,84 @@ class LinearBridgeError(Exception):
     pass
 
 
+def normalize_plan_subtasks(subtasks: Any) -> List[str]:
+    """
+    Normalize subtask specifications for `create_plan_with_subtasks` into a list of non-empty strings.
+    Supports:
+      - list/tuple of strings
+      - list/tuple of dicts (combines title/name/role_name + description/task_brief/details/body)
+      - single string -> [string]
+      - single dict -> [normalized_string]
+    Raises TypeError or ValueError on invalid types or empty subtask lists.
+    """
+    if subtasks is None:
+        raise ValueError("subtasks must be a non-empty list of subtask strings.")
+
+    if isinstance(subtasks, str):
+        clean = subtasks.strip()
+        if not clean:
+            raise ValueError("subtasks must be a non-empty list of subtask strings.")
+        return [clean]
+
+    if isinstance(subtasks, dict):
+        raw_items: List[Any] = [subtasks]
+    elif isinstance(subtasks, (list, tuple)):
+        raw_items = list(subtasks)
+    else:
+        raise TypeError(f"Invalid 'subtasks' argument: expected list of strings, got {type(subtasks).__name__}.")
+
+    normalized: List[str] = []
+    for idx, item in enumerate(raw_items):
+        if isinstance(item, str):
+            clean = item.strip()
+            if clean:
+                normalized.append(clean)
+        elif isinstance(item, dict):
+            title = ""
+            for key in ("title", "name", "role_name", "task", "summary"):
+                if key in item and item[key] is not None:
+                    val = item[key]
+                    if not isinstance(val, str):
+                        raise TypeError(
+                            f"Invalid 'subtasks[{idx}].{key}': expected string, got {type(val).__name__}."
+                        )
+                    if val.strip():
+                        title = val.strip()
+                        break
+
+            desc = ""
+            for key in ("description", "task_brief", "details", "body"):
+                if key in item and item[key] is not None:
+                    val = item[key]
+                    if not isinstance(val, str):
+                        raise TypeError(
+                            f"Invalid 'subtasks[{idx}].{key}': expected string, got {type(val).__name__}."
+                        )
+                    if val.strip():
+                        desc = val.strip()
+                        break
+
+            if title and desc:
+                combined = desc if desc.lower().startswith(title.lower()) else f"{title}: {desc}"
+            elif title:
+                combined = title
+            elif desc:
+                combined = desc
+            else:
+                raise ValueError(
+                    f"Subtask at index {idx} must provide a non-empty 'title' or 'description'."
+                )
+            normalized.append(combined)
+        else:
+            raise TypeError(
+                f"Invalid subtask at index {idx}: expected string or object, got {type(item).__name__}."
+            )
+
+    if not normalized:
+        raise ValueError("subtasks must contain at least one non-empty subtask.")
+    return normalized
+
+
 class LinearBridge:
     """
     Bridge to Linear for hierarchical project task management.
@@ -238,7 +316,7 @@ class LinearBridge:
         self,
         parent_title: str,
         parent_description: str,
-        subtasks: List[str],
+        subtasks: List[Any],
         parent_key: Optional[str] = None,
         related_issue_key: Optional[str] = None,
     ) -> Dict[str, Any]:
@@ -247,18 +325,49 @@ class LinearBridge:
         and child subtasks in 'Planned'. When related_issue_key is provided for a new
         follow-up plan, links the newly created parent issue to related_issue_key in Linear.
         """
+        if parent_title is None:
+            clean_parent_title = ""
+        elif isinstance(parent_title, str):
+            clean_parent_title = parent_title.strip()
+        else:
+            raise TypeError(f"Invalid 'parent_title': expected string, got {type(parent_title).__name__}.")
+
+        if parent_description is None:
+            clean_parent_description = ""
+        elif isinstance(parent_description, str):
+            clean_parent_description = parent_description
+        else:
+            raise TypeError(
+                f"Invalid 'parent_description': expected string, got {type(parent_description).__name__}."
+            )
+
+        if parent_key is not None and not isinstance(parent_key, str):
+            raise TypeError(f"Invalid 'parent_key': expected string, got {type(parent_key).__name__}.")
+        if related_issue_key is not None and not isinstance(related_issue_key, str):
+            raise TypeError(
+                f"Invalid 'related_issue_key': expected string, got {type(related_issue_key).__name__}."
+            )
+
+        clean_parent_key = parent_key.strip() if parent_key else ""
+        clean_related_key = related_issue_key.strip() if related_issue_key else ""
+
+        if not clean_parent_title and not clean_parent_key:
+            raise ValueError("parent_title is required when parent_key is not provided.")
+
+        normalized_subtasks = normalize_plan_subtasks(subtasks)
+
         project_id, team_id, states = await self.resolve_project_and_states()
         in_progress_state_id = states.get("in progress") or states.get("started")
         planned_state_id = states.get("planned") or states.get("unstarted")
         assignee_id = await self._ensure_viewer_id()
 
         resolved_parent_key: Optional[str] = None
-        resolved_related_key: Optional[str] = related_issue_key.strip().upper() if (related_issue_key and related_issue_key.strip()) else None
+        resolved_related_key: Optional[str] = clean_related_key.upper() if clean_related_key else None
         is_mocked_query = hasattr(self.execute_query, "_mock_name") or isinstance(self.execute_query, (MagicMock, AsyncMock))
-        if parent_key:
-            resolved_parent_key = parent_key.strip().upper()
+        if clean_parent_key:
+            resolved_parent_key = clean_parent_key.upper()
         elif not is_mocked_query and not resolved_related_key:
-            m = re.search(r"\b(CHO-\d+)\b", f"{parent_title} {parent_description}", re.IGNORECASE)
+            m = re.search(r"\b(CHO-\d+)\b", f"{clean_parent_title} {clean_parent_description}", re.IGNORECASE)
             if m:
                 resolved_parent_key = m.group(1).upper()
 
@@ -271,15 +380,15 @@ class LinearBridge:
                 }
                 """
                 data = await self.execute_query(get_query, {"key": resolved_parent_key})
-                existing = data.get("issue")
-                if existing and existing.get("id"):
+                existing = data.get("issue") if isinstance(data, dict) else None
+                if isinstance(existing, dict) and existing.get("id"):
                     update_input: Dict[str, Any] = {}
                     if in_progress_state_id:
                         update_input["stateId"] = in_progress_state_id
                     if assignee_id:
                         update_input["assigneeId"] = assignee_id
-                    if parent_description:
-                        update_input["description"] = parent_description
+                    if clean_parent_description:
+                        update_input["description"] = clean_parent_description
                     if update_input:
                         update_mutation = """
                         mutation UpdateParent($id: String!, $input: IssueUpdateInput!) {
@@ -290,7 +399,11 @@ class LinearBridge:
                         }
                         """
                         up_res = await self.execute_query(update_mutation, {"id": existing["id"], "input": update_input})
-                        updated_issue = up_res.get("issueUpdate", {}).get("issue")
+                        updated_issue = (
+                            up_res.get("issueUpdate", {}).get("issue")
+                            if isinstance(up_res, dict) and isinstance(up_res.get("issueUpdate"), dict)
+                            else None
+                        )
                         if isinstance(updated_issue, dict):
                             existing.update({k: v for k, v in updated_issue.items() if v})
                     parent_issue = existing
@@ -299,8 +412,12 @@ class LinearBridge:
                 parent_issue = None
 
         if not parent_issue:
+            if not clean_parent_title:
+                raise ValueError(
+                    f"Existing parent '{resolved_parent_key}' could not be resolved and parent_title is empty."
+                )
             # 1. Create Parent Issue
-            effective_description = parent_description or ""
+            effective_description = clean_parent_description or ""
             if resolved_related_key and resolved_related_key not in effective_description.upper():
                 effective_description = f"Follow-up to: {resolved_related_key}\n{effective_description}".strip()
 
@@ -316,7 +433,7 @@ class LinearBridge:
                 "input": {
                     "teamId": team_id,
                     "projectId": project_id,
-                    "title": parent_title[:255],
+                    "title": clean_parent_title[:255],
                     "description": effective_description,
                     "stateId": in_progress_state_id,
                 }
@@ -325,10 +442,16 @@ class LinearBridge:
                 parent_vars["input"]["assigneeId"] = assignee_id
 
             p_res = await self.execute_query(parent_mutation, parent_vars)
-            parent_issue = p_res.get("issueCreate", {}).get("issue", {})
+            parent_issue = (
+                p_res.get("issueCreate", {}).get("issue", {})
+                if isinstance(p_res, dict) and isinstance(p_res.get("issueCreate"), dict)
+                else {}
+            )
+            if not isinstance(parent_issue, dict):
+                parent_issue = {}
 
         parent_id = parent_issue.get("id")
-        parent_identifier = (parent_issue.get("identifier") or "").strip().upper()
+        parent_identifier = str(parent_issue.get("identifier") or "").strip().upper()
 
         # 2. Create Child Subtasks concurrently via asyncio.gather
         child_mutation = """
@@ -346,14 +469,20 @@ class LinearBridge:
                     "teamId": team_id,
                     "projectId": project_id,
                     "parentId": parent_id,
-                    "title": f"[{index}/{len(subtasks)}] {subtask_title[:220]}",
+                    "title": f"[{index}/{len(normalized_subtasks)}] {subtask_title[:220]}",
                     "stateId": planned_state_id,
                 }
             }
             if assignee_id:
                 child_vars["input"]["assigneeId"] = assignee_id
             c_res = await self.execute_query(child_mutation, child_vars)
-            c_issue = c_res.get("issueCreate", {}).get("issue", {})
+            c_issue = (
+                c_res.get("issueCreate", {}).get("issue", {})
+                if isinstance(c_res, dict) and isinstance(c_res.get("issueCreate"), dict)
+                else {}
+            )
+            if not isinstance(c_issue, dict):
+                c_issue = {}
             return {
                 "id": c_issue.get("id"),
                 "identifier": c_issue.get("identifier"),
@@ -361,7 +490,10 @@ class LinearBridge:
                 "url": c_issue.get("url"),
             }
 
-        child_coros = [_create_child(index, subtask_title) for index, subtask_title in enumerate(subtasks, start=1)]
+        child_coros = [
+            _create_child(index, subtask_title)
+            for index, subtask_title in enumerate(normalized_subtasks, start=1)
+        ]
         created_subtasks = list(await asyncio.gather(*child_coros)) if child_coros else []
 
         # 3. Link follow-up parent issue to upstream/original issue in Linear
@@ -2353,6 +2485,7 @@ __all__ = [
     "LinearBridge",
     "LinearBridgeError",
     "LINEAR_GRAPHQL_ENDPOINT",
+    "normalize_plan_subtasks",
     "resolve_key_from_plan_cache",
     "archive_issue",
     "get_done_and_canceled_issues",
